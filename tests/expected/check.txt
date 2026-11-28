@@ -1,0 +1,4 @@
+
+=== sample_readaloud.txt: 220 words
+Audiobook about 1 min at tempo 1.2, compute time about 1 min (M4 Pro; older chips slower)
+Acronyms (count): EU 1, PDF 1, AI 1, LIBRIVOX 1

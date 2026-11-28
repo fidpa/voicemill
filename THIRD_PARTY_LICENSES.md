@@ -1,0 +1,83 @@
+# Third-party components and their licenses
+
+voicemill itself is under the GNU Affero General Public License 3.0 or later
+(see [LICENSE](LICENSE)). It is a derived work of [Stimmwerk](https://github.com/fidpa/stimmwerk),
+which is under the same license. This file names what comes from others and whether it lies in
+the repo or is fetched only during setup.
+
+## Included in the repo
+
+### The voices `narrator`, `lecturer`, `devotional` and `marketing`
+
+`voices/narrator.wav`, `voices/lecturer.wav`, `voices/devotional.wav` and `voices/marketing.wav` are synthetic, made on 2026-11-28 with the model
+[`mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit)
+(Qwen3-TTS, Apache 2.0) from a text description. They imitate no real person.
+The descriptions are in the README under "Your own voice". The German voices of Stimmwerk are
+not part of voicemill.
+
+### Network and features of the breath detection
+
+`tools/breath.py` rebuilds the network and the feature computation of breath-removal,
+in order to load the weights of Respiro-en.
+
+```
+breath-removal, https://github.com/lukaszliniewicz/breath-removal
+
+MIT License
+
+Copyright (c) 2024 Lukasz Liniewicz
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Fetched during setup or on the first run
+
+These components are not in the repo and are not distributed with it. The terms of the
+respective source apply.
+
+### Models (from Hugging Face, to `~/.cache/huggingface/`)
+
+| Model | Purpose | License |
+|--------|-------|--------|
+| [`mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit) | speech with voice cloning | Apache 2.0 |
+| [`DongYANG/Respiro-en`](https://huggingface.co/DongYANG/Respiro-en) | detect breaths | MIT |
+
+### Python packages (from `requirements.txt`, via pip or uv)
+
+| Package | Purpose | License |
+|-------|-------|--------|
+| [mlx-audio](https://github.com/Blaizzy/mlx-audio) | Qwen3-TTS on MLX | MIT |
+| [MLX](https://github.com/ml-explore/mlx) | computing on the Mac's GPU | MIT |
+| [PyMuPDF](https://github.com/pymupdf/PyMuPDF) | text from PDFs | AGPL-3.0 or commercial |
+| [PyTorch](https://github.com/pytorch/pytorch) | breath detection | Apache 2.0, with parts under BSD and other free licenses |
+| [torchaudio](https://github.com/pytorch/audio) | breath detection | BSD |
+| [librosa](https://github.com/librosa/librosa) | features for the breath detection | ISC |
+| [transformers](https://github.com/huggingface/transformers), huggingface-hub | load models | Apache 2.0 |
+| [NumPy](https://github.com/numpy/numpy) | audio data | BSD-3-Clause, with parts under other free licenses |
+| [soundfile](https://github.com/bastibe/python-soundfile) | read and write WAV | BSD-3-Clause |
+| [sounddevice](https://github.com/spatialaudio/python-sounddevice) | playback of the speech service, brings PortAudio along | MIT; PortAudio also MIT |
+
+PyMuPDF is the reason for the AGPL of this repo. The license details come from the package
+data of the tested versions (checked for Stimmwerk on 2026-10-24, sounddevice on 2026-11-26;
+voicemill pins the same versions).
+
+### Programs (via Homebrew)
+
+`ffmpeg` (LGPL or GPL, depending on the build), `pandoc` (GPL-2.0 or later), optionally
+`tesseract` (Apache 2.0). voicemill calls them as separate programs.

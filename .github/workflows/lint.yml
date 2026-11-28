@@ -1,0 +1,92 @@
+name: Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python:
+    name: Python (ruff + syntax)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Pinned on purpose: a new Ruff version changes its rules and would make the
+      # check a moving target. The selection is in ruff.toml.
+      - name: Install ruff
+        run: pip install ruff==0.16.0
+
+      - name: Run ruff
+        run: ruff check .
+
+      # The tools import MLX, which exists only on macOS. On a Linux runner
+      # only the syntax can be checked, not the behavior.
+      - name: Validate Python syntax
+        run: python -m compileall -q tools tests integrations
+
+  readaloud:
+    name: Read-aloud text (test PDF)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # The read-aloud text needs only PyMuPDF, narration (MLX) stays out.
+      # numpy and soundfile let the tests of the speech service (sentence splitting,
+      # protocol, stop per source) run along; without them they skip themselves. The
+      # versions come from requirements.txt, so that they stand only there.
+      - name: Install PyMuPDF, numpy, soundfile
+        run: |
+          pip install "$(grep -E '^pymupdf==' requirements.txt)" \
+                      "$(grep -E '^numpy==' requirements.txt)" \
+                      "$(grep -E '^soundfile==' requirements.txt)"
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+  shell:
+    name: Shell (shellcheck + syntax)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run ShellCheck
+        run: shellcheck --severity=warning --shell=bash narrate.sh speak.sh setup.sh
+
+      - name: Validate Bash syntax
+        run: |
+          bash -n narrate.sh
+          bash -n speak.sh
+          bash -n setup.sh
+
+  requirements:
+    name: Requirements pinned
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The README promises tested package versions. An entry without == would
+      # silently break that promise.
+      - name: Every requirement must be pinned with ==
+        run: |
+          if grep -vE '^\s*(#|$)' requirements.txt \
+             | grep -vE '^[A-Za-z0-9_.-]+==[0-9]'; then
+            echo "::error::requirements.txt contains an entry without =="
+            exit 1
+          fi
+          echo "OK: all packages pinned exactly"

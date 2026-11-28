@@ -1,0 +1,1720 @@
+"""
+test_claude_code.py - hook script for Claude Code: find the speech marker, call speak.sh
+
+The speech service is not started. VOICEMILL_DIR points to a directory with a fake
+speak.sh that records its arguments and stdin. Standard library only, therefore it also
+runs in the CI without MLX.
+
+Usage:
+    .venv/bin/python -m unittest tests.test_claude_code -v
+"""
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parent.parent / "integrations" / "claude-code" / "claude_speak.py"
+sys.path.insert(0, str(SCRIPT.parent))
+
+from claude_speak import announcement, spoken_text  # noqa: E402
+
+# How the context of the SessionStart hook stands in the transcript of a session
+START = {"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [
+    "Conversation mode is on in this session from the start (SessionStart hook "
+    "of voicemill) …"]}}
+
+
+def _ps_works() -> bool:
+    """Whether _is_ours can read a command line. Without both it returns True, and the test
+    of the foreign PID would fail without the code being wrong."""
+    if Path("/proc/self/cmdline").exists():
+        return True
+    try:
+        return subprocess.run(["ps", "-p", str(os.getpid()), "-o", "command="],
+                              capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+PS_WORKS = _ps_works()
+
+
+class Marker(unittest.TestCase):
+    def test_without_marker_nothing(self):
+        self.assertEqual(spoken_text("Just an answer with `code`."), "")
+        self.assertEqual(spoken_text(""), "")
+
+    def test_marker_is_found_and_collapsed(self):
+        reply = "Table …\n\n<!-- speak:\n  First sentence.\n  Second sentence.\n-->"
+        self.assertEqual(spoken_text(reply), "First sentence. Second sentence.")
+
+    def test_last_marker_wins(self):
+        self.assertEqual(spoken_text("<!-- speak: old -->\nText\n<!-- Speak : new -->"),
+                         "new")
+
+
+class Announcement(unittest.TestCase):
+    def test_project_dir_and_smoothed_name(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": "/x/repos/voice-mill"}):
+            self.assertEqual(announcement({"cwd": "/x/repos/voice-mill/tests"}),
+                             "From Voice mill.")
+
+    def test_without_dir_no_announcement(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(announcement({}), "")
+
+
+class Hook(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="cc"))
+        self.log_file = self.tmp / "call.txt"
+        (self.tmp / "speak.sh").write_text(
+            f'printf "%s\\n" "$*" > "{self.log_file}"\ncat >> "{self.log_file}"\n',
+            encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def _env(self, env: dict | None = None) -> dict:
+        # XDG_RUNTIME_DIR in the test directory: the mode files of real sessions stay untouched.
+        # HOME likewise: the stop word reads settings.json and ends the player that holds
+        # the lock under ~/.cache
+        return {"VOICEMILL_DIR": str(self.tmp), "PATH": "/usr/bin:/bin",
+                "HOME": str(self.tmp), "XDG_RUNTIME_DIR": str(self.tmp / "run"), **(env or {})}
+
+    def _run(self, event: str, payload: dict, env: dict | None = None) -> tuple[int, str]:
+        run = subprocess.run([sys.executable, str(SCRIPT), event], input=json.dumps(payload),
+                             text=True, capture_output=True, env=self._env(env))
+        call = self.log_file.read_text(encoding="utf-8") if self.log_file.exists() else ""
+        return run.returncode, call
+
+    def test_stop_speaks_the_marked_text(self):
+        rc, call = self._run("stop", {"last_assistant_message": "Text\n<!-- speak: Hello. -->"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(call, "-v marketing -t 1.1 --louder 8 -\nHello.")
+
+    def test_settings_from_the_environment(self):
+        rc, call = self._run("stop", {"last_assistant_message": "<!-- speak: Hello. -->"},
+                             {"SPEAK_VOICE": "lecturer", "SPEAK_TEMPO": "1.2",
+                              "SPEAK_LOUDER": "12"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(call, "-v lecturer -t 1.2 --louder 12 -\nHello.")
+
+    def test_speak_off_disables_every_hook(self):
+        # A service such as a bot sets SPEAK_OFF=1 and loads the user's hooks anyway
+        off = {"SPEAK_OFF": "1"}
+        for event, payload in (
+                ("stop", {"last_assistant_message": "<!-- speak: Hello. -->"}),
+                ("notification", {"notification_type": "permission_prompt"}),
+                ("start", {}),
+                ("prompt", {"prompt": "Shh", "session_id": "abc"})):
+            run = subprocess.run([sys.executable, str(SCRIPT), event],
+                                 input=json.dumps(payload), text=True, capture_output=True,
+                                 env={"VOICEMILL_DIR": str(self.tmp),
+                                      "PATH": "/usr/bin:/bin", "HOME": str(self.tmp), **off})
+            self.assertEqual((run.returncode, run.stdout), (0, ""), event)
+            self.assertFalse(self.log_file.exists(), event)
+        # Only "1" turns it off, as with SPEAK_INTERRUPT
+        rc, call = self._run("stop", {"last_assistant_message": "<!-- speak: Hello. -->"},
+                             {"SPEAK_OFF": "0"})
+        self.assertEqual((rc, call), (0, "-v marketing -t 1.1 --louder 8 -\nHello."))
+
+    def test_stop_without_marker_calls_nothing(self):
+        rc, call = self._run("stop", {"last_assistant_message": "Just text."})
+        self.assertEqual(rc, 0)
+        self.assertEqual(call, "")
+
+    def _prompt(self, text: str, env: dict | None = None) -> tuple[str, str]:
+        run = subprocess.run([sys.executable, str(SCRIPT), "prompt"],
+                             input=json.dumps({"prompt": text, "session_id": "abc"}),
+                             text=True, capture_output=True, env=self._env(env))
+        self.assertEqual(run.returncode, 0)
+        call = self.log_file.read_text(encoding="utf-8") if self.log_file.exists() else ""
+        return call, run.stdout
+
+    def test_new_input_lets_the_answer_finish(self):
+        self.assertEqual(self._prompt("Go on"), ("", ""))
+
+    def test_stop_word_stops_the_own_session_and_does_not_reach_claude(self):
+        for word in ("Shh.", "  hush ", "QUIET!", "shush", "Shhh!", "Shhhh..."):
+            self.log_file.unlink(missing_ok=True)
+            call, output = self._prompt(word)
+            # If nothing runs for the session here, the service may hit the running output
+            self.assertEqual(call, "--stop --source abc --else-current\n", word)
+            self.assertEqual(json.loads(output)["decision"], "block", word)
+
+    def test_stop_and_sentences_are_not_stop_words(self):
+        # "Stop" should reach Claude, say to halt running work
+        for text in ("Stop", "stop", "Shh, one more question", "quiet and calm"):
+            self.assertEqual(self._prompt(text), ("", ""), text)
+
+    def test_interrupt_as_up_to_0_6_1(self):
+        call, output = self._prompt("Go on", {"SPEAK_INTERRUPT": "1"})
+        self.assertEqual(call, "--stop --source abc\n")
+        self.assertEqual(output, "")
+
+    def test_session_and_project_when_speaking(self):
+        rc, call = self._run("stop", {"session_id": "abc", "cwd": "/x/projects/notes",
+                                      "last_assistant_message": "<!-- speak: Hello. -->"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(call, "-v marketing -t 1.1 --louder 8 --source abc --announce From Notes. -\nHello.")
+
+    def test_wrong_event_blocks_no_input(self):
+        # Exit 2 at UserPromptSubmit drops the input; argparse ends exactly that way on a
+        # wrong argument
+        for arguments in ([], ["Stop"], ["prompt", "toomany"]):
+            run = subprocess.run([sys.executable, str(SCRIPT), *arguments], input="{}",
+                                 text=True, capture_output=True,
+                                 env={"VOICEMILL_DIR": str(self.tmp), "PATH": "/usr/bin:/bin",
+                                      "HOME": str(self.tmp)})
+            self.assertEqual(run.returncode, 0, arguments)
+
+    def test_broken_input_does_not_abort(self):
+        run = subprocess.run([sys.executable, str(SCRIPT), "stop"], input="[1, 2]", text=True,
+                             capture_output=True,
+                             env={"VOICEMILL_DIR": str(self.tmp), "PATH": "/usr/bin:/bin",
+                                  "HOME": str(self.tmp)})
+        self.assertEqual(run.returncode, 0)
+
+    # --- notification: fixed sentence when Claude waits and the mode is on ---------------
+
+    def _transcript(self, *entries: dict) -> str:
+        file = self.tmp / "session.jsonl"
+        file.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries),
+                        encoding="utf-8")
+        return str(file)
+
+    @staticmethod
+    def _command(arguments: str = "") -> dict:
+        text = "<command-message>speak</command-message>\n<command-name>/speak</command-name>"
+        if arguments:
+            text += f"\n<command-args>{arguments}</command-args>"
+        return {"type": "user", "message": {"role": "user", "content": text}}
+
+    def _notice(self, *entries: dict, kind: str = "permission_prompt") -> str:
+        rc, call = self._run("notification", {
+            "session_id": "abc", "hook_event_name": "Notification", "notification_type": kind,
+            "message": "Claude needs your permission",
+            "transcript_path": self._transcript(*entries)})
+        self.assertEqual(rc, 0)
+        return call
+
+    def test_approval_speaks_a_fixed_sentence(self):
+        self.assertEqual(self._notice(START),
+                         "-v marketing -t 1.1 --louder 8 --source abc -\n"
+                         "Claude is waiting for your approval.")
+
+    def test_question_from_claude(self):
+        # This is how AskUserQuestion arrived on 2026-11-27 in T3 Code
+        rc, call = self._run("notification", {
+            "session_id": "abc", "notification_type": "permission_prompt",
+            "message": "Claude needs your permission to use AskUserQuestion",
+            "transcript_path": self._transcript(START)})
+        self.assertEqual(rc, 0)
+        self.assertTrue(call.endswith("Claude has a question for you."), call)
+
+    def test_mcp_form_speaks_input(self):
+        self.assertTrue(self._notice(self._command(), kind="elicitation_dialog")
+                        .endswith("Claude is waiting for your input."))
+
+    def test_off_and_file_stay_silent(self):
+        for argument in ("off", "file", " OFF ", "off.", "File!"):
+            self.log_file.unlink(missing_ok=True)
+            self.assertEqual(self._notice(START, self._command(argument)), "", argument)
+
+    def test_the_last_call_counts(self):
+        self.assertNotEqual(self._notice(START, self._command("off"), self._command()), "")
+        self.log_file.unlink(missing_ok=True)
+        # If the context of the SessionStart hook comes after the call, on counts again
+        self.assertNotEqual(self._notice(self._command("off"), START), "")
+
+    def test_without_conversation_mode_silent(self):
+        self.assertEqual(self._notice({"type": "user", "message": {"content": "Hello"}}), "")
+
+    def test_quote_in_a_tool_result_does_not_count(self):
+        quote = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "content": self._command("off")["message"]["content"]}]}}
+        self.assertNotEqual(self._notice(START, quote), "")
+
+    def test_idle_notice_stays_silent(self):
+        # idle_prompt comes after every spoken answer; a sentence for it would be twice
+        self.assertEqual(self._notice(START, kind="idle_prompt"), "")
+
+    def test_missing_transcript_does_not_abort(self):
+        for payload in ({"notification_type": "permission_prompt",
+                         "transcript_path": str(self.tmp / "missing.jsonl")},
+                        {"notification_type": "permission_prompt", "transcript_path": "a\x00b"},
+                        {"notification_type": "permission_prompt"}, {}):
+            rc, call = self._run("notification", payload)
+            self.assertEqual((rc, call), (0, ""), payload)
+
+    # --- Mode per session in a file ------------------------------------------------------
+
+    def _mode(self) -> str | None:
+        dir = self.tmp / "run" / "voicemill" / "mode"
+        files = list(dir.iterdir()) if dir.exists() else []
+        return files[0].read_text(encoding="utf-8").strip() if len(files) == 1 else None
+
+    def _start(self, session: str = "abc", source: str = "compact", transcript: str = "") -> str:
+        payload = {"session_id": session, "source": source}
+        if transcript:
+            payload["transcript_path"] = transcript
+        run = subprocess.run([sys.executable, str(SCRIPT), "start"], input=json.dumps(payload),
+                             text=True, capture_output=True, env=self._env())
+        self.assertEqual(run.returncode, 0)
+        return run.stdout
+
+    def test_speak_records_the_mode(self):
+        for payload, expected in (("/speak off", "off"), ("/speak file", "file"),
+                                  ("  /speak  Off.", "off"), ("/speak", "on"),
+                                  ("/speak please", "on")):
+            self.assertEqual(self._prompt(payload), ("", ""), payload)
+            self.assertEqual(self._mode(), expected, payload)
+
+    def test_mute_switch_does_not_change_the_mode(self):
+        for payload in ("/speak mute", "/speak Unmute."):
+            _, output = self._prompt(payload)
+            self.assertEqual(json.loads(output)["decision"], "block", payload)
+            self.assertIsNone(self._mode(), payload)
+        # In the transcript the call before counts, say if the hook was missing
+        self.assertEqual(self._notice(START, self._command("off"), self._command("mute")), "")
+        self.assertNotEqual(self._notice(START, self._command("unmute")), "")
+
+    def test_mute_stops_the_service_here(self):
+        mute = self.tmp / ".cache" / "voicemill" / "mute"
+        mute.parent.mkdir(parents=True)
+        mute.write_text("1700000000\n", encoding="utf-8")
+        reply = {"last_assistant_message": "<!-- speak: Hello. -->"}
+        self.assertEqual(self._run("stop", reply), (0, ""))
+        self.assertEqual(self._run("notification", {"notification_type": "permission_prompt",
+                                                    "transcript_path": self._transcript(START)}),
+                         (0, ""))
+        mute.unlink()
+        self.assertEqual(self._run("stop", reply), (0, "-v marketing -t 1.1 --louder 8 -\nHello."))
+
+    def test_other_inputs_record_nothing(self):
+        for payload in ("Go on", "/speakx off", "please /speak off", "Shh"):
+            self.log_file.unlink(missing_ok=True)
+            self._prompt(payload)
+            self.assertIsNone(self._mode(), payload)
+
+    def test_off_survives_compaction(self):
+        self._prompt("/speak off")
+        self.assertEqual(self._start(), "")
+        rc, call = self._run("stop", {"session_id": "abc",
+                                      "last_assistant_message": "<!-- speak: Hello. -->"})
+        self.assertEqual((rc, call), (0, ""))
+        # Another session keeps speaking
+        rc, call = self._run("stop", {"session_id": "xyz",
+                                      "last_assistant_message": "<!-- speak: Hello. -->"})
+        self.assertTrue(call.endswith("Hello."), call)
+
+    def test_file_survives_compaction(self):
+        self._prompt("/speak file")
+        context = json.loads(self._start())["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("set to file", context)
+        self.assertIn("--file", context)
+        self.assertNotIn("from the start", context)
+        self.assertNotIn("Confirm", context)
+        # The section refers to "Brief" and "Natural"; without them the rules for the spoken
+        # version would be missing. The speech marker does not belong to it
+        self.assertIn("### Brief", context)
+        self.assertIn("### Natural", context)
+        self.assertNotIn("<!-- speak:", context)
+        self.assertNotIn("### What else applies", context)
+        rc, call = self._run("stop", {"session_id": "abc",
+                                      "last_assistant_message": "<!-- speak: Hello. -->"})
+        self.assertEqual((rc, call), (0, ""))
+
+    def test_on_again_after_off(self):
+        self._prompt("/speak off")
+        self._prompt("/speak")
+        self.assertIn("from the start", self._start())
+
+    def test_mode_file_comes_before_the_transcript(self):
+        self._prompt("/speak off")
+        self.assertEqual(self._notice(START), "")
+        self._prompt("/speak")
+        self.assertTrue(self._notice(self._command("off")).endswith("approval."))
+
+    def test_without_session_and_write_access_no_abort(self):
+        run = subprocess.run([sys.executable, str(SCRIPT), "prompt"],
+                             input=json.dumps({"prompt": "/speak off"}),
+                             text=True, capture_output=True, env=self._env())
+        self.assertEqual((run.returncode, run.stdout), (0, ""))
+        self.assertIsNone(self._mode())
+        (self.tmp / "file").write_text("", encoding="utf-8")
+        run = subprocess.run([sys.executable, str(SCRIPT), "prompt"],
+                             input=json.dumps({"prompt": "/speak off", "session_id": "abc"}),
+                             text=True, capture_output=True,
+                             env=self._env({"XDG_RUNTIME_DIR": str(self.tmp / "file")}))
+        self.assertEqual((run.returncode, run.stdout), (0, ""))
+        self.assertIn("Mode not recorded", run.stderr)
+
+    def test_old_mode_files_are_removed(self):
+        dir = self.tmp / "run" / "voicemill" / "mode"
+        dir.mkdir(parents=True)
+        old = dir / "0123456789abcdef"
+        old.write_text("off\n", encoding="utf-8")
+        os.utime(old, (0, 0))
+        self._prompt("/speak file")
+        self.assertFalse(old.exists())
+        self.assertEqual(self._mode(), "file")
+
+    # --- Fork: new ID, history of the original session in the transcript -------------------
+
+    def test_fork_takes_the_mode_from_the_transcript(self):
+        history = self._transcript(START, self._command("off"))
+        self.assertEqual(self._start("fork1", "fork", history), "")
+        self.assertEqual(self._mode(), "off")
+        rc, call = self._run("stop", {"session_id": "fork1",
+                                      "last_assistant_message": "<!-- speak: Hello. -->"})
+        self.assertEqual((rc, call), (0, ""))
+
+    def test_fork_in_file_mode(self):
+        context = self._start("fork1", "fork", self._transcript(START, self._command("file")))
+        self.assertIn("set to file", context)
+        self.assertEqual(self._mode(), "file")
+
+    def test_new_session_reads_no_transcript_and_records_on(self):
+        # After /clear or at the start a transcript does not belong to an earlier mode
+        context = self._start("new", "startup", self._transcript(START, self._command("off")))
+        self.assertIn("from the start", context)
+        self.assertEqual(self._mode(), "on")
+
+    def test_fork_without_hint_in_the_transcript_starts_with_sound(self):
+        context = self._start("fork1", "fork", self._transcript(self._command()))
+        self.assertIn("from the start", context)
+        self.assertIn("from the start",
+                      self._start("fork2", "fork", str(self.tmp / "missing.jsonl")))
+
+    # --- Fallback when the speech marker is missing ---------------------------------------
+
+    def _log(self) -> str:
+        file = self.tmp / "run" / "voicemill" / "playback.log"
+        return file.read_text(encoding="utf-8") if file.exists() else ""
+
+    def test_without_marker_in_conversation_mode_the_fallback_speaks(self):
+        self._start("abc", "startup")
+        rc, call = self._run("stop", {"session_id": "abc", "last_assistant_message": "Text."})
+        self.assertEqual(rc, 0)
+        self.assertEqual(call, "-v marketing -t 1.1 --louder 8 --source abc -\n"
+                               "Done, the answer is in the text.")
+        self.assertRegex(self._log(), r"\d\d:\d\d:\d\d claude_speak: Answer without speech marker")
+
+    def test_fallback_also_from_the_transcript(self):
+        # A session from before the update has no file
+        rc, call = self._run("stop", {"session_id": "abc", "last_assistant_message": "",
+                                      "transcript_path": self._transcript(START)})
+        self.assertEqual(rc, 0)
+        self.assertTrue(call.endswith("Done, the answer is in the text."), call)
+
+    def test_no_fallback_when_the_session_only_pauses(self):
+        # Background work or a wake-up: the answer is an interim message without a marker
+        self._start("abc", "startup")
+        for field, value in (("background_tasks", [{"id": "b1", "type": "shell"}]),
+                             ("session_crons", [{"id": "c1", "recurring": False}])):
+            rc, call = self._run("stop", {"session_id": "abc", "last_assistant_message": "Text.",
+                                          field: value})
+            self.assertEqual((rc, call), (0, ""), field)
+        self.assertEqual(self._log(), "")
+        # Empty lists mean: nothing in progress
+        rc, call = self._run("stop", {"session_id": "abc", "last_assistant_message": "Text.",
+                                      "background_tasks": [], "session_crons": []})
+        self.assertTrue(call.endswith("Done, the answer is in the text."), call)
+
+    def test_compaction_without_mode_file_reads_the_transcript(self):
+        # The file is cleared away, the transcript says off: compaction does not turn it on
+        self.assertEqual(self._start("abc", "compact",
+                                     self._transcript(START, self._command("off"))), "")
+        self.assertEqual(self._mode(), "off")
+
+    def test_no_fallback_outside_conversation_mode(self):
+        # Mode off, file mode or no hint at the mode: silent, no line
+        for previous in ("/speak off", "/speak file", None):
+            self.log_file.unlink(missing_ok=True)
+            shutil.rmtree(self.tmp / "run", ignore_errors=True)
+            if previous:
+                self._prompt(previous)
+            rc, call = self._run("stop", {"session_id": "abc",
+                                          "last_assistant_message": "Text."})
+            self.assertEqual((rc, call), (0, ""), previous)
+            self.assertEqual(self._log(), "", previous)
+
+    def test_fallback_without_write_access_to_the_log(self):
+        self._start("abc", "startup")
+        log = self.tmp / "run" / "voicemill" / "playback.log"
+        log.mkdir()  # a directory instead of the file: open fails
+        rc, call = self._run("stop", {"session_id": "abc", "last_assistant_message": "Text."})
+        self.assertEqual(rc, 0)
+        self.assertTrue(call.endswith("Done, the answer is in the text."), call)
+
+    def test_missing_voicemill_does_not_abort(self):
+        run = subprocess.run([sys.executable, str(SCRIPT), "stop"],
+                             input=json.dumps({"last_assistant_message": "<!-- speak: x -->"}),
+                             text=True, capture_output=True,
+                             env={"VOICEMILL_DIR": str(self.tmp / "missing"),
+                                  "PATH": "/usr/bin:/bin", "HOME": str(self.tmp)})
+        # HOME in the test directory: otherwise the settings file of the device the test runs
+        # on would count, and with its device choice the job would go out via ssh
+        self.assertEqual(run.returncode, 0)
+        self.assertIn("speak.sh missing", run.stderr)
+
+
+class RemoteMode(unittest.TestCase):
+    """SPEAK_REMOTE: a fake ssh records its arguments and delivers "PCM",
+    a player via SPEAK_PLAYER writes what it gets into a file."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="remote"))
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.log_file, self.payload, self.output = (self.tmp / n for n in
+                                                    ("ssh.txt", "stdin.txt", "sound.raw"))
+        ssh = self.bin / "ssh"
+        ssh.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG_FILE"\n'
+                       'case "$*" in *--deliver*) cat > "$PAYLOAD"; printf PCM;; esac\n',
+                       encoding="utf-8")
+        ssh.chmod(0o755)
+        self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.tmp),
+                    "XDG_RUNTIME_DIR": str(self.tmp / "run"), "SPEAK_REMOTE": "mac",
+                    "SPEAK_PLAYER": "/bin/sh -c 'cat > \"$OUTPUT\"'",
+                    "LOG_FILE": str(self.log_file), "PAYLOAD": str(self.payload),
+                    "OUTPUT": str(self.output)}
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, event: str, payload: dict) -> int:
+        return subprocess.run([sys.executable, str(SCRIPT), event], input=json.dumps(payload),
+                              text=True, capture_output=True, env=self.env,
+                              timeout=20).returncode
+
+    def _wait_for(self, file: Path) -> bytes:
+        import time
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if file.exists() and file.stat().st_size:
+                time.sleep(0.1)  # the player is still writing
+                return file.read_bytes()
+            time.sleep(0.05)
+        return b""
+
+    def test_stop_computes_remotely_and_plays_here(self):
+        rc = self._run("stop", {"session_id": "abc",
+                                "last_assistant_message": "<!-- speak: Hello. -->"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._wait_for(self.output), b"PCM")
+        self.assertEqual(self.payload.read_text(encoding="utf-8"), "Hello.")
+        call = self.log_file.read_text(encoding="utf-8")
+        self.assertIn("-o BatchMode=yes", call)
+        self.assertIn("--source abc", call)
+        self.assertTrue(call.rstrip().endswith("--deliver -"), call)
+
+    def test_prompt_ends_only_the_own_playback_and_stops_there(self):
+        import claude_speak
+        run = self.tmp / "run" / "voicemill"
+        run.mkdir(parents=True)
+        # "claude_speak" in the call: under Linux the hook checks that via /proc
+        running = {q: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                                        "claude_speak"], start_new_session=True)
+                   for q in ("abc", "other")}
+        for q, p in running.items():
+            (run / f"running-{claude_speak._ident(q)}-{p.pid}").touch()
+        try:
+            self.assertEqual(self._run("prompt", {"session_id": "abc", "prompt": "Shh"}), 0)
+            self.assertIsNotNone(running["abc"].wait(timeout=5))
+            self.assertIsNone(running["other"].poll())
+        finally:
+            for p in running.values():
+                p.kill()
+                p.wait()
+        self.assertIn("--stop --source abc", self.log_file.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(PS_WORKS, "neither /proc nor ps (say in a sandbox)")
+    def test_foreign_pid_is_not_ended(self):
+        # A marker whose PID now belongs to another process, on Linux as on macOS
+        import claude_speak
+        foreign = subprocess.Popen(["sleep", "30"])
+        own = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                                "claude_speak"])
+        try:
+            self.assertFalse(claude_speak._is_ours(foreign.pid))
+            self.assertTrue(claude_speak._is_ours(own.pid))
+        finally:
+            for p in (foreign, own):
+                p.kill()
+                p.wait()
+
+    def test_prompt_without_playback_opens_no_connection(self):
+        # Otherwise every input would cost an ssh setup, with a sleeping Mac up to the timeout
+        self.assertEqual(self._run("prompt", {"session_id": "abc", "prompt": "Go on"}), 0)
+        with mock.patch.dict(self.env, {"SPEAK_INTERRUPT": "1"}):
+            self.assertEqual(self._run("prompt", {"session_id": "abc", "prompt": "Go on"}), 0)
+        self.assertFalse(self.log_file.exists())
+
+    def test_stop_word_without_own_playback_hits_what_is_playing(self):
+        # Only a stop word asks the Mac and the devices what is running right now
+        env = {"SPEAK_DEVICES": "laptop here"}
+        with mock.patch.dict(self.env, env):
+            self.assertEqual(self._run("prompt", {"session_id": "abc", "prompt": "Shh"}), 0)
+        # The stop for the device spans several lines (Python), therefore parts instead of lines
+        calls = self.log_file.read_text(encoding="utf-8")
+        self.assertEqual(calls.count("-o BatchMode=yes"), 2, calls)
+        self.assertRegex(calls, r" mac \S*speak\.sh --stop --source abc --else-current")
+        self.assertRegex(calls, r" laptop PATH=.*player\.lock")
+
+    def test_stop_word_takes_the_devices_from_the_stop_hook(self):
+        # This is how the guide has it: SPEAK_DEVICES only before the stop hook
+        claude = self.tmp / ".claude"
+        claude.mkdir()
+        command = f"{sys.executable} {SCRIPT}"
+        (claude / "settings.json").write_text(json.dumps({"hooks": {
+            "Stop": [{"hooks": [{"type": "command",
+                                 "command": f"SPEAK_DEVICES='here laptop' {command} stop"}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": f"{command} prompt"}]}],
+        }}), encoding="utf-8")
+        self.assertEqual(self._run("prompt", {"session_id": "abc", "prompt": "Shh"}), 0)
+        calls = self.log_file.read_text(encoding="utf-8")
+        self.assertRegex(calls, r" laptop PATH=.*player\.lock")
+        self.assertNotIn(" here ", calls)
+
+    def test_stop_word_hits_the_player_here_and_no_waiting_session(self):
+        import claude_speak
+        dir = self.tmp / "run" / "voicemill"
+        dir.mkdir(parents=True)
+        lock = self.tmp / ".cache" / "voicemill" / "player.lock"
+        # Holds the lock like a player that gets sound: another session or another
+        # computer over ssh
+        holder = subprocess.Popen([sys.executable, "-c", claude_speak.LOCK_PY, str(lock),
+                                   "sleep", "30"], stdin=subprocess.PIPE)
+        holder.stdin.write(b"PCM")
+        holder.stdin.flush()
+        queued = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                                   "claude_speak"], start_new_session=True)
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not (lock.exists() and lock.read_text()):
+                time.sleep(0.05)
+            (dir / f"running-{claude_speak._ident('uvw')}-{queued.pid}").touch()
+            self.assertEqual(self._run("prompt", {"session_id": "abc", "prompt": "Shh"}), 0)
+            self.assertNotEqual(holder.wait(timeout=5), 0)
+            self.assertIsNone(queued.poll())
+        finally:
+            for process in (holder, queued):
+                process.kill()
+                process.wait()
+            holder.stdin.close()
+
+    def test_command_quotes_for_the_remote_shell(self):
+        import claude_speak
+        with mock.patch.dict(os.environ, {"SPEAK_REMOTE_REPO": "~/Repos/my repo"}):
+            command = claude_speak.remote_command("mac", ["--announce", "From X.", "-"])
+        self.assertEqual(command[-2], "mac")
+        self.assertEqual(command[-1], "\"$HOME\"/'Repos/my repo/speak.sh' --announce 'From X.' -")
+
+    def test_player_the_first_available(self):
+        import claude_speak
+        aplay = self.bin / "aplay"
+        aplay.write_text("#!/bin/sh\n", encoding="utf-8")
+        aplay.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": str(self.bin)}), \
+                mock.patch.dict(os.environ, {}, clear=False) as environment:
+            environment.pop("SPEAK_PLAYER", None)
+            self.assertEqual(claude_speak.player_command()[0], "aplay")
+
+    def test_ffmpeg_via_audiotoolbox_only_on_macos(self):
+        import claude_speak
+        for name in ("ffmpeg", "ffplay"):
+            file = self.bin / name
+            file.write_text("#!/bin/sh\n", encoding="utf-8")
+            file.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": str(self.bin)}), \
+                mock.patch.dict(os.environ, {}, clear=False) as environment:
+            environment.pop("SPEAK_PLAYER", None)
+            for platform, expected in (("darwin", "ffmpeg"), ("linux", "ffplay")):
+                with mock.patch.object(claude_speak.sys, "platform", platform):
+                    self.assertEqual(claude_speak.player_command()[0], expected, platform)
+
+    def test_ssh_gives_up_a_dead_connection(self):
+        import claude_speak
+        command = claude_speak.remote_command("mac", ["-"])
+        self.assertIn("ServerAliveInterval=5", command)
+        self.assertIn("ServerAliveCountMax=3", command)
+
+    def _play_with_limits(self, ssh_script: str, player: str,
+                          upper_limit: float = 0.5) -> tuple[float, list[str]]:
+        """play in the same process, with deadlines of half a second."""
+        import time
+
+        import claude_speak
+        (self.bin / "ssh").write_text(ssh_script, encoding="utf-8")
+        environment = {**self.env, "SPEAK_PLAYER": player}
+        with mock.patch.dict(os.environ, environment), \
+                mock.patch.multiple(claude_speak, LIMIT_BASE=upper_limit,
+                                    LIMIT_PER_CHAR=0, RUN_ON=0.5), \
+                self.assertLogs("claude_speak", "ERROR") as log:
+            os.environ.pop("SPEAK_DEVICES", None)
+            begin = time.monotonic()
+            rc = claude_speak.play({"args": ["--source", "abc"], "text": "Hello.",
+                                    "source": "abc"})
+            duration = time.monotonic() - begin
+        self.assertEqual(rc, 0)
+        self.assertEqual(list((self.tmp / "run" / "voicemill").glob("running-*")), [])
+        return duration, log.output
+
+    def test_log_with_time_also_for_foreign_messages(self):
+        # Messages of ssh and player stand in the log with the time, not raw in between
+        self.env["SPEAK_PLAYER"] = "/bin/sh -c 'cat > /dev/null; echo broken >&2; exit 3'"
+        self.assertEqual(self._run("stop", {"session_id": "abc", "last_assistant_message":
+                                            "<!-- speak: Hello. -->"}), 0)
+        log = self.tmp / "run" / "voicemill" / "playback.log"
+        import time
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not all(t in (
+                log.read_text(encoding="utf-8") if log.exists() else "")
+                for t in ("ended with", "broken")):
+            time.sleep(0.05)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any("Player on here: broken" in z for z in lines), lines)
+        self.assertTrue(any("Job: 6 characters" in z for z in lines), lines)
+        for line in lines:
+            self.assertRegex(line, r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d claude_speak: ")
+
+    def test_hung_player_ends_at_the_upper_limit(self):
+        # Like a laptop that falls asleep during playback: the player does not read on
+        duration, messages = self._play_with_limits(
+            '#!/bin/sh\ncat > /dev/null; printf PCM\n', "sleep 30")
+        self.assertLess(duration, 5)
+        self.assertIn("upper limit", messages[0])
+
+    def test_hung_compute_part_ends_after_the_player(self):
+        # The player itself ends; half a second to the upper limit was not always enough for it
+        # under load including the start of the lock, then its message came instead of this one
+        duration, messages = self._play_with_limits(
+            '#!/bin/sh\ncat > /dev/null; printf PCM; exec >&-; exec sleep 30\n',
+            "/bin/sh -c 'cat > /dev/null'", upper_limit=3)
+        self.assertLess(duration, 5)
+        self.assertIn("after the player", messages[0])
+
+
+class StopWordAfterService(unittest.TestCase):
+    """Stop word without own output on the Mac that computes: if the service played itself, it
+    held the lock here, and whoever takes it after the abort only waited. Then the lock here
+    stays untouched, the devices of the device choice still get the stop."""
+
+    def setUp(self):
+        import claude_speak
+        self.cs = claude_speak
+
+    def _stop_word(self, hit: str) -> mock.MagicMock:
+        with mock.patch.object(self.cs, "playback_stop", return_value=False), \
+                mock.patch.object(self.cs, "_stop_here", return_value=hit) as here, \
+                mock.patch.object(self.cs, "stop_others") as foreign:
+            self.cs.output_stop("abc", ["--source", "abc"], "", foreign=True)
+        here.assert_called_once()
+        return foreign
+
+    def test_lock_here_only_without_the_services_own_playback(self):
+        self.assertFalse(self._stop_word("current").call_args.kwargs["here"])
+        for hit in ("none", ""):
+            self.assertTrue(self._stop_word(hit).call_args.kwargs["here"], hit)
+        self._stop_word("own").assert_not_called()
+
+    def test_without_here_the_devices_remain(self):
+        tmp = Path(tempfile.mkdtemp(prefix="stopword"))
+        self.addCleanup(shutil.rmtree, tmp)
+        lock = tmp / "player.lock"
+        lock.write_text("", encoding="utf-8")
+        for here, expected in ((True, ["python", "ssh"]), (False, ["ssh"])):
+            with mock.patch.object(self.cs, "player_lock", return_value=lock), \
+                    mock.patch.object(self.cs, "stop_devices", return_value=["device"]), \
+                    mock.patch.object(self.cs, "_wait", return_value=True), \
+                    mock.patch.object(self.cs.subprocess, "Popen") as popen:
+                self.cs.stop_others(here=here)
+            commands = [call.args[0] for call in popen.call_args_list]
+            self.assertEqual(["ssh" if b[0] == "ssh" else "python" for b in commands], expected)
+            self.assertEqual(any(self.cs.STOP_PY in b for b in commands), here)
+
+
+class LockAtPlayer(unittest.TestCase):
+    """The lock on the device that plays (LOCK_PY) and the stop there (STOP_PY), here
+    locally with a player that writes start and end into a file."""
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.tmp = Path(tempfile.mkdtemp(prefix="lock"))
+        self.lock = self.tmp / "dir" / "player.lock"
+        self.sequence = self.tmp / "sequence.txt"
+        self.processes: list[subprocess.Popen] = []
+
+    def tearDown(self):
+        for process in self.processes:
+            # SIGTERM first: the holder then also ends its player, a kill would leave it standing
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            if process.stdin:
+                process.stdin.close()
+        shutil.rmtree(self.tmp)
+
+    def _player(self, name: str, duration: float = 0.5, player_proc: str = "") -> subprocess.Popen:
+        player_proc = player_proc or (f'echo "start $1" >> "{self.sequence}"; cat > /dev/null; '
+                                      f'sleep {duration}; echo "end $1" >> "{self.sequence}"')
+        process = subprocess.Popen([sys.executable, "-c", self.c.LOCK_PY, str(self.lock),
+                                    "sh", "-c", player_proc, "_", name], stdin=subprocess.PIPE)
+        self.processes.append(process)
+        return process
+
+    def _sequence(self) -> list[str]:
+        return self.sequence.read_text(encoding="utf-8").split() if self.sequence.exists() else []
+
+    def test_one_after_another_and_only_when_sound_arrives(self):
+        # b starts first, but gets no sound yet: a must not wait for b
+        b = self._player("b")
+        time.sleep(0.3)
+        a = self._player("a")
+        a.stdin.write(b"PCM")
+        a.stdin.close()
+        time.sleep(0.2)
+        b.stdin.write(b"PCM")
+        b.stdin.close()
+        self.assertEqual(a.wait(timeout=10), 0)
+        self.assertEqual(b.wait(timeout=10), 0)
+        self.assertEqual(self._sequence(), ["start", "a", "end", "a", "start", "b", "end", "b"])
+
+    def test_stop_ends_the_holder_and_nothing_else(self):
+        stop = [sys.executable, "-c", self.c.STOP_PY, str(self.lock)]
+        # The process with the PID from the file is the holder, the player its child
+        a = self._player("a", player_proc=f'echo "start $1" >> "{self.sequence}"; cat > /dev/null; '
+                                          "exec sleep 30")
+        a.stdin.write(b"PCM")
+        a.stdin.close()
+        deadline = time.monotonic() + 5
+        while "a" not in self._sequence() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(subprocess.run(stop, timeout=10).returncode, 0)
+        self.assertNotEqual(a.wait(timeout=5), 0)
+        # Lock free: the stop finds nobody and ends without an error
+        self.assertEqual(subprocess.run(stop, timeout=10).returncode, 0)
+
+    def test_mute_starts_no_player(self):
+        self.lock.parent.mkdir(parents=True)
+        (self.lock.parent / "mute").write_text("1700000000\n", encoding="utf-8")
+        a = self._player("a")
+        a.stdin.write(b"PCM")
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=10), self.c.MUTE_RC)
+        self.assertEqual(self._sequence(), [])
+        self.assertFalse((self.lock.parent / "last.pcm").exists())
+
+    def test_without_python3_the_shell_checks_the_mute_switch(self):
+        # REMOTE_PLAYER on a device whose python3 knows no fcntl: without a lock, but silent
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+        played = self.tmp / "played.pcm"
+        for name, content in (("python3", "exit 1"), ("paplay", f'cat > "{played}"')):
+            (bin_ / name).write_text(f"#!/bin/sh\n{content}\n", encoding="utf-8")
+            (bin_ / name).chmod(0o755)
+        environment = {"HOME": str(self.tmp), "PATH": f"{bin_}:/usr/bin:/bin"}
+        mute = self.tmp / ".cache" / "voicemill" / "mute"
+        mute.parent.mkdir(parents=True)
+        mute.write_text("1700000000\n", encoding="utf-8")
+        run = subprocess.run(["/bin/sh", "-c", self.c.REMOTE_PLAYER], input=b"PCM", env=environment,
+                             capture_output=True, timeout=10)
+        self.assertEqual(run.returncode, self.c.MUTE_RC, run.stderr)
+        self.assertFalse(played.exists())
+        mute.unlink()
+        run = subprocess.run(["/bin/sh", "-c", self.c.REMOTE_PLAYER], input=b"PCM", env=environment,
+                             capture_output=True, timeout=10)
+        self.assertEqual((run.returncode, played.read_bytes()), (0, b"PCM"), run.stderr)
+
+    def test_the_sound_is_recorded_for_replay(self):
+        output = self.tmp / "played.pcm"
+        a = self._player("a", player_proc=f'cat > "{output}"')
+        a.stdin.write(b"PCM-one")
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=10), 0)
+        self.assertEqual(output.read_bytes(), b"PCM-one")
+        self.assertEqual((self.lock.parent / "last.pcm").read_bytes(), b"PCM-one")
+        # An empty job does not overwrite the last answer
+        b = self._player("b", player_proc="cat > /dev/null")
+        b.stdin.close()
+        self.assertEqual(b.wait(timeout=10), 0)
+        self.assertEqual((self.lock.parent / "last.pcm").read_bytes(), b"PCM-one")
+        self.assertEqual(sorted(p.name for p in self.lock.parent.iterdir()),
+                         ["last.pcm", "player.lock"])
+
+    def test_stop_also_ends_the_player_and_keeps_the_start(self):
+        pid = self.tmp / "player.pid"
+        a = self._player("a", player_proc=f'echo $$ > "{pid}"; exec sleep 30')
+        a.stdin.write(b"Start")
+        a.stdin.flush()
+        deadline = time.monotonic() + 5
+        while not (pid.exists() and pid.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        player_proc = int(pid.read_text())
+        time.sleep(0.2)  # the holder has passed the block on
+        subprocess.run([sys.executable, "-c", self.c.STOP_PY, str(self.lock)], timeout=10)
+        self.assertEqual(a.wait(timeout=5), 143)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(player_proc, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(player_proc, 9)
+            self.fail("the player is still alive after the stop")
+        self.assertEqual((self.lock.parent / "last.pcm").read_bytes(), b"Start")
+
+    def test_when_the_parent_ends_the_player_ends_too(self):
+        # Like ssh, which falls away on the stop word of the own session: stdin stays open
+        # here, only the parent process ends. The player should not play out the buffers first
+        pid = self.tmp / "player.pid"
+        between = subprocess.Popen(
+            [sys.executable, "-c", "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))",
+             sys.executable, "-c", self.c.LOCK_PY, str(self.lock),
+             "sh", "-c", f'echo $$ > "{pid}"; exec cat > /dev/null'], stdin=subprocess.PIPE)
+        self.processes.append(between)
+        between.stdin.write(b"Start")
+        between.stdin.flush()
+        deadline = time.monotonic() + 5
+        while not (pid.exists() and pid.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        player_proc = int(pid.read_text())
+        time.sleep(0.2)
+        between.kill()
+        between.wait()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.kill(player_proc, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(player_proc, 9)
+            self.fail("the player is still alive after the end of the parent process")
+        deadline = time.monotonic() + 3
+        while not (self.lock.parent / "last.pcm").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual((self.lock.parent / "last.pcm").read_bytes(), b"Start")
+
+    def test_upper_limit_also_ends_a_hung_player(self):
+        pid = self.tmp / "player.pid"
+        a = self._player("a", player_proc=f'echo $$ > "{pid}"; exec sleep 30')
+        a.stdin.write(b"PCM")
+        a.stdin.close()  # the player does not read: it hangs, even when no more sound comes
+        deadline = time.monotonic() + 5
+        while not (pid.exists() and pid.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        player_proc = int(pid.read_text())
+        self.assertFalse(self.c._wait(a, 0.3, grace=2))
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.kill(player_proc, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(player_proc, 9)
+            self.fail("the player is still alive after the upper limit")
+
+    def test_holder_reading_a_file_does_not_record(self):
+        # "Replay": a stop in the middle should not shorten the last answer
+        self.lock.parent.mkdir(parents=True)
+        (self.lock.parent / "last.pcm").write_bytes(b"whole answer")
+        source = self.tmp / "source.pcm"
+        source.write_bytes(b"Start")
+        with open(source, "rb") as payload:
+            run = subprocess.run([sys.executable, "-c", self.c.LOCK_PY, str(self.lock),
+                                  "sh", "-c", "cat > /dev/null"], stdin=payload, timeout=10)
+        self.assertEqual(run.returncode, 0)
+        self.assertEqual((self.lock.parent / "last.pcm").read_bytes(), b"whole answer")
+        self.assertEqual(sorted(p.name for p in self.lock.parent.iterdir()),
+                         ["last.pcm", "player.lock"])
+
+    def _wait_for_start(self, name: str) -> None:
+        deadline = time.monotonic() + 5
+        while name not in self._sequence() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIn(name, self._sequence())
+
+    def test_without_ssh_the_waiting_one_ends_quietly(self):
+        # A stop while waiting ends ssh; sshd tears down, the waiting one loses its parent
+        a = self._player("a", player_proc=f'echo "start $1" >> "{self.sequence}"; exec sleep 30')
+        a.stdin.write(b"PCM")
+        a.stdin.flush()
+        self._wait_for_start("a")
+        parent = subprocess.Popen(
+            [sys.executable, "-c",
+             "import subprocess, sys\n"
+             "p = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE)\n"
+             "p.stdin.write(b'PCM'); p.stdin.flush()\n"
+             "print(p.pid, flush=True)\n"
+             "import time; time.sleep(0.5)\n",  # die only when the child waits
+             sys.executable, "-c", self.c.LOCK_PY, str(self.lock), "sh", "-c",
+             f'echo "start b" >> "{self.sequence}"'], stdout=subprocess.PIPE, text=True)
+        b = int(parent.stdout.readline())
+        parent.wait(timeout=5)
+        parent.stdout.close()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(b, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(b, 9)
+            self.fail("the waiting one without a parent is still alive")
+        self.assertIsNone(a.poll())  # the holder keeps playing
+        self.assertEqual(self._sequence(), ["start", "a"])
+
+    def test_hung_holder_is_replaced(self):
+        # A player whose connection broke without teardown waits without end for sound
+        a = self._player("a", player_proc=f'echo "start $1" >> "{self.sequence}"; exec sleep 30')
+        a.stdin.write(b"PCM")
+        a.stdin.flush()
+        self._wait_for_start("a")
+        old = time.time() - self.c.LOCK_AGE - 5
+        self.lock.write_text(f"{a.pid} {old:.0f}", encoding="utf-8")
+        b = self._player("b", duration=0)
+        b.stdin.write(b"PCM")
+        b.stdin.close()
+        self.assertNotEqual(a.wait(timeout=5), 0)
+        self.assertEqual(b.wait(timeout=10), 0)
+        self.assertEqual(self._sequence(), ["start", "a", "start", "b", "end", "b"])
+
+    def test_without_lock_file_it_still_plays(self):
+        self.lock = self.tmp / "file" / "player.lock"
+        self.lock.parent.write_text("not a dir", encoding="utf-8")
+        a = self._player("a", duration=0)
+        a.stdin.write(b"PCM")
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=10), 0)
+        self.assertEqual(self._sequence(), ["start", "a", "end", "a"])
+
+    @unittest.skipUnless(Path("/usr/bin/python3").exists(), "no /usr/bin/python3")
+    def test_macos_placeholder_does_not_count_as_python(self):
+        # Without Command Line Tools every call of /usr/bin/python3 opened a dialog
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+        (bin_ / "uname").write_text("#!/bin/sh\necho Darwin\n", encoding="utf-8")
+        for name, rc in (("without", 2), ("with", 0)):
+            (bin_ / "xcode-select").write_text(f"#!/bin/sh\nexit {rc}\n", encoding="utf-8")
+            for file in bin_.iterdir():
+                file.chmod(0o755)
+            run = subprocess.run(["/bin/sh", "-c", f"{self.c.LOCK_AVAILABLE} && echo yes || echo no"],
+                                 env={"PATH": f"{bin_}:/usr/bin:/bin"}, capture_output=True,
+                                 text=True, timeout=10)
+            self.assertEqual(run.stdout.strip(), "no" if name == "without" else "yes", name)
+
+
+class SettingsFile(unittest.TestCase):
+    """~/.config/voicemill/speak.conf: defaults per device, the environment comes first."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="config"))
+        self.file = self.tmp / ".config" / "voicemill" / "speak.conf"
+        self.file.parent.mkdir(parents=True)
+        self.log_file = self.tmp / "call.txt"
+        (self.tmp / "speak.sh").write_text(
+            f'printf "%s\\n" "$*" > "{self.log_file}"\ncat >> "{self.log_file}"\n',
+            encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def _stop(self, env: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPT), "stop"],
+                              input=json.dumps({"last_assistant_message": "<!-- speak: Yes. -->"}),
+                              text=True, capture_output=True, timeout=30,
+                              env={"HOME": str(self.tmp), "PATH": "/usr/bin:/bin",
+                                   "VOICEMILL_DIR": str(self.tmp), **(env or {})})
+
+    def test_file_sets_defaults_and_the_environment_comes_first(self):
+        self.file.write_text("# voice of this device\nSPEAK_VOICE=lecturer\n"
+                             "SPEAK_LOUDER = 12  # next to music\n", encoding="utf-8")
+        run = self._stop()
+        self.assertEqual(run.returncode, 0)
+        self.assertEqual(self.log_file.read_text(encoding="utf-8"),
+                         "-v lecturer -t 1.1 --louder 12 -\nYes.")
+        self._stop({"SPEAK_VOICE": "narrator"})
+        self.assertTrue(self.log_file.read_text(encoding="utf-8").startswith("-v narrator "))
+
+    def test_values_as_in_the_shell(self):
+        import claude_speak
+        self.file.write_text(
+            "SPEAK_DEVICES='here notebook'\n"
+            'SPEAK_REMOTE_REPO="~/repos/voicemill"\n'
+            "SPEAK_PLAYER=sh -c 'cat > /dev/null'\n"
+            "SPEAK_INTERRUPT=\n", encoding="utf-8")
+        values, messages = claude_speak.config_read(self.file)
+        self.assertEqual(messages, [])
+        self.assertEqual(values["SPEAK_DEVICES"], "here notebook")
+        self.assertEqual(values["SPEAK_REMOTE_REPO"], "~/repos/voicemill")
+        self.assertEqual(values["SPEAK_INTERRUPT"], "")
+        import shlex
+        self.assertEqual(shlex.split(values["SPEAK_PLAYER"]), ["sh", "-c", "cat > /dev/null"])
+
+    def test_bad_lines_do_not_count_and_break_nothing(self):
+        import claude_speak
+        self.file.write_text("SPEAK_OFF=1\nSPEAK_VOIC=lecturer\nno assignment\n"
+                             "SPEAK_VOICE='open\nSPEAK_TEMPO=1.3\n", encoding="utf-8")
+        values, messages = claude_speak.config_read(self.file)
+        self.assertEqual(values, {"SPEAK_TEMPO": "1.3"})
+        self.assertEqual(len(messages), 4, messages)
+        self.assertIn("SPEAK_OFF belongs in the environment", messages[0])
+        run = self._stop()
+        self.assertEqual(run.returncode, 0)
+        # SPEAK_OFF from the file does not mute, the rest counts
+        self.assertEqual(self.log_file.read_text(encoding="utf-8"),
+                         "-v marketing -t 1.3 --louder 8 -\nYes.")
+        self.assertIn("Settings: Line 1", run.stderr)
+
+    def test_without_file_as_before(self):
+        self.file.unlink(missing_ok=True)
+        run = self._stop()
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertEqual(self.log_file.read_text(encoding="utf-8"),
+                         "-v marketing -t 1.1 --louder 8 -\nYes.")
+
+    def test_unreadable_file(self):
+        import claude_speak
+        self.file.write_bytes(b"\xff\xfe")
+        values, messages = claude_speak.config_read(self.file)
+        self.assertEqual(values, {})
+        self.assertIn("not readable", messages[0])
+        self.file.unlink()
+        self.file.mkdir()
+        values, messages = claude_speak.config_read(self.file)
+        self.assertEqual(values, {})
+        self.assertIn("is not a file", messages[0])
+
+    def test_comment_only_at_word_start(self):
+        import claude_speak
+        # With BOM, as an editor under Windows writes the file
+        self.file.write_text("\ufeffSPEAK_REMOTE=mac#2 # comment\n"
+                             "SPEAK_PLAYER='a # b' c\\ #d\n"
+                             "SPEAK_VOICE=#only a comment\n", encoding="utf-8")
+        values, messages = claude_speak.config_read(self.file)
+        self.assertEqual(messages, [])
+        self.assertEqual(values, {"SPEAK_REMOTE": "mac#2",
+                                  "SPEAK_PLAYER": "'a # b' 'c #d'",
+                                  "SPEAK_VOICE": ""})
+
+    def test_null_character_does_not_end_in_a_traceback(self):
+        self.file.write_bytes(b"SPEAK_VOICE=a\x00b\nSPEAK_TEMPO=1.3\n")
+        run = self._stop()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("null character", run.stderr)
+        self.assertEqual(self.log_file.read_text(encoding="utf-8"),
+                         "-v marketing -t 1.3 --louder 8 -\nYes.")
+
+    def test_stop_word_takes_the_stop_hook_prefix_before_the_file(self):
+        import claude_speak
+        self.file.write_text("SPEAK_DEVICES='from-file'\n", encoding="utf-8")
+        (self.tmp / ".claude").mkdir()
+        settings = self.tmp / ".claude" / "settings.json"
+        script = "python3 x/claude_speak.py"
+        settings.write_text(json.dumps({"hooks": {
+            "Stop": [{"hooks": [{"type": "command",
+                                 "command": f"SPEAK_DEVICES='notebook mac' {script} stop"}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command",
+                                             "command": f"{script} prompt"}]}]}}),
+            encoding="utf-8")
+        environment = {"HOME": str(self.tmp), "PATH": "/usr/bin:/bin"}
+        with mock.patch.dict(os.environ, environment, clear=True), \
+                mock.patch.object(claude_speak, "FROM_FILE", set()):
+            claude_speak.config_apply()
+            self.assertEqual(os.environ["SPEAK_DEVICES"], "from-file")
+            self.assertEqual(claude_speak.stop_devices(), ["notebook", "mac"])
+            # Without a prefix the file counts, likewise without a readable settings.json
+            settings.write_text("{}", encoding="utf-8")
+            self.assertEqual(claude_speak.stop_devices(), ["from-file"])
+            settings.unlink()
+            self.assertEqual(claude_speak.stop_devices(), ["from-file"])
+        # The environment of the prompt hook itself comes before both
+        with mock.patch.dict(os.environ, {**environment, "SPEAK_DEVICES": "here"}, clear=True), \
+                mock.patch.object(claude_speak, "FROM_FILE", set()):
+            claude_speak.config_apply()
+            self.assertEqual(claude_speak.stop_devices(), ["here"])
+
+
+class KeyboardShortcuts(unittest.TestCase):
+    """key-stop and replay on the device that plays; HOME in the test directory, where
+    player.lock and last.pcm lie."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="key"))
+        self.dir = self.tmp / ".cache" / "voicemill"
+        self.dir.mkdir(parents=True)
+        self.log_file = self.tmp / "call.txt"
+        (self.tmp / "speak.sh").write_text(f'printf "%s\\n" "$*" >> "{self.log_file}"\n',
+                                           encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def _run(self, command: str, env: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPT), command], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=30,
+                              env={"HOME": str(self.tmp), "PATH": "/usr/bin:/bin",
+                                   "VOICEMILL_DIR": str(self.tmp), **(env or {})})
+
+    def test_replay_plays_the_last_answer_under_the_lock(self):
+        (self.dir / "last.pcm").write_bytes(b"PCM-last")
+        played = self.tmp / "played.pcm"
+        run = self._run("replay", {"SPEAK_PLAYER": f"sh -c 'cat > {played}'"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        deadline = time.monotonic() + 10
+        while (played.read_bytes() if played.exists() else b"") != b"PCM-last":
+            if time.monotonic() > deadline:
+                self.fail("replay played nothing")
+            time.sleep(0.05)
+        # The holder has taken the lock: its PID is in the file
+        deadline = time.monotonic() + 5
+        while not (self.dir / "player.lock").read_text().strip() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertRegex((self.dir / "player.lock").read_text(), r"^\d+ \d+$")
+
+    def test_replay_without_answer(self):
+        run = self._run("replay", {"SPEAK_PLAYER": "cat"})
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("No answer played", run.stderr)
+
+    def test_stop_hits_the_holder_and_the_service_here(self):
+        import claude_speak
+        holder = subprocess.Popen([sys.executable, "-c", claude_speak.LOCK_PY,
+                                   str(self.dir / "player.lock"), "sleep", "30"],
+                                  stdin=subprocess.PIPE)
+        try:
+            holder.stdin.write(b"PCM")
+            holder.stdin.flush()
+            deadline = time.monotonic() + 5
+            while (not (self.dir / "player.lock").exists()
+                   or not (self.dir / "player.lock").read_text().strip()):
+                if time.monotonic() > deadline:
+                    self.fail("the holder did not take the lock")
+                time.sleep(0.05)
+            # Without .venv no service runs here: no call of speak.sh
+            self.assertEqual(self._run("key-stop").returncode, 0)
+            self.assertEqual(holder.wait(timeout=5), 143)
+            self.assertFalse(self.log_file.exists())
+        finally:
+            holder.kill()
+            holder.wait()
+            holder.stdin.close()
+        (self.tmp / ".venv" / "bin").mkdir(parents=True)
+        (self.tmp / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+        self.assertEqual(self._run("key-stop").returncode, 0)
+        self.assertEqual(self.log_file.read_text(encoding="utf-8"),
+                         "--stop --source keyboard-shortcut --else-current\n")
+
+    def test_if_the_service_played_the_next_holder_stays(self):
+        # The service held the lock and freed it with the stop; whoever takes it after that
+        # only waited and stays. If the service reports nothing, the stop hits the holder
+        import claude_speak
+        (self.tmp / ".venv" / "bin").mkdir(parents=True)
+        (self.tmp / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+        for reply, rc in (("current", None), ("none", 143)):
+            with self.subTest(reply=reply):
+                (self.tmp / "speak.sh").write_text(f"echo {reply}\n", encoding="utf-8")
+                (self.dir / "player.lock").write_text("", encoding="utf-8")
+                holder = subprocess.Popen([sys.executable, "-c", claude_speak.LOCK_PY,
+                                           str(self.dir / "player.lock"), "sleep", "30"],
+                                          stdin=subprocess.PIPE)
+                try:
+                    holder.stdin.write(b"PCM")
+                    holder.stdin.flush()
+                    deadline = time.monotonic() + 5
+                    while not (self.dir / "player.lock").read_text().strip():
+                        if time.monotonic() > deadline:
+                            self.fail("the holder did not take the lock")
+                        time.sleep(0.05)
+                    self.assertEqual(self._run("key-stop").returncode, 0)
+                    if rc is None:
+                        time.sleep(0.3)
+                        self.assertIsNone(holder.poll())
+                    else:
+                        self.assertEqual(holder.wait(timeout=5), rc)
+                finally:
+                    holder.kill()
+                    holder.wait()
+                    holder.stdin.close()
+
+    def test_key_mute_toggles_and_replay_stays_silent(self):
+        run = self._run("key-mute")
+        self.assertEqual((run.returncode, run.stdout.strip()),
+                         (0, "Conversation mode: muted here. /speak unmute lifts it."))
+        self.assertRegex((self.dir / "mute").read_text(encoding="utf-8"), r"^\d+\n$")
+        (self.dir / "last.pcm").write_bytes(b"PCM-last")
+        run = self._run("replay", {"SPEAK_PLAYER": "cat"})
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("is muted", run.stderr)
+        run = self._run("key-mute")
+        self.assertEqual(run.stdout.strip(), "Conversation mode: unmuted again here.")
+        self.assertFalse((self.dir / "mute").exists())
+
+
+class MuteSwitch(unittest.TestCase):
+    """/speak mute and unmute via a fake ssh that runs the command with HOME under
+    device.<target>; "asleep" is not reachable. The Mac that computes has its fake speak.sh
+    under remote/."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="mute"))
+        self.bin = self.tmp / "bin"
+        self.log_file = self.tmp / "calls.txt"
+        files = {
+            "bin/ssh": '#!/bin/sh\ntarget=""; last=""\n'
+                       'for a; do target="$last"; last="$a"; done\n'
+                       'printf "ssh %s\\n" "$target" >> "$LOG_FILE"\n'
+                       '[ "$target" = asleep ] && exit 255\n'
+                       'mkdir -p "$ROOT/device.$target"\n'
+                       'HOME="$ROOT/device.$target" exec /bin/sh -c "$last"\n',
+            "repo/speak.sh": 'printf "here %s\\n" "$*" >> "$LOG_FILE"\n',
+            "repo/.venv/bin/python": "",
+            "remote/speak.sh": '#!/bin/sh\nprintf "remote %s\\n" "$*" >> "$LOG_FILE"\n',
+        }
+        for name, content in files.items():
+            file = self.tmp / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(content, encoding="utf-8")
+            file.chmod(0o755)
+        self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.tmp),
+                    "XDG_RUNTIME_DIR": str(self.tmp / "run"),
+                    "VOICEMILL_DIR": str(self.tmp / "repo"),
+                    "SPEAK_REMOTE": "mac", "SPEAK_REMOTE_REPO": str(self.tmp / "remote"),
+                    "SPEAK_DEVICES": "here office asleep",
+                    "LOG_FILE": str(self.log_file), "ROOT": str(self.tmp)}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _prompt(self, text: str) -> str:
+        run = subprocess.run([sys.executable, str(SCRIPT), "prompt"], text=True,
+                             input=json.dumps({"prompt": text, "session_id": "abc"}),
+                             capture_output=True, env=self.env, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        reply = json.loads(run.stdout)
+        self.assertEqual(reply["decision"], "block")
+        return reply["reason"]
+
+    def _mute(self, place: str = "") -> Path:
+        base = self.tmp / f"device.{place}" if place else self.tmp
+        return base / ".cache" / "voicemill" / "mute"
+
+    def test_mute_and_unmute_on_all_devices(self):
+        self.assertEqual(self._prompt("/speak mute"),
+                         "Conversation mode: muted here and on office, mac. /speak unmute lifts "
+                         "it. Not reached: asleep; it keeps playing there.")
+        for place in ("", "office", "mac"):
+            self.assertTrue(self._mute(place).exists(), place)
+        calls = self.log_file.read_text(encoding="utf-8")
+        # The service here and the one on the Mac empty their queue completely
+        self.assertIn("here --stop\n", calls)
+        self.assertIn("remote --stop\n", calls)
+        self.assertIn("Mute switch on",
+                      (self.tmp / "run" / "voicemill" / "playback.log").read_text())
+        self.log_file.unlink()
+        self.assertEqual(self._prompt("/speak unmute"),
+                         "Conversation mode: unmuted again here and on office, mac. Not reached: "
+                         "asleep; it stays muted there until /speak unmute reaches it.")
+        for place in ("", "office", "mac"):
+            self.assertFalse(self._mute(place).exists(), place)
+        self.assertNotIn("--stop", self.log_file.read_text(encoding="utf-8"))
+        # The mute switch does not touch the mode of the session
+        self.assertFalse((self.tmp / "run" / "voicemill" / "mode").exists())
+
+    def test_each_device_only_once(self):
+        # The Mac often also stands in the device choice
+        self.env["SPEAK_DEVICES"] = "office mac"
+        self.assertEqual(self._prompt("/speak mute"),
+                         "Conversation mode: muted here and on office, mac. /speak unmute lifts it.")
+        self.assertEqual(self.log_file.read_text(encoding="utf-8").count("ssh mac\n"), 1)
+
+
+class SessionStart(unittest.TestCase):
+    """start: the SessionStart hook prints the rules from speak.md as context."""
+
+    def test_rules_as_context_without_confirmation(self):
+        with tempfile.TemporaryDirectory() as dir:
+            run = subprocess.run([sys.executable, str(SCRIPT), "start"],
+                                 input=json.dumps({"session_id": "abc", "source": "startup"}),
+                                 text=True, capture_output=True, timeout=20,
+                                 env={**os.environ, "XDG_RUNTIME_DIR": dir, "HOME": dir})
+        self.assertEqual(run.returncode, 0)
+        output = json.loads(run.stdout)["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "SessionStart")
+        context = output["additionalContext"]
+        self.assertIn("from the start", context)
+        self.assertIn("<!-- speak:", context)
+        # Guard for the two headings in speak.md by which rules() finds the section: if one
+        # is missing, stdout stays empty and json.loads above fails
+        self.assertIn("### Brief", context)
+        self.assertIn("### What else applies", context)
+        self.assertNotIn("Confirm", context)
+        self.assertNotIn("## With `file`", context)
+
+    def test_without_section_no_context_and_no_abort(self):
+        import claude_speak
+        with tempfile.TemporaryDirectory() as dir:
+            file = Path(dir) / "speak.md"
+            file.write_text("# Just a heading\n", encoding="utf-8")
+            with mock.patch.object(claude_speak, "COMMAND", file):
+                self.assertEqual(claude_speak.rules(), "")
+                with mock.patch.object(sys, "argv", ["claude_speak.py", "start"]), \
+                        mock.patch("sys.stdin", io.StringIO("{}")), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                    self.assertEqual(claude_speak.main(), 0)
+                self.assertEqual(out.getvalue(), "")
+
+    def test_missing_file_no_abort(self):
+        import claude_speak
+        with mock.patch.object(claude_speak, "COMMAND", Path("/does/not/exist/speak.md")), \
+                mock.patch.object(sys, "argv", ["claude_speak.py", "start"]), \
+                mock.patch("sys.stdin", io.StringIO("{}")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(claude_speak.main(), 0)
+        self.assertEqual(out.getvalue(), "")
+
+
+class DeviceChoice(unittest.TestCase):
+    """SPEAK_DEVICES: a fake ssh reports per device the idle time from IDLE_<device>
+    and writes what a player there would get to sound.<device>; a fake ioreg reports the
+    idle time of this device, a fake speak.sh computes here."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="devices"))
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.log_file = self.tmp / "calls.txt"
+        self.log = self.tmp / "run" / "voicemill" / "playback.log"
+        files = {
+            "bin/ssh": '#!/bin/sh\nprintf "ssh %s\\n" "$*" >> "$LOG_FILE"\n'
+                       'second_last=""; last=""\n'
+                       'for a; do second_last="$last"; last="$a"; done\n'
+                       'case "$last" in\n'
+                       '  *HIDIdleTime*) eval "printf \'%s\' \\"\\${IDLE_$second_last:-}\\"";;\n'
+                       '  *--deliver*) cat > /dev/null; printf PCM;;\n'
+                       '  *ffplay*) cat > "$SOUND.$second_last";;\n'
+                       'esac\n',
+            "bin/ioreg": '#!/bin/sh\necho "    | |   \\"HIDIdleTime\\" = $IOREG_NS"\n',
+            "repo/speak.sh": '#!/bin/sh\nprintf "speak.sh %s\\n" "$*" >> "$LOG_FILE"\n'
+                             'case "$*" in *--deliver*) cat > /dev/null; printf PCM;;\n'
+                             '*) cat > /dev/null;; esac\n',
+        }
+        for name, content in files.items():
+            file = self.tmp / name
+            file.parent.mkdir(exist_ok=True)
+            file.write_text(content, encoding="utf-8")
+            file.chmod(0o755)
+        self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.tmp),
+                    "XDG_RUNTIME_DIR": str(self.tmp / "run"),
+                    "VOICEMILL_DIR": str(self.tmp / "repo"),
+                    "LOG_FILE": str(self.log_file), "SOUND": str(self.tmp / "sound")}
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _stop(self, **env: str) -> None:
+        run = subprocess.run([sys.executable, str(SCRIPT), "stop"], text=True,
+                             input=json.dumps({"session_id": "abc", "last_assistant_message":
+                                               "<!-- speak: Hello. -->"}),
+                             capture_output=True, env={**self.env, **env}, timeout=20)
+        self.assertEqual(run.returncode, 0)
+
+    def _wait(self, condition) -> bool:
+        import time
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if condition():
+                time.sleep(0.1)  # the background process is still writing
+                return True
+            time.sleep(0.05)
+        return False
+
+    def _sound(self, device: str) -> Path:
+        return self.tmp / f"sound.{device}"
+
+    def test_plays_on_the_last_used_device(self):
+        self._stop(SPEAK_REMOTE="mac", SPEAK_DEVICES="home office",
+                   IDLE_home="11325", IDLE_office="0")
+        self.assertTrue(self._wait(lambda: self._sound("office").exists()))
+        self.assertEqual(self._sound("office").read_bytes(), b"PCM")
+        self.assertFalse(self._sound("home").exists())
+
+    def test_all_long_unused_stays_silent(self):
+        self._stop(SPEAK_REMOTE="mac", SPEAK_DEVICES="home office",
+                   IDLE_home="5000", IDLE_office="4000", SPEAK_IDLE="600")
+        self.assertTrue(self._wait(lambda: self.log.exists() and
+                                   "silent" in self.log.read_text(encoding="utf-8")))
+        self.assertNotIn("--deliver", self.log_file.read_text(encoding="utf-8"))
+
+    def test_without_remote_computes_here_and_plays_there(self):
+        self._stop(SPEAK_DEVICES="here office", IOREG_NS="100000000000", IDLE_office="3")
+        self.assertTrue(self._wait(lambda: self._sound("office").exists()))
+        self.assertEqual(self._sound("office").read_bytes(), b"PCM")
+        self.assertIn("speak.sh -v", self.log_file.read_text(encoding="utf-8"))
+
+    def test_here_without_remote_the_service_speaks_itself(self):
+        self._stop(SPEAK_DEVICES="here office", IOREG_NS="2000000000", IDLE_office="300")
+        self.assertTrue(self._wait(lambda: self.log_file.exists() and
+                                   "speak.sh -v" in self.log_file.read_text(encoding="utf-8")))
+        calls = self.log_file.read_text(encoding="utf-8")
+        self.assertNotIn("--deliver", calls)
+        self.assertTrue(calls.rstrip().endswith("-"), calls)
+
+    def test_linux_with_gnome_via_dbus(self):
+        # Without ioreg the command asks the Mutter IdleMonitor; gdbus reports milliseconds
+        import claude_speak
+        (self.bin / "ioreg").unlink()
+        gdbus = self.bin / "gdbus"
+        gdbus.write_text('#!/bin/sh\necho "(uint64 42000,)"\n', encoding="utf-8")
+        gdbus.chmod(0o755)
+        with mock.patch.dict(os.environ, {**self.env, "IDLE_office": "100"}):
+            self.assertEqual(claude_speak.choose_device(["here", "office"]), "here")
+        with mock.patch.dict(os.environ, {**self.env, "IDLE_office": "41"}):
+            self.assertEqual(claude_speak.choose_device(["here", "office"]), "office")
+
+    def test_prompt_ends_the_playback_also_without_remote(self):
+        import claude_speak
+        run_dir = self.tmp / "run" / "voicemill"
+        run_dir.mkdir(parents=True)
+        running = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                                    "claude_speak"], start_new_session=True)
+        (run_dir / f"running-{claude_speak._ident('abc')}-{running.pid}").touch()
+        try:
+            run = subprocess.run([sys.executable, str(SCRIPT), "prompt"],
+                                 input=json.dumps({"session_id": "abc", "prompt": "Shh"}),
+                                 text=True,
+                                 capture_output=True, timeout=20,
+                                 env={**self.env, "SPEAK_DEVICES": "here office"})
+            self.assertEqual(run.returncode, 0)
+            self.assertIsNotNone(running.wait(timeout=5))
+        finally:
+            running.kill()
+            running.wait()
+        self.assertIn("speak.sh --stop --source abc", self.log_file.read_text(encoding="utf-8"))
+
+    def test_no_device_answers(self):
+        import claude_speak
+        with mock.patch.dict(os.environ, self.env):
+            self.assertIsNone(claude_speak.choose_device(["asleep"]))
+
+
+class Check(unittest.TestCase):
+    """check: reads the hooks from settings.json under HOME and asks via a fake ssh. The
+    ssh answers --status, git describe and the query per device; a device named "asleep"
+    is not reachable."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="check"))
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        ssh = self.bin / "ssh"
+        ssh.write_text(
+            '#!/bin/sh\ntarget=""; last=""\n'
+            'for a; do target="$last"; last="$a"; done\n'
+            '[ "$target" = asleep ] && { echo "ssh: connect: Operation timed out" >&2; exit 255; }\n'
+            'case "$last" in\n'
+            '  *--status*) echo \'{"ok": true, "state": "ready"}\';;\n'
+            '  *describe*) echo v9.9.9;;\n'
+            '  *\'echo "idle\'*) echo "idle 12"; echo "player ffmpeg"\n'
+            '              [ "$target" = muted ] && echo "mute 1700000000";;\n'
+            'esac\n', encoding="utf-8")
+        ssh.chmod(0o755)
+        self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.tmp)}
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _settings(self, hooks: dict) -> None:
+        (self.tmp / ".claude").mkdir(exist_ok=True)
+        (self.tmp / ".claude" / "settings.json").write_text(json.dumps({"hooks": hooks}),
+                                                            encoding="utf-8")
+
+    @staticmethod
+    def _hook(command: str) -> list:
+        return [{"hooks": [{"type": "command", "command": command}]}]
+
+    def _default(self, devices: str = "office") -> None:
+        script = "python3 $HOME/vm/integrations/claude-code/claude_speak.py"
+        self._settings({
+            "Stop": self._hook(f"SPEAK_REMOTE=mac SPEAK_DEVICES='{devices}' {script} stop"),
+            "UserPromptSubmit": self._hook(f"SPEAK_REMOTE=mac {script} prompt")})
+
+    def _check(self, **env: str) -> tuple[int, str]:
+        run = subprocess.run([sys.executable, str(SCRIPT), "check"], stdin=subprocess.DEVNULL,
+                             text=True, capture_output=True, env={**self.env, **env}, timeout=30)
+        return run.returncode, run.stdout
+
+    def test_all_present(self):
+        self._default()
+        rc, out = self._check()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Variable  SPEAK_DEVICES=office", out)
+        self.assertIn("Compute   mac: ssh ok, v9.9.9", out)
+        self.assertIn("Service ready", out)
+        self.assertIn("Device    office: Idle 12 s, Player ffmpeg", out)
+        self.assertIn("Notification missing (optional)", out)
+        self.assertTrue(out.rstrip().endswith("Result: all present"), out)
+
+    def test_speak_off_is_a_notice(self):
+        self._default()
+        rc, out = self._check(SPEAK_OFF="1")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Notice: SPEAK_OFF=1: all hooks do nothing", out)
+        self.assertNotIn("Variable  SPEAK_OFF=1\n", out)  # only once, as a notice
+
+    def test_sleeping_device_is_a_notice(self):
+        self._default("office asleep")
+        rc, out = self._check()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Notice: asleep: ssh does not answer (ssh: connect: Operation timed out)",
+                      out)
+        self.assertIn("Result: all present (1 notice)", out)
+
+    def test_mute_is_a_notice(self):
+        self._default("office muted")
+        mute = self.tmp / ".cache" / "voicemill" / "mute"
+        mute.parent.mkdir(parents=True)
+        mute.write_text("", encoding="utf-8")  # created by hand, without a time
+        rc, out = self._check()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Mute      Notice: here, /speak unmute lifts it", out)
+        self.assertRegex(out, r"Mute      Notice: muted since \d{4}-\d\d-\d\d \d\d:\d\d, ")
+        self.assertNotIn("office since", out)
+        self.assertIn("Result: all present (2 notices)", out)
+
+    def test_if_no_device_answers_it_is_a_problem(self):
+        self._default("asleep")
+        rc, out = self._check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR: asleep: ssh does not answer", out)
+        self.assertIn("Result: 1 problem(s)", out)
+
+    def test_mismatched_variables_between_hooks(self):
+        script = "python3 $HOME/vm/integrations/claude-code/claude_speak.py"
+        self._settings({
+            "Stop": self._hook(f"SPEAK_REMOTE=mac SPEAK_DEVICES=office "
+                               f"SPEAK_VOICE=a {script} stop"),
+            # The prompt hook does not need SPEAK_DEVICES, only the remote mode
+            "UserPromptSubmit": self._hook(f"SPEAK_REMOTE=mac {script} prompt"),
+            "Notification": self._hook(f"SPEAK_DEVICES=office {script} notification")})
+        rc, out = self._check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR: SPEAK_REMOTE differs: Stop mac, UserPromptSubmit mac, "
+                      "Notification (not set)", out)
+        self.assertIn("Notice: SPEAK_VOICE differs", out)
+        self.assertNotIn("SPEAK_DEVICES differs", out)
+        self.assertIn("Result: 1 problem(s) (1 notice)", out)
+
+    def test_settings_file_instead_of_prefix(self):
+        # The same hook commands on every device, the values stand in the file
+        script = "python3 $HOME/vm/integrations/claude-code/claude_speak.py"
+        self._settings({"Stop": self._hook(f"{script} stop"),
+                        "UserPromptSubmit": self._hook(f"{script} prompt"),
+                        "Notification": self._hook(f"{script} notification")})
+        file = self.tmp / ".config" / "voicemill" / "speak.conf"
+        file.parent.mkdir(parents=True)
+        file.write_text("SPEAK_REMOTE=mac\nSPEAK_DEVICES='office'\n", encoding="utf-8")
+        rc, out = self._check()
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"File      {file}: 2 setting(s)", out)
+        self.assertIn("Variable  SPEAK_DEVICES=office", out)
+        self.assertIn("Compute   mac: ssh ok", out)
+        self.assertNotIn("differs", out)
+        # A prefix comes before the file, and then the hook differs
+        self._settings({"Stop": self._hook(f"SPEAK_REMOTE=computer {script} stop"),
+                        "UserPromptSubmit": self._hook(f"{script} prompt")})
+        rc, out = self._check()
+        self.assertIn("ERROR: SPEAK_REMOTE differs: Stop computer, UserPromptSubmit mac", out)
+        # A line that does not count is an error and comes only once
+        file.write_text("SPEAK_REMOTE=mac\nSPEAK_DEVICE=office\n", encoding="utf-8")
+        run = subprocess.run([sys.executable, str(SCRIPT), "check"], stdin=subprocess.DEVNULL,
+                             text=True, capture_output=True, env=self.env, timeout=30)
+        self.assertIn("File      ERROR: Line 2: SPEAK_DEVICE is not a setting",
+                      run.stdout)
+        self.assertNotIn("Line 2", run.stderr)
+
+    def test_missing_stop_hook_and_missing_settings(self):
+        self._settings({"UserPromptSubmit": self._hook("python3 x/claude_speak.py prompt")})
+        rc, out = self._check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR: Stop missing", out)
+        (self.tmp / ".claude" / "settings.json").unlink()
+        rc, out = self._check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not readable", out)
+
+    def test_prefix_comes_before_settings_and_environment(self):
+        # As with the hook: environment, over it env from settings.json, over that the prefix
+        script = "python3 $HOME/vm/integrations/claude-code/claude_speak.py"
+        (self.tmp / ".claude").mkdir(exist_ok=True)
+        (self.tmp / ".claude" / "settings.json").write_text(json.dumps({
+            "env": {"SPEAK_DEVICES": "asleep", "SPEAK_LOUDER": "5"},
+            "hooks": {"Stop": self._hook(f"SPEAK_REMOTE=mac SPEAK_DEVICES=office "
+                                         f"{script} stop"),
+                      "UserPromptSubmit": self._hook(f"SPEAK_REMOTE=mac {script} prompt")}}),
+            encoding="utf-8")
+        rc, out = self._check(SPEAK_DEVICES="terminal", SPEAK_LOUDER="9",
+                              SPEAK_TEMPO="1.2")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Variable  SPEAK_DEVICES=office", out)
+        self.assertIn("Variable  SPEAK_LOUDER=5", out)
+        self.assertIn("Variable  SPEAK_TEMPO=1.2", out)
+        self.assertNotIn("asleep", out)
+        self.assertNotIn("terminal", out)
+
+    def test_hooks_read(self):
+        import claude_speak
+        environment, registered, prefixes = claude_speak.hooks_read({
+            "env": {"SPEAK_LOUDER": 12, "SPEECH_SERVICE_IDLE": 3600, "OTHER": "x"},
+            "hooks": {"Stop": self._hook("SPEAK_REMOTE_REPO='~/R/vm' "
+                                         "python3 a/claude_speak.py stop"),
+                      "Notification": [{"matcher": "permission_prompt", "hooks": [
+                          {"type": "command", "command": "py claude_speak.py notification"}]}],
+                      "PreToolUse": self._hook("other.sh")}})
+        self.assertEqual(environment, {"SPEAK_LOUDER": "12", "SPEECH_SERVICE_IDLE": "3600"})
+        self.assertEqual(registered, {"Stop": ["stop"], "Notification": ["notification"]})
+        self.assertEqual(prefixes, {"Stop": {"SPEAK_REMOTE_REPO": "~/R/vm"},
+                                    "Notification": {}})
+        # Broken entries that Claude Code itself rejected must not abort check
+        self.assertEqual(claude_speak.hooks_read({
+            "env": ["SPEAK_LOUDER=12"],
+            "hooks": {"Stop": [{"hooks": [{"type": "command", "command": None}]}]}}),
+            ({}, {}, {}))
+        self.assertTrue(claude_speak._service(0, "[1]", "")[1])
+
+    def test_player_search_does_not_play(self):
+        import claude_speak
+        name = claude_speak.REMOTE_PLAYER_NAME
+        self.assertNotIn("exec", name)
+        for player in ("printf %s paplay;", "printf %s ffmpeg;", "printf %s ffplay;"):
+            self.assertIn(player, name)
+        self.assertNotIn("exec", claude_speak.REMOTE_STOP)
+
+
+if __name__ == "__main__":
+    unittest.main()

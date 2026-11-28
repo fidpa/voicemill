@@ -1,0 +1,1092 @@
+"""
+speech_service.py - Qwen3-TTS as a speech service: text in, speech right out of the speaker
+
+Called by speak.sh and runs in the venv .venv of this directory. Meant for short texts
+that should be audible at once, such as the answers of an AI assistant. For long texts
+narrate.sh remains the way (MP3, resume after an abort).
+
+Usage:
+    .venv/bin/python tools/speech_service.py [-v VOICE] [-t TEMPO] [--louder DB] [--keep-breath]
+        [--wait | --deliver | --file] [--source ID [--announce TEXT]] [TEXT | -]
+    .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]] | --status | --quit
+
+Design:
+    - A service keeps the model loaded and listens on a Unix socket
+      (SPEECH_SERVICE_SOCKET, default ~/Library/Caches/voicemill/speech_service.sock).
+      The first call starts it in the background; after IDLE seconds without a job it
+      ends itself and frees the roughly 2 GB of memory again. Only speak counts as a
+      job, not stop or status. SPEECH_SERVICE_IDLE in the environment or in the settings
+      file of the hook script sets another time (idle_default).
+    - The call returns as soon as the job is accepted (except with --wait). Jobs are
+      spoken in order; --stop aborts the current output and drops the queue. With
+      --source, jobs carry an ID of the caller, and --stop --source hits only that
+      caller's jobs. --announce names the caller when another one spoke last.
+    - The text is split into sentences and produced sentence by sentence while the
+      previous one is already playing. Short sentences are merged with the next one,
+      otherwise the output sounds choppy. Synthesis, check per chunk and voice clone
+      come from qwen.py, so that there is only one Qwen path.
+    - Tempo as in narrate.sh via ffmpeg atempo (pitch stays the same), breath
+      attenuated as there via breath.py; --keep-breath leaves it unchanged.
+    - --louder DB raises the voice, say against music in the background; a limiter
+      keeps the peaks below LIMIT_DB. Without the option the level stays as produced.
+    - Playback via the AudioPlayer of mlx-audio (sounddevice, buffered). With --deliver
+      the service plays nothing but writes the audio sentence by sentence as 16-bit PCM
+      (24 kHz, mono) to stdout. Called over ssh, a Mac computes this way for another
+      device that plays the audio itself; queue and stop per source still apply.
+      With --file the call stores the audio as MP3 (without ffmpeg as WAV) in FILE_DIR
+      and prints the path, for interfaces that play an audio file inside the answer
+      (such as T3 Code on a phone). What the service plays itself it stores as PCM in
+      LAST_PCM, also when aborted; the "Replay" shortcut of the hook script plays it again.
+      If the file MUTE lies next to it (/speak mute of the hook script), it plays nothing
+      itself and ends such jobs before the next sentence; --deliver stays.
+      While it plays itself, it also holds the lock LOCK there, which the player of the
+      hook script takes. Answers of other computers that play on this device thus run
+      before or after its own, not over it.
+    - Metal is not available in a macOS sandbox. Whoever starts the service from a
+      sandbox (say from an agent tool) gets an error message instead of speech; hooks
+      or a terminal start it outside.
+
+Protocol: one JSON line per connection, one JSON line as the reply.
+    {"cmd": "speak", "text": "...", "voice": "narrator", "tempo": 1.2, "louder": 0,
+     "source": "", "announce": "", "keep_breath": false, "wait": false}
+    {"cmd": "stop", "source": "", "else_current": false} | {"cmd": "status"} | {"cmd": "quit"}
+    A stop with source aborts only the jobs with the same source, without source all.
+    With else_current it hits, if the source has nothing, the job of another source that
+    the service is playing itself right now. The reply names in "hit" what it hit: own, current, none, all.
+    The announce text is put in front when another source spoke audibly last.
+    With "deliver": true (not together with wait) the service replies with the header
+    line {"ok": true, "format": "s16le", "rate": 24000, "channels": 1}, then raw audio
+    follows until the end of the connection.
+    If a field is missing or null, the default applies; a field with a type other than
+    above (say "false" as a string for keep_breath) the service rejects with ok false.
+"""
+
+import argparse
+import fcntl
+import io
+import json
+import logging
+import math
+import os
+import queue
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import qwen
+
+SCRIPT = Path(__file__).resolve()
+DEFAULT_SOCKET = Path.home() / "Library" / "Caches" / "voicemill" / "speech_service.sock"
+DEFAULT_LOG = Path.home() / "Library" / "Logs" / "voicemill" / "speech_service.log"
+DEFAULT_TEMPO = 1.20  # as in narrate.sh: about 150 words per minute
+IDLE = 20 * 60  # seconds without a job, after which the service ends itself
+# Different idle time (idle_default): from the environment or from the settings file of the
+# hook script. The service reads the file itself, because another device also starts it over
+# ssh, and that call does not know the file
+IDLE_NAME = "SPEECH_SERVICE_IDLE"
+IDLE_MIN = 60.0
+START_WAIT = 15.0  # seconds a call waits for the freshly started service
+QUIT_WAIT = 10.0  # seconds --quit waits for the end of the service
+MIN_SENTENCE = 40  # shorter sentences are merged with the next one
+PAUSE_SENTENCE = 0.25
+PAUSE_PARAGRAPH = 0.6
+MAX_REQUEST = 1_000_000  # bytes per request
+# Gain in dB. The voices are at about -21 LUFS, music on streaming services at about
+# -14 LUFS; +8 dB with limiter brought the German marketing.wav to -14 LUFS (2026-11-26)
+MAX_LOUDER = 15.0
+LIMIT_DB = -1.5  # ceiling of the limiter, headroom to 0 dBFS for peaks between the samples
+DELIVER_TIMEOUT = 120.0  # seconds sendall waits for a reading caller with --deliver
+# --file: fixed directory, so that a call as a sandbox exception writes nowhere else
+FILE_DIR = Path.home() / "Library" / "Caches" / "voicemill" / "files"
+FILE_AGE = 7 * 24 * 3600  # seconds; the next call deletes older files
+# Audio of the last own output, for "Replay" (claude_speak.py replay). The same place where a
+# player under the lock of the hook script records, therefore ~/.cache
+LAST_PCM = Path.home() / ".cache" / "voicemill" / "last.pcm"
+# Mute switch of the hook script (/speak mute), in the same directory as LAST_PCM: while the
+# file lies there, the service plays nothing itself. Delivery goes on, the device that
+# plays then decides about the sound
+MUTE = "mute"
+# Lock of the device that plays, as in the hook script (LOCK_PY). Another computer plays its
+# answers over ssh with this lock on this Mac. The service takes it while it plays itself,
+# otherwise both would sound over each other: a delivered job it ticks off as soon as the
+# audio is sent, and that is faster than the player there speaks. Instead of a PID the file
+# holds LOCK_HOLDER: the stop word sends SIGTERM to the PID there and would otherwise end the
+# whole service. What the service plays, the hook stops via the socket (--else-current)
+LOCK = "player.lock"
+LOCK_HOLDER = "service"
+LOCK_AGE = 600  # seconds; an older holder with a PID counts as hung, as in LOCK_PY
+LOCK_ROUND = 0.2  # seconds between two attempts
+
+log = logging.getLogger("speech_service")
+
+
+def socket_path() -> Path:
+    return Path(os.environ.get("SPEECH_SERVICE_SOCKET", DEFAULT_SOCKET))
+
+
+def config_path() -> Path:
+    """Settings file of the hook script (integrations/claude-code), the same place as there."""
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "voicemill" / "speak.conf"
+
+
+def _from_config(name: str) -> str | None:
+    """Value of a line NAME=VALUE from the settings file, read like config_read in the hook
+    script, so that the same line gives the same value here and there: the last line with the
+    name counts, values quoted as in the shell, # a comment only at the start of a word,
+    several words stay together. None without a file, without a line or for a line that
+    cannot be read."""
+    path = config_path()
+    try:
+        if not path.is_file():
+            return None  # also a pipe: it would hold the start of the service while reading
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return None
+    found = None
+    for line in text.splitlines():
+        left, equals, value = line.strip().partition("=")
+        if not equals or left.strip() != name or "\0" in value:
+            continue
+        try:
+            parts = shlex.split(_strip_comment(value))
+        except ValueError:
+            continue  # config_read reports the line and keeps an earlier value
+        found = parts[0] if len(parts) == 1 else shlex.join(parts)
+    return found
+
+
+def _strip_comment(value: str) -> str:
+    """Value up to the comment, like _strip_comment in the hook script: # starts it as in the
+    shell only at the start of a word and outside of quotes."""
+    open_quote = ""  # open quotation mark
+    escaped = False
+    word_start = True
+    for i, char in enumerate(value):
+        before, word_start = word_start, False
+        if escaped:
+            escaped = False
+        elif open_quote:
+            if char == open_quote:
+                open_quote = ""
+            elif char == "\\" and open_quote == '"':
+                escaped = True
+        elif char == "\\":
+            escaped = True
+        elif char in "'\"":
+            open_quote = char
+        elif char == "#" and before:
+            return value[:i]
+        elif char.isspace():
+            word_start = True
+    return value
+
+
+def idle_default() -> float:
+    """Seconds without a job after which the service ends: IDLE_NAME from the environment,
+    else from the settings file, else IDLE. Empty counts as unset. A value below IDLE_MIN,
+    not a number or infinite does not count; that goes to the log then."""
+    value, origin = os.environ.get(IDLE_NAME) or None, "environment"
+    if value is None:
+        value, origin = _from_config(IDLE_NAME) or None, str(config_path())
+    if value is None:
+        return IDLE
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = float("nan")
+    # Infinite would hold the roughly 2 GB until someone calls --quit; whoever wants that
+    # gives a large number
+    if not (seconds >= IDLE_MIN and math.isfinite(seconds)):  # also nan
+        log.warning("%s=%s from %s does not count (seconds, at least %g, finite), staying "
+                    "at %d", IDLE_NAME, value, origin, IDLE_MIN, IDLE)
+        return IDLE
+    return seconds
+
+
+# --- Text ------------------------------------------------------------------------------
+
+def chunks(text: str) -> list[tuple[str, bool]]:
+    """Split text into speech chunks; per chunk: text and whether it ends a paragraph."""
+    plan: list[tuple[str, bool]] = []
+    for paragraph in qwen.read_paragraphs(text):
+        sentences: list[str] = []
+        # Do not split after common abbreviations: "Dr. Smith" would otherwise get a sentence
+        # end with a pause in the middle of the name. A sentence that really ends with one of
+        # them stays with the next one in a chunk, which only shortens the pause between them
+        for sentence in re.split(r"(?<=[.!?:])(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!\bDr\.)"
+                                 r"(?<!\bSt\.)(?<!\bNo\.)(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)\s+",
+                                 paragraph.strip()):
+            if sentence:
+                sentences.extend(qwen.split_long(sentence) if len(sentence) > qwen.MAX_CHARS
+                                 else [sentence])
+        merged: list[str] = []
+        for sentence in sentences:
+            if (merged and len(merged[-1]) < MIN_SENTENCE
+                    and len(merged[-1]) + len(sentence) + 1 <= qwen.MAX_CHARS):
+                merged[-1] = f"{merged[-1]} {sentence}"
+            else:
+                merged.append(sentence)
+        # A short final sentence has no successor and would stay alone; as a chunk of its own
+        # without context it sounds choppy, and a final question then hardly rises
+        if (len(merged) > 1 and len(merged[-1]) < MIN_SENTENCE
+                and len(merged[-2]) + len(merged[-1]) + 1 <= qwen.MAX_CHARS):
+            merged[-2:] = [f"{merged[-2]} {merged[-1]}"]
+        plan.extend((s, i == len(merged) - 1) for i, s in enumerate(merged))
+    return plan
+
+
+def text_with_announcement(job: "Job", last_source: str) -> str:
+    """Put the announcement in front when another source spoke last. Not for the first job
+    after the start: with only one caller it would be pure noise then."""
+    if (job.announce and job.source and last_source
+            and job.source != last_source):
+        return f"{job.announce} {job.text}"
+    return job.text
+
+
+def voices() -> list[str]:
+    return sorted(f.stem for f in qwen.VOICES_DIR.glob("*.wav"))
+
+
+def filter_chain(tempo: float, louder: float) -> str:
+    """ffmpeg filter for tempo and gain; empty if both are neutral."""
+    filter_: list[str] = []
+    if abs(tempo - 1.0) >= 0.01:
+        filter_.append(f"atempo={tempo}")
+    if louder > 0:
+        # The limiter catches the peaks that the gain lifts above 0 dBFS;
+        # level=false, otherwise it evens out the loudness again by itself
+        filter_.append(f"volume={louder}dB,alimiter=limit={LIMIT_DB}dB:level=false")
+    return ",".join(filter_)
+
+
+def postprocess(audio: np.ndarray, tempo: float, louder: float) -> np.ndarray:
+    """Tempo via ffmpeg atempo (as narrate.sh) and gain by LOUDER dB with a limiter;
+    unchanged without ffmpeg."""
+    chain = filter_chain(tempo, louder)
+    if not chain:
+        return audio
+    try:
+        out = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(qwen.SAMPLE_RATE), "-ac", "1",
+             "-i", "pipe:0", "-af", chain, "-f", "f32le", "pipe:1"],
+            input=audio.astype(np.float32).tobytes(), capture_output=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        log.warning("Tempo and volume not applicable (%s), speaking unchanged", e)
+        return audio
+    return np.frombuffer(out.stdout, dtype=np.float32)
+
+
+# --- Service ---------------------------------------------------------------------------
+
+_TYPE_NAME = {str: "a string", float: "a number", bool: "true or false"}
+
+
+def _field(request: dict, name: str, expected_type: type, default):
+    """Field of a request with a type check; if it is missing or null, the default applies.
+    TypeError for a wrong type, ValueError for a number beyond float."""
+    value = request.get(name)
+    if value is None:
+        return default
+    if expected_type is float:
+        # bool is an int in Python; true as a tempo would be 1.0
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                return float(value)
+            except OverflowError:
+                raise ValueError(f"{name} is too large") from None
+    elif isinstance(value, expected_type):
+        return value
+    raise TypeError(f"{name} must be {_TYPE_NAME[expected_type]}")
+
+
+@dataclass
+class Job:
+    text: str
+    voice: str
+    tempo: float
+    keep_breath: bool
+    round: int
+    louder: float = 0.0
+    source: str = ""  # ID of the caller, such as a session; empty = without assignment
+    announce: str = ""  # put in front when another source spoke last
+    received: float = field(default_factory=time.monotonic)
+    done: threading.Event = field(default_factory=threading.Event)
+    abort: threading.Event = field(default_factory=threading.Event)
+    # Timings of this job for --wait; stays like this if it ends before speaking
+    result: dict = field(default_factory=lambda: {"aborted": True})
+    # With --deliver the connection of the caller: the audio goes there instead of into
+    # the speaker, so that another device can play it
+    target: socket.socket | None = None
+    # Waits for the lock of the player because another computer is speaking there: then this
+    # job is not the one playing, and a stop with else_current does not hit it
+    waiting: bool = False
+
+    def over(self, round: int) -> bool:
+        return self.round != round or self.abort.is_set()
+
+
+class Service:
+    def __init__(self, path: Path, idle: float):
+        self.path = path
+        self.idle = idle
+        self.jobs: queue.Queue[Job] = queue.Queue()
+        self.round = 0  # --stop counts up; older jobs are dropped
+        self.state = "loading"
+        self.error = ""
+        self.load_time = 0.0
+        self.last: dict = {}
+        self.speaking = False
+        self.active = time.monotonic()
+        self.end = threading.Event()
+        self.player = None
+        self.current: Job | None = None
+        self.last_source = ""  # source of the job spoken audibly last
+        self._stopped: dict[str, float] = {}  # source -> time of its last stop
+        # Stop comes from a connection thread, playback runs in the speaker thread;
+        # without a lock both close the same stream (AttributeError in stop_stream).
+        # Every access that starts or closes the stream therefore runs under it.
+        self._player_lock = threading.Lock()
+
+    # Network
+    def run(self) -> int:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # The lock belongs to the running service as long as it lives; the kernel frees it at
+        # process end. A second start (two callers at once) ends here, and a leftover socket
+        # without the lock is safely orphaned. The file hangs on self, because CPython would
+        # otherwise close the descriptor by refcount and lose the lock.
+        self._lock = open(self.path.with_suffix(".lock"), "w")
+        try:
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._lock.close()
+            log.info("Service already running: %s", self.path)
+            return 0
+        server = None
+        try:
+            # Inside try, so that an error while setting up (path too long, sandbox) also
+            # frees socket and lock
+            self.path.unlink(missing_ok=True)
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old = os.umask(0o077)
+            try:
+                server.bind(str(self.path))
+            finally:
+                os.umask(old)
+            server.listen(8)
+            server.settimeout(1.0)
+            # signal.signal works only in the main thread; embedded in a thread (say in the
+            # tests) the caller ends the service via end.set() or {"cmd": "quit"}
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGTERM, lambda *_: self.end.set())
+            log.info("Service listening on %s, ends after %g s without a job", self.path,
+                     self.idle)
+
+            threading.Thread(target=self._speaker, daemon=True).start()
+            while not self.end.is_set():
+                try:
+                    conn, _ = server.accept()
+                except TimeoutError:
+                    if self._idle_over():
+                        log.info("%d s without a job, service ends", self.idle)
+                        break
+                    continue
+                threading.Thread(target=self._connection, args=(conn,), daemon=True).start()
+        finally:
+            if server is not None:
+                server.close()
+            self.path.unlink(missing_ok=True)
+            if self.player is not None:
+                self.player.flush()
+            # Only after removing the socket: as long as the lock holds, no second service
+            # starts that would still find the socket
+            self._lock.close()
+        return 0
+
+    def _idle_over(self) -> bool:
+        return (not self.speaking and self.jobs.empty()
+                and time.monotonic() - self.active > self.idle)
+
+    def _connection(self, conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(10)
+            try:
+                request = json.loads(_read_line(conn))
+                reply = self._handle(request, conn)
+                if reply is None:  # --deliver: header line and audio are already sent
+                    return
+            except (ValueError, OSError) as e:
+                reply = {"ok": False, "error": f"Invalid request: {e}"}
+            except Exception as e:  # the caller should get a reply, not an empty {}
+                log.exception("Request failed")
+                reply = {"ok": False, "error": f"Internal error: {e}"}
+            try:
+                conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode())
+            except OSError:
+                pass
+
+    def _handle(self, request: dict, conn: socket.socket | None = None) -> dict | None:
+        if not isinstance(request, dict):
+            return {"ok": False, "error": "Request must be a JSON object"}
+        cmd = request.get("cmd")
+        if cmd == "status":
+            return {"ok": True, "state": self.state, "error": self.error,
+                    "load_time_s": round(self.load_time, 1), "speaking": self.speaking,
+                    "queue": self.jobs.qsize(), "last_job": self.last}
+        if cmd == "stop":
+            try:
+                source = _field(request, "source", str, "")
+                else_current = _field(request, "else_current", bool, False)
+            except TypeError as e:
+                return {"ok": False, "error": str(e)}
+            return {"ok": True, "hit": self._stop(source, else_current)}
+        if cmd == "quit":
+            self._stop()
+            self.end.set()
+            return {"ok": True}
+        if cmd != "speak":
+            return {"ok": False, "error": f"Unknown command: {cmd}"}
+        if self.state == "error":
+            return {"ok": False, "error": self.error}
+        # Types first: str() made the spoken text "None" out of null, bool() a True out of
+        # "false", and float() on a huge number raised OverflowError
+        try:
+            text = _field(request, "text", str, "").strip()
+            voice = _field(request, "voice", str, "") or qwen.DEFAULT_VOICE
+            tempo = _field(request, "tempo", float, DEFAULT_TEMPO)
+            louder = _field(request, "louder", float, 0.0)
+            source = _field(request, "source", str, "")
+            announce = _field(request, "announce", str, "").strip()
+            keep_breath = _field(request, "keep_breath", bool, False)
+            wait = _field(request, "wait", bool, False)
+            deliver = _field(request, "deliver", bool, False)
+        except (TypeError, ValueError) as e:
+            return {"ok": False, "error": str(e)}
+        if deliver and (wait or conn is None):
+            return {"ok": False, "error": "deliver does not work together with wait"}
+        if not text:
+            return {"ok": False, "error": "No text"}
+        if voice not in voices():
+            return {"ok": False, "error": f"Unknown voice: {voice}"}
+        if not 0.5 <= tempo <= 2.0:
+            return {"ok": False, "error": "Tempo must be between 0.5 and 2.0"}
+        if not 0.0 <= louder <= MAX_LOUDER:
+            return {"ok": False, "error": f"Louder must be between 0 and {MAX_LOUDER:g} dB"}
+        # Only a job counts as activity. Status and stop do not: the hook for Claude Code
+        # also stops in sessions without conversation mode, with SPEAK_INTERRUPT=1 on every
+        # input, and would otherwise keep the service and its model alive without limit
+        self.active = time.monotonic()
+        job = Job(text=text, voice=voice, tempo=tempo, keep_breath=keep_breath,
+                  round=self.round, louder=louder, source=source, announce=announce,
+                  target=conn if deliver else None)
+        if deliver:
+            return self._deliver(job, conn)
+        self.jobs.put(job)
+        if wait:
+            while not job.done.wait(1.0):
+                if self.end.is_set():
+                    break
+            return {"ok": True, "job": job.result}
+        return {"ok": True, "queue": self.jobs.qsize()}
+
+    def _deliver(self, job: Job, conn: socket.socket) -> None:
+        """Send the header line, queue the job and keep the connection open until the
+        speaker has sent the audio. Then _connection closes it, and the caller sees from the
+        end of file that nothing more comes."""
+        header = {"ok": True, "format": "s16le", "rate": qwen.SAMPLE_RATE, "channels": 1}
+        try:
+            conn.sendall((json.dumps(header) + "\n").encode())
+        except OSError:
+            return None
+        # A chunk of audio can take longer than the 10 s for requests, and sendall
+        # waits as long as the caller does not read
+        conn.settimeout(DELIVER_TIMEOUT)
+        self.jobs.put(job)
+        while not job.done.wait(1.0):
+            if self.end.is_set():
+                break
+        return None
+
+    def _stop(self, source: str = "", else_current: bool = False) -> str:
+        """Abort the output. With source only the jobs of this caller, otherwise all:
+        if several sessions run side by side, a stop in one should not cut off the answer of
+        the other. If a stop with source finds nothing and else_current is set, it hits the
+        job of another source that the service is playing itself right now (not a delivered
+        one), without the queue: a stop word arrives in the window with the focus, but maybe
+        another session spoke. Returns what was hit: "own", "current", "none" or, without
+        source, "all"."""
+        # Everything under the player lock: the speaker queues audio only under it and checks
+        # then whether its job is over. Without it the speaker could start the next job
+        # between marking and flush, and the flush hit that job's audio
+        with self._player_lock:
+            if source:
+                # The time first: a job the speaker has already taken from the queue but not
+                # yet set as current would otherwise be found by neither of the two checks
+                # below; _take compares with this time
+                self._stopped[source] = time.monotonic()
+                queued_found = False
+                with self.jobs.mutex:
+                    for queued in self.jobs.queue:
+                        if queued.source == source:
+                            queued.abort.set()
+                            queued_found = True
+                current = self.current
+                if current is not None and current.source == source:
+                    hit = "own"
+                elif (current is not None and current.target is None and not current.waiting
+                      and else_current and not queued_found):
+                    # Only what the service plays itself: a delivered job is often the next
+                    # answer, still waiting for the lock of the player on the device; what
+                    # plays there the caller stops at the lock. The same holds for an own job
+                    # that waits for the lock here
+                    hit = "current"
+                else:
+                    return "own" if queued_found else "none"
+                current.abort.set()
+            else:
+                self.round += 1
+                while True:
+                    try:
+                        self.jobs.get_nowait().done.set()
+                    except queue.Empty:
+                        break
+                current = self.current
+                hit = "all"
+            if current is not None and current.target is not None:
+                # With --deliver the speaker may hang in sendall if the caller no longer
+                # reads (network gone). It would see the flag only after DELIVER_TIMEOUT;
+                # shutdown makes sendall fail at once
+                try:
+                    current.target.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            if self.player is not None:
+                self.player.flush()
+            return hit
+
+    def _take(self, job: Job) -> bool:
+        """Set a job from the queue as current; False if it is already stopped."""
+        # Set first, then check: a stop for this source then sees the job as current, or
+        # its time is already in _stopped
+        self.current = job
+        if job.source and job.received <= self._stopped.get(job.source, -1.0):
+            job.abort.set()
+        if job.over(self.round):
+            self.current = None
+            job.done.set()
+            return False
+        return True
+
+    # Speaking
+    def _speaker(self) -> None:
+        start = time.monotonic()
+        try:
+            # Heavy imports only here: the socket is already up, and the caller does not
+            # have to wait for loading
+            from mlx_audio.tts.audio_player import AudioPlayer
+            from mlx_audio.tts.utils import load_model
+            from mlx_audio.utils import load_audio
+
+            model = load_model(qwen.MODEL)
+            from breath import attenuate
+        except Exception as e:  # every loading error should reach the caller
+            self.state, self.error = "error", f"Model cannot be loaded: {e}"
+            log.error("%s", self.error)
+            self._stop()
+            return
+        self.load_time = time.monotonic() - start
+        self.player = AudioPlayer(sample_rate=qwen.SAMPLE_RATE)
+        self.state = "ready"
+        log.info("Model loaded in %.1f s", self.load_time)
+
+        refs: dict[str, tuple] = {}
+        while not self.end.is_set():
+            try:
+                job = self.jobs.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            if not self._take(job):
+                continue
+            self.speaking = True
+            try:
+                if job.voice not in refs:
+                    refs[job.voice] = (
+                        load_audio(str(qwen.VOICES_DIR / f"{job.voice}.wav"),
+                                   sample_rate=qwen.SAMPLE_RATE),
+                        (qwen.VOICES_DIR / f"{job.voice}.txt").read_text(
+                            encoding="utf-8").strip())
+                job.text = text_with_announcement(job, self.last_source)
+                self._speak(model, job, *refs[job.voice],
+                            None if job.keep_breath else attenuate)
+                if job.result.get("audio_s"):
+                    self.last_source = job.source
+            except Exception as e:
+                # Without this the speaker thread ended, say when there is no output device,
+                # and the service would keep accepting jobs without ever speaking
+                log.exception("Job failed")
+                job.result = {"aborted": True, "error": str(e)}
+                with self._player_lock:
+                    try:
+                        self.player.flush()
+                    except Exception:
+                        log.exception("Player not reset")
+            finally:
+                self.current = None
+                self.speaking = False
+                self.active = time.monotonic()
+                job.done.set()
+
+    def _speak(self, model, job: Job, ref_audio, ref_text: str, attenuate) -> None:
+        # The lock is taken before the first chunk: if the job waits, the computing after it
+        # costs only the time until the first sound, and the mute switch still acts before it
+        lock = self._lock_take(job) if job.target is None else None
+        try:
+            self._output(model, job, ref_audio, ref_text, attenuate)
+        finally:
+            if lock is not None:
+                lock.close()
+
+    def _lock_take(self, job: Job):
+        """LOCK next to LAST_PCM for a job the service plays itself. Waits in rounds until it
+        is free or the job is over; then None. Without a usable lock file also None, and the
+        service plays without the lock, like the player in LOCK_PY."""
+        path = LAST_PCM.with_name(LOCK)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            file = open(path, "a+")
+        except OSError as e:
+            log.warning("Player lock not usable, playing without it: %s", e)
+            return None
+        begin = time.monotonic()
+        try:
+            while True:
+                try:
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    pass
+                if self.end.is_set():
+                    job.abort.set()
+                if job.over(self.round):
+                    file.close()
+                    return None
+                job.waiting = True
+                _end_hung(file)
+                time.sleep(LOCK_ROUND)
+            file.seek(0)
+            file.truncate()
+            file.write(f"{LOCK_HOLDER} {int(time.time())}")
+            file.flush()
+        except OSError as e:
+            log.warning("Player lock not usable, playing without it: %s", e)
+            file.close()
+            return None
+        finally:
+            job.waiting = False
+        if (waited := time.monotonic() - begin) >= LOCK_ROUND:
+            log.info("Waited %.1f s for the player lock", waited)
+        return file
+
+    def _output(self, model, job: Job, ref_audio, ref_text: str, attenuate) -> None:
+        plan = chunks(job.text)
+        sound: list[bytes] = []  # what the speaker gets, for LAST_PCM
+        first_audio = None
+        compute = breath = audio_s = 0.0
+        skipped = 0
+        for sentence, paragraph_end in plan:
+            if job.target is None and LAST_PCM.with_name(MUTE).exists():
+                # Also for a job that arrived after the stop of the mute switch
+                log.info("Muted, job ended without sound")
+                job.abort.set()
+            if job.over(self.round):
+                break
+            t = time.monotonic()
+            audio = None
+            for _ in range(qwen.MAX_ATTEMPTS):
+                audio = qwen.synthesize_chunk(model, sentence, ref_audio, ref_text)
+                if audio is not None:
+                    break
+            compute += time.monotonic() - t
+            if audio is None:
+                skipped += 1
+                log.error("Chunk skipped: %.80s", sentence)
+                continue
+            if attenuate is not None:
+                t = time.monotonic()
+                audio, _ = attenuate(audio, qwen.SAMPLE_RATE)
+                breath += time.monotonic() - t
+            audio = postprocess(audio, job.tempo, job.louder)
+            pause = PAUSE_PARAGRAPH if paragraph_end else PAUSE_SENTENCE
+            audio = np.concatenate([audio, np.zeros(int(qwen.SAMPLE_RATE * pause), np.float32)])
+            if job.target is not None:
+                # Audio to the caller instead of the speaker. If its connection breaks
+                # (player ended, network gone), the job ends here
+                if job.over(self.round) or not _pcm_send(job.target, audio):
+                    job.abort.set()
+                    break
+            else:
+                # Check and queue under the lock, otherwise a chunk still lands in the
+                # buffer after a stop
+                with self._player_lock:
+                    if job.over(self.round):
+                        break
+                    self.player.queue_audio(audio)
+                sound.append(pcm(audio))
+            audio_s += len(audio) / qwen.SAMPLE_RATE
+            if first_audio is None:
+                first_audio = time.monotonic() - job.received
+        if job.target is None:
+            # A short job never reaches the buffer limit of the player, then only
+            # wait_for_drain starts the stream. That happens here under the lock: without it
+            # a simultaneous stop closed the stream in the middle of starting (AttributeError)
+            with self._player_lock:
+                if (not job.over(self.round) and not self.player.playing
+                        and self.player.buffered_samples() > 0):
+                    self.player.start_stream()
+            if not job.over(self.round):
+                self.player.wait_for_drain()
+            with self._player_lock:
+                self.player.stop_stream()
+            last_write(b"".join(sound))
+        job.result = self.last = {
+            "chunks": len(plan), "skipped": skipped,
+            "first_audio_s": round(first_audio or 0.0, 2),
+            "compute_s": round(compute, 2), "breath_s": round(breath, 2),
+            "audio_s": round(audio_s, 1), "aborted": job.over(self.round),
+            "delivered": job.target is not None}
+        log.info("Job: %s", json.dumps(self.last, ensure_ascii=False))
+
+
+def pcm(audio: np.ndarray) -> bytes:
+    """float32 in the range -1 to 1 as 16-bit PCM, little endian, as players expect it."""
+    return (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+
+
+def last_write(data: bytes) -> None:
+    """Audio of the last own output to LAST_PCM, also when aborted; nothing without audio."""
+    if not data:
+        return
+    new = LAST_PCM.with_name(f"{LAST_PCM.name}.{os.getpid()}")
+    try:
+        LAST_PCM.parent.mkdir(parents=True, exist_ok=True)
+        new.write_bytes(data)
+        os.replace(new, LAST_PCM)
+    except OSError as e:
+        log.warning("Last output not saved: %s", e)
+
+
+def _end_hung(file) -> None:
+    """Like LOCK_PY in the hook script: if a player with a PID holds the lock longer than
+    LOCK_AGE, it hangs (say a broken connection), and it is ended. LOCK_HOLDER is not a PID,
+    this never ends the service."""
+    try:
+        file.seek(0)
+        pid, since = file.read().split()[:2]
+        if int(pid) > 0 and time.time() - float(since) > LOCK_AGE:
+            os.kill(int(pid), signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+
+
+def _pcm_send(conn: socket.socket, audio: np.ndarray) -> bool:
+    try:
+        conn.sendall(pcm(audio))
+        return True
+    except OSError as e:
+        log.info("Caller takes no more audio (%s), job ends", e)
+        return False
+
+
+# --- Caller ----------------------------------------------------------------------------
+
+def _read_line(conn: socket.socket) -> str:
+    data = b""
+    while not data.endswith(b"\n"):
+        part = conn.recv(65536)
+        if not part:
+            break
+        data += part
+        if len(data) > MAX_REQUEST:
+            raise ValueError("Request too large")
+    return data.decode("utf-8")
+
+
+def _reachable(path: Path) -> bool:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(str(path))
+        return True
+    except OSError:
+        return False
+
+
+def await_end(path: Path, deadline: float = QUIT_WAIT) -> bool:
+    """After "quit": wait until the service frees its lock; True as soon as it is free. It
+    still accepts connections for up to a second after end.set() and closes them without a
+    reply; a call right after would otherwise report "unknown error". It removes the socket
+    before the lock, so waiting for the socket alone was not enough: a new service in this
+    gap found the lock still taken and ended."""
+    end = time.monotonic() + deadline
+    while True:
+        try:
+            with open(path.with_suffix(".lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            pass
+        except OSError:
+            return not path.exists()
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.1)
+
+
+def send(request: dict, timeout: float | None = 10.0) -> dict:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(str(socket_path()))
+        s.sendall((json.dumps(request, ensure_ascii=False) + "\n").encode())
+        return json.loads(_read_line(s) or "{}")
+
+
+def receive(request: dict, output) -> int:
+    """Send a job with deliver and write the audio to output until the service closes the
+    connection. Meant for a call over ssh whose stdout a player on another device reads."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(str(socket_path()))
+        s.sendall((json.dumps({**request, "deliver": True}, ensure_ascii=False) + "\n").encode())
+        # Read the header line by hand: _read_line reads in large pieces and would otherwise
+        # swallow the start of the audio that follows right after the line end
+        buffer = b""
+        while b"\n" not in buffer:
+            part = s.recv(65536)
+            if not part:
+                break
+            buffer += part
+        header, _, sound = buffer.partition(b"\n")
+        reply = json.loads(header or b"{}")
+        if not reply.get("ok"):
+            log.error("%s", reply.get("error", "unknown error"))
+            return 1
+        try:
+            # What came along after the header line first; then read until the end. Mostly
+            # the header line comes alone, the first audio only seconds later
+            if sound:
+                output.write(sound)
+                output.flush()
+            while part := s.recv(65536):
+                output.write(part)
+                output.flush()
+        except BrokenPipeError:
+            # The player was ended, say by a stop; the service notices it from the closed
+            # socket and aborts the job. stdout to /dev/null: otherwise Python flushes it again
+            # on exit, reports "Exception ignored" and ends with exit 120 (recipe from the
+            # Python docs on SIGPIPE)
+            try:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), output.fileno())
+            except (OSError, ValueError):  # output without a descriptor, say in tests
+                pass
+            return 0
+    return 0
+
+
+def file_write(request: dict) -> Path | None:
+    """Fetch the audio as with --deliver and store it as MP3 in FILE_DIR, without ffmpeg as
+    WAV. Meant for interfaces that play an audio file inside the answer, say on a phone.
+    This call deletes files older than FILE_AGE; None if no audio came."""
+    buffer = io.BytesIO()
+    if receive(request, buffer) != 0:
+        return None
+    pcm = buffer.getvalue()
+    if not pcm:
+        log.error("No audio delivered")
+        return None
+    FILE_DIR.mkdir(parents=True, exist_ok=True)
+    limit = time.time() - FILE_AGE
+    for old in FILE_DIR.glob("speak-*"):
+        try:
+            if old.stat().st_mtime < limit:
+                old.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass  # a second call was faster
+    name = f"speak-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    target = FILE_DIR / f"{name}.mp3"
+    try:
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "s16le", "-ar", str(qwen.SAMPLE_RATE),
+                        "-ac", "1", "-i", "pipe:0", "-b:a", "64k", "-y", str(target)],
+                       input=pcm, capture_output=True, check=True)
+        return target
+    except (OSError, subprocess.CalledProcessError) as e:
+        log.warning("No MP3 (%s), storing WAV", e)
+        target.unlink(missing_ok=True)  # an aborted ffmpeg would otherwise leave half an MP3
+    target = target.with_suffix(".wav")
+    with wave.open(str(target), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(qwen.SAMPLE_RATE)
+        w.writeframes(pcm)
+    return target
+
+
+def service_start() -> bool:
+    """Start the service in the background if it is not running; True as soon as it is
+    reachable."""
+    path = socket_path()
+    if _reachable(path):
+        return True
+    DEFAULT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(DEFAULT_LOG, "a", encoding="utf-8") as log_file:
+        subprocess.Popen([sys.executable, str(SCRIPT), "--serve"], stdin=subprocess.DEVNULL,
+                         stdout=log_file, stderr=log_file, start_new_session=True,
+                         env={**os.environ, "HF_HUB_VERBOSITY": "error"})
+    deadline = time.monotonic() + START_WAIT
+    while time.monotonic() < deadline:
+        if _reachable(path):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Qwen3-TTS speech service: speak text right away")
+    parser.add_argument("text", nargs="?", help="text to speak; if it is missing or -, it "
+                                                "comes from stdin")
+    parser.add_argument("-v", "--voice", default=qwen.DEFAULT_VOICE,
+                        help=f"voice from voices/ (default: {qwen.DEFAULT_VOICE})")
+    parser.add_argument("-t", "--tempo", type=float, default=DEFAULT_TEMPO,
+                        help=f"speaking tempo 0.5 to 2.0 (default: {DEFAULT_TEMPO})")
+    # No short form: -l means --list in narrate.sh
+    parser.add_argument("--louder", type=float, default=0.0, metavar="DB",
+                        help=f"voice 0 to {MAX_LOUDER:g} dB louder, with limiter "
+                             "(default: 0; against music in the background about 8)")
+    parser.add_argument("--keep-breath", action="store_true", help="do not attenuate breathing")
+    parser.add_argument("--wait", action="store_true",
+                        help="return only when the text has been spoken, and show timings")
+    parser.add_argument("--deliver", action="store_true",
+                        help="do not play the audio but write it as 16-bit PCM (24 kHz, mono) "
+                             "to stdout, say for a player on another device")
+    parser.add_argument("--file", action="store_true",
+                        help="do not play the audio but store it as MP3 (without ffmpeg as "
+                             f"WAV) under {FILE_DIR} and print the path")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--stop", action="store_true", help="abort the output, empty the queue")
+    group.add_argument("--status", action="store_true", help="show the state of the service")
+    group.add_argument("--quit", action="store_true", help="end the service")
+    group.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--source", default="",
+                        help="ID of the caller, such as a session; --stop with --source "
+                             "aborts only its jobs")
+    parser.add_argument("--else-current", action="store_true",
+                        help="with --stop --source: if the source has nothing running, abort "
+                             "the running job of another source; prints what was hit "
+                             "(own, current, none)")
+    parser.add_argument("--announce", default="",
+                        help="with --source: sentence put in front when another source spoke "
+                             "last, such as \"From project X.\"")
+    parser.add_argument("--idle", type=float, default=None, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING,
+                        format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    log.setLevel(logging.INFO)
+
+    if args.serve:
+        idle = args.idle if args.idle is not None else idle_default()
+        return Service(socket_path(), idle).run()
+
+    if args.stop or args.status or args.quit:
+        else_current = args.stop and args.else_current
+        if not _reachable(socket_path()):
+            if args.status:
+                print(json.dumps({"ok": True, "state": "off"}))
+            elif else_current:
+                print("none")
+            return 0
+        cmd = "stop" if args.stop else "status" if args.status else "quit"
+        request = {"cmd": cmd, "source": args.source}
+        if else_current:
+            request["else_current"] = True
+        reply = send(request)
+        if args.status:
+            print(json.dumps(reply, ensure_ascii=False, indent=2))
+        elif else_current:
+            # A service that started before the update does not know the field
+            print(reply.get("hit", "unknown"))
+        elif args.quit and reply.get("ok") and not await_end(socket_path()):
+            log.error("Service not ended after %g s", QUIT_WAIT)
+            return 1
+        return 0 if reply.get("ok") else 1
+
+    if args.deliver + args.wait + args.file > 1:
+        log.error("--wait, --deliver and --file exclude each other")
+        return 1
+    if not 0.5 <= args.tempo <= 2.0:
+        log.error("Tempo %s is not between 0.5 and 2.0", args.tempo)
+        return 1
+    if not 0.0 <= args.louder <= MAX_LOUDER:
+        log.error("Louder %s is not between 0 and %g dB", args.louder, MAX_LOUDER)
+        return 1
+    if args.voice not in voices():
+        log.error("Unknown voice: %s (available: %s)", args.voice, ", ".join(voices()))
+        return 1
+    text = sys.stdin.read() if args.text in (None, "-") else args.text
+    if not text.strip():
+        log.error("No text")
+        return 1
+    try:
+        started = service_start()
+    except OSError as e:
+        log.error("Service cannot be started: %s", e)
+        return 1
+    if not started:
+        log.error("Service not reachable, see %s", DEFAULT_LOG)
+        return 1
+    request = {"cmd": "speak", "text": text, "voice": args.voice, "tempo": args.tempo,
+               "louder": args.louder, "source": args.source, "announce": args.announce,
+               "keep_breath": args.keep_breath}
+    if args.deliver:
+        try:
+            return receive(request, sys.stdout.buffer)
+        except (OSError, ValueError) as e:
+            log.error("Service does not reply: %s", e)
+            return 1
+    if args.file:
+        try:
+            path = file_write(request)
+        except (OSError, ValueError) as e:
+            log.error("File not produced: %s", e)
+            return 1
+        if path is None:
+            return 1
+        print(path)
+        return 0
+    try:
+        reply = send({**request, "wait": args.wait},
+                     timeout=None if args.wait else 10.0)
+    except OSError as e:
+        log.error("Service does not reply: %s", e)
+        return 1
+    if not reply.get("ok"):
+        log.error("%s", reply.get("error", "unknown error"))
+        return 1
+    if args.wait:
+        print(json.dumps(reply.get("job", {}), ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

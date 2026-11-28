@@ -1,0 +1,33 @@
+# Ruff configuration, deliberately explicit.
+#
+# The rule selection is fixed here because Ruff's default selection grows with
+# every version; a bare `ruff check` would otherwise test against a moving target.
+# What we look for are real errors (syntax, undefined names, unused imports),
+# not reformatting. That is why there is no `ruff format` check.
+#
+# BLE (blanket `except Exception`) is left out on purpose: pdf_to_text.py catches
+# every exception while reading damaged or unusual PDFs and falls back to a
+# simpler path.
+
+target-version = "py310"
+line-length = 100
+
+[lint]
+select = [
+    "E4",  # pycodestyle: imports
+    "E7",  # pycodestyle: statements
+    "E9",  # pycodestyle: runtime and syntax errors
+    "F",   # pyflakes
+    "W",   # pycodestyle: warnings
+    "I",   # isort
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+    "EXE", # shebang and file permissions must match
+    "RUF",
+]
+ignore = [
+    # The read-aloud text searches for and replaces typographic characters (en dash,
+    # non-breaking space) on purpose. The characters are the subject of the code
+    # there, not a typo.
+    "RUF001",
+]

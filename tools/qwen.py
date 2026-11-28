@@ -1,0 +1,274 @@
+"""
+qwen.py - Qwen3-TTS for narrate.sh (text file -> WAV, 24 kHz mono)
+
+Called by narrate.sh and runs in the venv .venv of this directory
+(mlx-audio, Apple Silicon GPU).
+
+Usage:
+    .venv/bin/python tools/qwen.py [--voice NAME] [--chunks DIR] INPUT.txt OUTPUT.wav
+
+What happens:
+    - Voice: clone of a reference recording voices/NAME.wav (spoken text in
+      NAME.txt), default "narrator"; narrate.sh -l lists all. The references come from
+      the VoiceDesign model; description and recipe are in the README.
+      Cloning instead of a description, because VoiceDesign rolls the voice anew for
+      every chunk and skipped sentences in long texts (test of 2026-10-23, German text).
+    - Paragraphs: if the text contains blank lines, they separate the paragraphs and
+      single line breaks are joined (pdftotext, hard-wrapped .txt).
+      Without blank lines every line is a paragraph (output of readaloud.py).
+    - Long paragraphs are split at sentence ends into chunks of up to MAX_CHARS,
+      overlong sentences as a fallback at a semicolon, comma or space. The model
+      produces long chunks unreliably.
+    - Pauses: PAUSE_CHUNK between chunks of a paragraph, PAUSE_PARAGRAPH after
+      every paragraph.
+    - Check per chunk: no audio or a stop at the token limit (the model finds no end
+      and produces noise) counts as a failed attempt; after MAX_ATTEMPTS failed
+      attempts the run stops with exit 1.
+    - Breath: Qwen breathes in audibly, above all at the start of every chunk.
+      breath.py detects the breaths (model Respiro-en) and attenuates them by 18 dB
+      without cutting anything out. --keep-breath leaves the breath unchanged.
+    - Every chunk is written to the WAV at once (no collecting in memory).
+    - Resume: with --chunks DIR every finished chunk is also stored as a WAV in DIR,
+      named after its number and a checksum. The checksum covers everything that
+      determines the sound: chunk text, model, voice and --keep-breath. A restart
+      takes over matching chunks and produces only the missing ones; files that no
+      longer match are deleted. narrate.sh deletes the directory after the finished
+      MP3.
+    - The model is downloaded on the first run to ~/.cache/huggingface (about 2 GB).
+"""
+
+import argparse
+import hashlib
+import logging
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+MODEL = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit"
+VOICES_DIR = SCRIPT_DIR.parent / "voices"
+DEFAULT_VOICE = "narrator"
+MAX_CHARS = 450
+PAUSE_CHUNK = 0.35
+PAUSE_PARAGRAPH = 0.8
+SAMPLE_RATE = 24000
+# 12 tokens per second of audio; measured about 1 token per character (German text).
+# Factor 3 allows slow speech and cuts off a chunk that finds no end.
+TOKENS_PER_CHAR = 3
+MIN_TOKENS = 240
+MAX_ATTEMPTS = 2
+CHUNK_FILE_RE = re.compile(r"^\d{5}_[0-9a-f]{16}\.wav(\.tmp)?$")
+
+log = logging.getLogger("qwen")
+
+
+def read_paragraphs(text: str) -> list[str]:
+    """Paragraphs: blank lines separate them if there are any; otherwise every line is one."""
+    if re.search(r"\n\s*\n", text):
+        blocks = re.split(r"\n\s*\n", text)
+        return [" ".join(b.split()) for b in blocks if b.strip()]
+    return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+
+
+def split_long(sentence: str) -> list[str]:
+    """Split a sentence over MAX_CHARS at a semicolon, comma or, last, at a space."""
+    parts: list[str] = []
+    rest = sentence
+    while len(rest) > MAX_CHARS:
+        window = rest[:MAX_CHARS]
+        cut = max(window.rfind("; "), window.rfind(", "))
+        if cut < MAX_CHARS // 3:
+            cut = window.rfind(" ")
+        if cut <= 0:
+            cut = MAX_CHARS - 1
+        parts.append(rest[:cut + 1].strip())
+        rest = rest[cut + 1:].strip()
+    if rest:
+        parts.append(rest)
+    return parts
+
+
+def split_paragraph(paragraph: str) -> list[str]:
+    """Split a paragraph at sentence ends into chunks of up to MAX_CHARS."""
+    sentences = []
+    for sentence in re.split(r"(?<=[.!?:])\s+", paragraph.strip()):
+        sentences.extend(split_long(sentence) if len(sentence) > MAX_CHARS else [sentence])
+    chunks: list[str] = []
+    current = ""
+    for sentence in sentences:
+        if current and len(current) + len(sentence) + 1 > MAX_CHARS:
+            chunks.append(current)
+            current = sentence
+        else:
+            current = f"{current} {sentence}".strip()
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def synthesize_chunk(model, chunk: str, ref_audio, ref_text: str) -> np.ndarray | None:
+    """Produce one chunk; None for an empty result or a stop at the token limit."""
+    max_tokens = max(MIN_TOKENS, len(chunk) * TOKENS_PER_CHAR)
+    audio: list[np.ndarray] = []
+    tokens = 0
+    for result in model.generate(text=chunk, lang_code="english", max_tokens=max_tokens,
+                                 ref_audio=ref_audio, ref_text=ref_text):
+        audio.append(np.array(result.audio, dtype=np.float32))
+        tokens += result.token_count
+    if not audio:
+        log.warning("No audio for chunk: %.80s", chunk)
+        return None
+    if tokens >= max_tokens:
+        log.warning("Token limit reached (%d), chunk probably derailed: %.80s", max_tokens, chunk)
+        return None
+    # Clip before PCM_16: values over 1.0 would otherwise wrap around as a click
+    return np.clip(np.concatenate(audio), -1.0, 1.0)
+
+
+def sound_key(ref_audio_path: Path, ref_text: str, keep_breath: bool) -> str:
+    """Checksum over everything except the text that determines the sound of a chunk."""
+    h = hashlib.sha256()
+    for part in (MODEL.encode(), ref_audio_path.read_bytes(), ref_text.encode(),
+                 b"keep-breath" if keep_breath else b"breath-attenuated"):
+        h.update(hashlib.sha256(part).digest())
+    return h.hexdigest()
+
+
+def chunk_file(number: int, chunk: str, key: str) -> str:
+    digest = hashlib.sha256(f"{key}\n{chunk}".encode()).hexdigest()[:16]
+    return f"{number:05d}_{digest}.wav"
+
+
+def save_chunk(path: Path, audio: np.ndarray) -> None:
+    """Write under .tmp first, then rename: an abort while writing would otherwise leave
+    half a WAV that would count as finished on restart."""
+    tmp = path.with_name(path.name + ".tmp")
+    sf.write(tmp, audio, SAMPLE_RATE, subtype="PCM_16", format="WAV")
+    os.replace(tmp, path)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Qwen3-TTS: text file -> WAV (voice clone)")
+    parser.add_argument("--voice", default=DEFAULT_VOICE,
+                        help=f"voice from voices/ (default: {DEFAULT_VOICE})")
+    parser.add_argument("--keep-breath", action="store_true",
+                        help="do not attenuate breathing")
+    parser.add_argument("--chunks", type=Path, metavar="DIR",
+                        help="store finished chunks here and take them over on restart")
+    parser.add_argument("input", type=Path, help="text file (UTF-8)")
+    parser.add_argument("output", type=Path, help="output WAV")
+    args = parser.parse_args()
+
+    # Root on WARNING: otherwise httpx reports every model request to Hugging Face
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(message)s")
+    log.setLevel(logging.INFO)
+
+    ref_audio_path = VOICES_DIR / f"{args.voice}.wav"
+    ref_text_path = VOICES_DIR / f"{args.voice}.txt"
+    if not ref_audio_path.is_file():
+        voices = sorted(f.stem for f in VOICES_DIR.glob("*.wav"))
+        log.error("Unknown voice: %s (available: %s)", args.voice, ", ".join(voices))
+        return 1
+    for path in (args.input, ref_text_path):
+        if not path.is_file():
+            log.error("File missing: %s", path)
+            return 1
+
+    paragraphs = read_paragraphs(args.input.read_text(encoding="utf-8"))
+    if not paragraphs:
+        log.error("No text in %s", args.input)
+        return 1
+    # Per chunk: text and whether it ends a paragraph (longer pause after it)
+    plan = [(chunk, i == len(pc) - 1)
+            for pc in (split_paragraph(p) for p in paragraphs) for i, chunk in enumerate(pc)]
+    total = len(plan)
+    ref_text = ref_text_path.read_text(encoding="utf-8").strip()
+
+    files: list[Path | None] = [None] * total
+    if args.chunks:
+        args.chunks.mkdir(parents=True, exist_ok=True)
+        key = sound_key(ref_audio_path, ref_text, args.keep_breath)
+        files = [args.chunks / chunk_file(n, chunk, key) for n, (chunk, _) in enumerate(plan, 1)]
+        wanted = {f.name for f in files if f}
+        for old in args.chunks.iterdir():
+            if CHUNK_FILE_RE.match(old.name) and old.name not in wanted:
+                old.unlink()
+        cached = sum(1 for f in files if f and f.is_file())
+        if cached:
+            log.info("Resuming: %d of %d chunks are already in %s", cached, total, args.chunks)
+    missing = [f is None or not f.is_file() for f in files]
+
+    model = ref_audio = attenuate = None
+    if any(missing):
+        # Import only here: it takes a few seconds and is not needed for --help
+        from mlx_audio.tts.utils import load_model
+        from mlx_audio.utils import load_audio
+
+        if not args.keep_breath:
+            from breath import attenuate
+
+        model = load_model(MODEL)
+        ref_audio = load_audio(str(ref_audio_path), sample_rate=SAMPLE_RATE)
+    pause_chunk = np.zeros(int(SAMPLE_RATE * PAUSE_CHUNK), dtype=np.float32)
+    pause_paragraph = np.zeros(int(SAMPLE_RATE * PAUSE_PARAGRAPH), dtype=np.float32)
+
+    resume_hint = (f"Finished chunks stay in {args.chunks}; the same call resumes there."
+                   if args.chunks else "")
+    samples = 0
+    breaths = 0
+    n = 0
+    start = time.time()
+    try:
+        with sf.SoundFile(args.output, "w", SAMPLE_RATE, 1, subtype="PCM_16") as out:
+            for n, ((chunk, ends_paragraph), path, todo) in enumerate(
+                    zip(plan, files, missing, strict=True), 1):
+                if not todo:
+                    audio, _ = sf.read(path, dtype="float32")
+                else:
+                    audio = None
+                    for _ in range(MAX_ATTEMPTS):
+                        audio = synthesize_chunk(model, chunk, ref_audio, ref_text)
+                        if audio is not None:
+                            break
+                    if audio is None:
+                        log.error("Chunk %d/%d failed after %d attempts, stopping. %s",
+                                  n, total, MAX_ATTEMPTS, resume_hint)
+                        return 1
+                    if attenuate is not None:
+                        audio, k = attenuate(audio, SAMPLE_RATE)
+                        breaths += k
+                    if path:
+                        save_chunk(path, audio)
+                    log.info("Chunk %d/%d (%.0f s)", n, total, time.time() - start)
+                pause = pause_paragraph if ends_paragraph else pause_chunk
+                out.write(audio)
+                out.write(pause)
+                samples += len(audio) + len(pause)
+    except KeyboardInterrupt:
+        if args.chunks:
+            ready = sum(1 for f in files if f and f.is_file())
+            log.info("Aborted, %d of %d chunks are finished. %s", ready, total, resume_hint)
+        else:
+            log.info("Aborted at chunk %d/%d.", max(n, 1), total)
+        return 130
+
+    reused = total - sum(missing)
+    summary = [f"Audio {samples / SAMPLE_RATE:.0f} s", f"compute time {time.time() - start:.0f} s"]
+    if reused < total:
+        summary.append("breath unchanged" if args.keep_breath else f"{breaths} breaths attenuated")
+    if reused:
+        summary.append(f"{reused} chunks taken over")
+    log.info(", ".join(summary))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

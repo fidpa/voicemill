@@ -1,0 +1,21 @@
+# Python environment, created by setup.sh
+.venv/
+__pycache__/
+*.pyc
+
+# Results and intermediate files of test runs
+*.mp3
+*.log
+*_readaloud.txt
+*.chunks/
+
+# Linter cache
+.ruff_cache/
+
+# Private working notes and drafts, not for the public repo
+CLAUDE.md
+LINKEDIN_POST.md
+.claude/
+
+# OS
+.DS_Store

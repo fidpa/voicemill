@@ -1,0 +1,145 @@
+#!/bin/bash
+# narrate.sh - text to audiobook (MP3) with Qwen3-TTS, locally on a Mac with Apple Silicon
+#
+# Usage:
+#   ./narrate.sh text.txt                  # -> text.mp3 next to it
+#   ./narrate.sh script.pdf                # PDF: first the read-aloud text script_readaloud.txt, then MP3
+#   ./narrate.sh -v lecturer text.txt      # another voice from voices/
+#   ./narrate.sh -t 1.0 text.txt           # without speed-up
+#   ./narrate.sh chapter*.txt              # several files, one MP3 each
+#
+# Once beforehand: ./setup.sh
+
+set -uo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly DIR
+readonly PY="${DIR}/.venv/bin/python"
+readonly DEFAULT_VOICE="narrator"
+# Qwen speaks about 125 words per minute; 1.20 gives about 150 (pitch stays the same)
+readonly DEFAULT_TEMPO="1.20"
+
+TMP_DIR=""
+# The models are public; without this Hugging Face asks for a token on every run
+export HF_HUB_VERBOSITY=error
+
+info()  { echo "$(date '+%H:%M:%S') $*" >&2; }
+error() { echo "$(date '+%H:%M:%S') ERROR: $*" >&2; }
+
+cleanup() {
+    [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]] && rm -rf "${TMP_DIR}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+usage() {
+    cat <<'EOF'
+narrate.sh - text to audiobook (MP3) with Qwen3-TTS
+
+Usage:
+  ./narrate.sh [-v VOICE] [-t TEMPO] [-o OUTPUT.mp3] [--keep-breath] FILE [FILE ...]
+
+Options:
+  -v, --voice NAME    voice from voices/ (default: narrator; -l lists all)
+  -t, --tempo FACTOR  speaking tempo, 0.5 to 2.0 (default: 1.20, about 150 words per minute)
+  -o, --output FILE   output path (only with exactly one input file)
+      --keep-breath   do not attenuate breathing
+  -l, --list          list the available voices
+  -h, --help          this help
+
+Input: .txt directly | .md .docx .odt .epub via pandoc | .pdf via tools/readaloud.py
+EOF
+}
+
+voice_list() {
+    local f
+    for f in "${DIR}"/voices/*.wav; do
+        basename "${f}" .wav
+    done
+}
+
+# Input -> text file for qwen.py; path on stdout
+text_from() {
+    local src="$1" ext
+    ext="$(printf '%s' "${src##*.}" | tr '[:upper:]' '[:lower:]')"
+    case "${ext}" in
+        pdf)
+            local readaloud="${src%.*}_readaloud.txt"
+            # Use an existing read-aloud text: it may have been corrected by hand
+            if [[ -s "${readaloud}" ]]; then
+                info "Using existing read-aloud text ${readaloud} (delete it to regenerate)"
+            else
+                info "Read-aloud text: ${readaloud}"
+                "${PY}" "${DIR}/tools/readaloud.py" "${src}" -o "${readaloud}" >&2 || return 1
+            fi
+            echo "${readaloud}"
+            ;;
+        md|markdown|docx|odt|epub)
+            command -v pandoc >/dev/null 2>&1 || { error "pandoc missing (brew install pandoc), needed for .${ext}"; return 1; }
+            # --wrap=none: one line per paragraph; qwen.py reads lines as paragraphs
+            pandoc "${src}" -t plain --wrap=none -o "${TMP_DIR}/text.txt" 2>/dev/null || { error "pandoc failed: ${src}"; return 1; }
+            echo "${TMP_DIR}/text.txt"
+            ;;
+        *)
+            echo "${src}"
+            ;;
+    esac
+}
+
+narrate() {
+    local src="$1" target="$2" voice="$3" tempo="$4" breath="$5" text
+    [[ -s "${src}" ]] || { error "File missing or empty: ${src}"; return 1; }
+    text="$(text_from "${src}")" || return 1
+
+    # Finished chunks next to the MP3, not in the temp directory: after an abort the
+    # same call resumes there. The directory is deleted only with the finished MP3.
+    local chunks="${target%.*}.chunks"
+    local -a opts=(--voice "${voice}" --chunks "${chunks}")
+    [[ "${breath}" == "1" ]] && opts+=(--keep-breath)
+    info "Narrating: ${src} (voice ${voice}, tempo ${tempo})"
+    "${PY}" "${DIR}/tools/qwen.py" "${opts[@]}" "${text}" "${TMP_DIR}/audio.wav" || { error "Narration failed: ${src}"; return 1; }
+
+    local -a filter=()
+    [[ "${tempo}" != "1" && "${tempo}" != "1.0" && "${tempo}" != "1.00" ]] && filter=(-af "atempo=${tempo}")
+    ffmpeg -v error -y -i "${TMP_DIR}/audio.wav" "${filter[@]+"${filter[@]}"}" -codec:a libmp3lame -q:a 2 "${target}" \
+        || { error "MP3 failed: ${src}"; return 1; }
+    rm -f "${TMP_DIR}/audio.wav" "${TMP_DIR}/text.txt"
+    rm -rf "${chunks}"
+    info "Done: ${target} ($(du -h "${target}" | cut -f1))"
+}
+
+main() {
+    local voice="${DEFAULT_VOICE}" tempo="${DEFAULT_TEMPO}" output="" breath=0
+    local -a inputs=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -v|--voice)    voice="${2:?voice missing after $1}"; shift 2 ;;
+            -t|--tempo)    tempo="${2:?tempo missing after $1}"; shift 2 ;;
+            -o|--output)   output="${2:?output path missing after $1}"; shift 2 ;;
+            --keep-breath) breath=1; shift ;;
+            -l|--list)     voice_list; exit 0 ;;
+            -h|--help)     usage; exit 0 ;;
+            -*)            error "Unknown option: $1"; usage; exit 1 ;;
+            *)             inputs+=("$1"); shift ;;
+        esac
+    done
+
+    [[ ${#inputs[@]} -gt 0 ]] || { usage; exit 1; }
+    [[ -z "${output}" || ${#inputs[@]} -eq 1 ]] || { error "-o works only with exactly one input file"; exit 1; }
+    [[ -x "${PY}" ]] || { error "Environment missing, run ./setup.sh first"; exit 1; }
+    command -v ffmpeg >/dev/null 2>&1 || { error "ffmpeg missing (brew install ffmpeg)"; exit 1; }
+    [[ -f "${DIR}/voices/${voice}.wav" ]] || { error "Voice '${voice}' missing; available: $(voice_list | tr '\n' ' ')"; exit 1; }
+    awk -v t="${tempo}" 'BEGIN { exit !(t+0 >= 0.5 && t+0 <= 2.0) }' || { error "Tempo ${tempo} is not between 0.5 and 2.0"; exit 1; }
+
+    # Explicitly under TMPDIR: macOS mktemp puts -t under /var/folders and ignores
+    # TMPDIR, which fails in a sandbox with its own temp directory
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/narrate.XXXXXX")" || { error "Cannot create temp directory"; exit 1; }
+
+    local rc=0 src
+    for src in "${inputs[@]}"; do
+        narrate "${src}" "${output:-${src%.*}.mp3}" "${voice}" "${tempo}" "${breath}" || rc=1
+    done
+    exit "${rc}"
+}
+
+main "$@"

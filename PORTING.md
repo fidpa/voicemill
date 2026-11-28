@@ -1,0 +1,887 @@
+# Porting voicemill from Stimmwerk
+
+voicemill is the English port of [Stimmwerk](https://github.com/fidpa/stimmwerk), which speaks
+German text. This file is the tool for every sync run: it records which upstream state the port
+is based on, how each file and each name maps, what was rewritten instead of translated, and
+where voicemill deliberately differs. `/sync-upstream` (local command, not in the repo) reads and
+updates it.
+
+Rule for every run: port, do not invent. Every function in voicemill has its counterpart in
+Stimmwerk, in the same order, with the same checks and the same exit codes, except where the
+language requires otherwise. Such places are listed below with a reason.
+
+## Upstream
+
+| Field | Value |
+|---|---|
+| Repository | `fidpa/stimmwerk` |
+| Tag | `v0.16.2` |
+| Commit | `d92a5ee3e7c55b3a6afa1e65a77b93fc9854f7a7` |
+| Read from | the tag (`git show v0.16.2:<path>`), never the working tree |
+
+## Port status
+
+Update this table at the end of each session; a new session continues from here.
+
+| Phase | State | Notes |
+|---|---|---|
+| 1. Read upstream, list language-bound places | done (2026-11-28) | all 35 files of `v0.16.2` read; list in "Rewritten, not translated" |
+| 2. Glossary and runtime names | done (2026-11-28) | confirmed by the operator: `SPEAK_*`, `readaloud`, stop words `shh`, `shush`, `hush`, `quiet`, rest of the glossary as written |
+| 3. Port code, tests, workflows | done (2026-11-28) | all code, tests and workflows of the file map ported; 169 tests as upstream, all passing on 2026-11-28 (including the ones that need `voices/narrator.*` and Metal); `LICENSE` identical to upstream, file modes as upstream |
+| 4. English voices | done (2026-11-28) | four voices in `voices/`, see "Voices" below |
+| 5. Documentation, local commands, workbench | done (2026-11-28) | README, CHANGELOG, THIRD_PARTY_LICENSES, integration README, `.claude/commands/release.md` and `sync-upstream.md`; workbench: `VOICEMILL.md`, `STIMMWERK.md`, `CLAUDE.md`, `docs/README.md`, `bin/sync.sh` |
+| 6. Review and release v0.1.0 | open | |
+
+## File map
+
+Every tracked file of Stimmwerk `v0.16.2` (35 files) and its counterpart.
+
+| Stimmwerk | voicemill | How |
+|---|---|---|
+| `.github/workflows/lint.yml` | `.github/workflows/lint.yml` | ported; job `hoerfassung` becomes `readaloud`, paths and messages English |
+| `.github/workflows/release.yml` | `.github/workflows/release.yml` | ported; messages English |
+| `.gitignore` | `.gitignore` | ported; `*_hoerfassung.txt` becomes `*_readaloud.txt`, `*.stuecke/` becomes `*.chunks/` |
+| `CHANGELOG.md` | `CHANGELOG.md` | new: voicemill has its own history, starting with `[0.1.0]` |
+| `LICENSE` | `LICENSE` | copied unchanged (AGPL-3.0 text) |
+| `README.md` | `README.md` | rewritten in English, same sections; first paragraph names Stimmwerk as the original |
+| `THIRD_PARTY_LICENSES.md` | `THIRD_PARTY_LICENSES.md` | ported; voice section describes the English voices |
+| `einrichten.sh` | `setup.sh` | ported |
+| `integrationen/claude-code/README.md` | `integrations/claude-code/README.md` | ported |
+| `integrationen/claude-code/claude_sprechen.py` | `integrations/claude-code/claude_speak.py` | ported; spoken sentences and stop words rewritten |
+| `integrationen/claude-code/sprechen.md` | `integrations/claude-code/speak.md` | rewritten (rules for spoken English) |
+| `requirements.txt` | `requirements.txt` | copied; same pins |
+| `ruff.toml` | `ruff.toml` | ported; comments English |
+| `sprechen.sh` | `speak.sh` | ported |
+| `stimmen/andacht.txt`, `.wav` | `voices/devotional.txt`, `.wav` | new English recording (Phase 4) |
+| `stimmen/dozent.txt`, `.wav` | `voices/lecturer.txt`, `.wav` | new English recording (Phase 4) |
+| `stimmen/erzaehler.txt`, `.wav` | `voices/narrator.txt`, `.wav` | new English recording (Phase 4) |
+| `stimmen/marketing.txt`, `.wav` | `voices/marketing.txt`, `.wav` | new English recording (Phase 4) |
+| `tests/beispiel_pdf.py` | `tests/sample_pdf.py` | rewritten: English sample text with the English cases |
+| `tests/erwartet/hoerfassung.txt` | `tests/expected/readaloud.txt` | regenerated from the English sample PDF |
+| `tests/erwartet/pruefen.txt` | `tests/expected/check.txt` | regenerated from the English sample PDF |
+| `tests/test_claude_code.py` | `tests/test_claude_code.py` | ported |
+| `tests/test_hoerfassung.py` | `tests/test_readaloud.py` | ported |
+| `tests/test_sprechdienst.py` | `tests/test_speech_service.py` | ported |
+| `vorlesen.sh` | `narrate.sh` | ported |
+| `werkzeuge/atem.py` | `tools/breath.py` | ported |
+| `werkzeuge/hoerfassung.py` | `tools/readaloud.py` | rewritten for English text (see below); structure kept |
+| `werkzeuge/pdf_zu_text.py` | `tools/pdf_to_text.py` | ported; page and margin-note markers English |
+| `werkzeuge/pruefen.py` | `tools/check.py` | ported |
+| `werkzeuge/qwen.py` | `tools/qwen.py` | ported; `lang_code="english"` |
+| `werkzeuge/sprechdienst.py` | `tools/speech_service.py` | ported; sentence split rewritten |
+
+Untracked upstream files with a local counterpart (gitignored on both sides):
+
+| Stimmwerk | voicemill | How |
+|---|---|---|
+| `.claude/commands/release.md` | `.claude/commands/release.md` | derived, English release texts |
+| (none) | `.claude/commands/sync-upstream.md` | voicemill only: the sync procedure |
+
+## Runtime names
+
+voicemill and Stimmwerk share no file, directory, socket, lock or variable on one device.
+
+| What | Stimmwerk | voicemill |
+|---|---|---|
+| Settings file | `~/.config/hoerbuch-generator/sprechen.conf` | `~/.config/voicemill/speak.conf` |
+| Cache directory (player lock, mute switch, last audio) | `~/.cache/hoerbuch-generator/` | `~/.cache/voicemill/` |
+| Player lock | `~/.cache/hoerbuch-generator/player.lock` | `~/.cache/voicemill/player.lock` |
+| Mute switch | `~/.cache/hoerbuch-generator/stumm` | `~/.cache/voicemill/mute` |
+| Last played audio | `~/.cache/hoerbuch-generator/letzte.pcm` | `~/.cache/voicemill/last.pcm` |
+| State directory of the hooks | `$XDG_RUNTIME_DIR/hoerbuch-generator/` (else `~/.cache/…`) | `$XDG_RUNTIME_DIR/voicemill/` (else `~/.cache/voicemill/`) |
+| Mode file per session | `…/modus/<id>` | `…/mode/<id>` |
+| Playback log and lock | `…/wiedergabe.log`, `…/wiedergabe.lock` | `…/playback.log`, `…/playback.lock` |
+| Playback marker | `…/laeuft-<id>-<pid>` | `…/running-<id>-<pid>` |
+| Socket | `~/Library/Caches/hoerbuch-generator/sprechdienst.sock` | `~/Library/Caches/voicemill/speech_service.sock` |
+| Service lock | `…/sprechdienst.lock` | `…/speech_service.lock` |
+| Service log | `~/Library/Logs/hoerbuch-generator/sprechdienst.log` | `~/Library/Logs/voicemill/speech_service.log` |
+| Audio files (`--file`) | `~/Library/Caches/hoerbuch-generator/dateien/sprechen-*.mp3` | `~/Library/Caches/voicemill/files/speak-*.mp3` |
+| Lock holder word of the service | `dienst` | `service` |
+| Command | `/sprechen [aus \| datei \| stumm \| laut]` | `/speak [off \| file \| mute \| unmute]` |
+| Speech marker | `<!-- sprechen: … -->` | `<!-- speak: … -->` |
+| Stop words | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
+| Not a stop word (reaches Claude) | `Stopp` | `stop` |
+
+## Glossary
+
+One German term has exactly one English rendering. Add new names here before porting code that
+uses them.
+
+### Environment variables
+
+| Stimmwerk | voicemill |
+|---|---|
+| `SPRECHEN_STIMME` | `SPEAK_VOICE` |
+| `SPRECHEN_TEMPO` | `SPEAK_TEMPO` |
+| `SPRECHEN_LAUTER` | `SPEAK_LOUDER` |
+| `SPRECHEN_UNTERBRECHEN` | `SPEAK_INTERRUPT` |
+| `SPRECHEN_AUS` | `SPEAK_OFF` |
+| `SPRECHEN_ENTFERNT` | `SPEAK_REMOTE` |
+| `SPRECHEN_ENTFERNT_REPO` | `SPEAK_REMOTE_REPO` |
+| `SPRECHEN_PLAYER` | `SPEAK_PLAYER` |
+| `SPRECHEN_GERAETE` | `SPEAK_DEVICES` |
+| `SPRECHEN_LEERLAUF` | `SPEAK_IDLE` |
+| `SPRECHDIENST_LEERLAUF` | `SPEECH_SERVICE_IDLE` |
+| `SPRECHDIENST_SOCKET` | `SPEECH_SERVICE_SOCKET` |
+| `HOERBUCH_GENERATOR` (repo override for tests) | `VOICEMILL_DIR` |
+| `ERWARTUNG_NEU` (rewrite expected test output) | `UPDATE_EXPECTED` |
+| `HF_HUB_VERBOSITY`, `XDG_*`, `CLAUDE_*`, `TMPDIR` | unchanged |
+
+### Scripts, options and subcommands
+
+| Stimmwerk | voicemill |
+|---|---|
+| `vorlesen.sh -v, --stimme NAME` | `narrate.sh -v, --voice NAME` |
+| `vorlesen.sh -t, --tempo FAKTOR` | `-t, --tempo FACTOR` |
+| `vorlesen.sh -o, --ausgabe DATEI` | `-o, --output FILE` |
+| `vorlesen.sh --mit-atem` | `--keep-breath` |
+| `vorlesen.sh -l, --liste` | `-l, --list` |
+| `vorlesen.sh -h, --hilfe` | `-h, --help` |
+| `sprechen.sh -v, --stimme` | `speak.sh -v, --voice` |
+| `sprechen.sh -t, --tempo` | `-t, --tempo` |
+| `sprechen.sh --lauter DB` | `--louder DB` |
+| `sprechen.sh --mit-atem` | `--keep-breath` |
+| `sprechen.sh --warten` | `--wait` |
+| `sprechen.sh --liefern` | `--deliver` |
+| `sprechen.sh --datei` | `--file` |
+| `sprechen.sh --quelle ID` | `--source ID` |
+| `sprechen.sh --ansage TEXT` | `--announce TEXT` |
+| `sprechen.sh --stopp` | `--stop` |
+| `sprechen.sh --sonst-aktuell` | `--else-current` |
+| `sprechen.sh --status` | `--status` |
+| `sprechen.sh --beenden` | `--quit` |
+| `sprechdienst.py --dienst` (hidden) | `speech_service.py --serve` |
+| `sprechdienst.py --leerlauf` (hidden) | `--idle` |
+| `qwen.py --voice`, `--keep-breath` | unchanged |
+| `qwen.py --stuecke ORDNER` | `--chunks DIR` |
+| `atem.py --db` | `breath.py --db` |
+| `hoerfassung.py -o, --output` | `readaloud.py -o, --output` |
+| `hoerfassung.py --engine piper\|qwen` | dropped (see "Deliberate differences") |
+| `hoerfassung.py --version` | `--version` |
+| `pdf_zu_text.py` options (`-o`, `--pages`, `--lang`, `--no-ocr`, `--clean`, `--page-markers`, `-q`, `--version`) | unchanged |
+| `claude_sprechen.py stop`, `prompt`, `start`, `notification` | `claude_speak.py stop`, `prompt`, `start`, `notification` |
+| `claude_sprechen.py pruefen` | `check` |
+| `claude_sprechen.py abspielen` (internal) | `play` |
+| `claude_sprechen.py taste-stopp` | `key-stop` |
+| `claude_sprechen.py nochmal` | `replay` |
+| `claude_sprechen.py taste-stumm` | `key-mute` |
+| `/sprechen` arguments `aus`, `datei`, `stumm`, `laut` | `/speak` arguments `off`, `file`, `mute`, `unmute` |
+| Mode values `an`, `aus`, `datei` | `on`, `off`, `file` |
+
+### Socket protocol of the speech service
+
+| Stimmwerk | voicemill |
+|---|---|
+| `cmd`: `sprich`, `stopp`, `status`, `beenden` | `cmd`: `speak`, `stop`, `status`, `quit` |
+| request fields `text`, `stimme`, `tempo`, `lauter`, `quelle`, `ansage`, `mit_atem`, `warten`, `liefern`, `sonst_aktuell` | `text`, `voice`, `tempo`, `louder`, `source`, `announce`, `keep_breath`, `wait`, `deliver`, `else_current` |
+| reply `ok`, `fehler` | `ok`, `error` |
+| status `zustand`, `ladezeit_s`, `spricht`, `warteschlange`, `letzter_auftrag` | `state`, `load_time_s`, `speaking`, `queue`, `last_job` |
+| state values `lädt`, `bereit`, `fehler`, `aus` | `loading`, `ready`, `error`, `off` |
+| speak reply `auftrag` (with `--warten`), `warteschlange` | `job`, `queue` |
+| stop reply `getroffen`: `eigene`, `aktuell`, `nichts`, `alle` | `hit`: `own`, `current`, `none`, `all` |
+| deliver header `format`, `rate`, `kanaele` | `format`, `rate`, `channels` |
+| job result `stuecke`, `ausgelassen`, `erster_ton_s`, `rechenzeit_s`, `atem_s`, `audio_s`, `abgebrochen`, `geliefert` | `chunks`, `skipped`, `first_audio_s`, `compute_s`, `breath_s`, `audio_s`, `aborted`, `delivered` |
+
+### Files and directories inside the repo
+
+| Stimmwerk | voicemill |
+|---|---|
+| `werkzeuge/` | `tools/` |
+| `integrationen/` | `integrations/` |
+| `stimmen/` | `voices/` |
+| `tests/erwartet/` | `tests/expected/` |
+| `<name>_hoerfassung.txt` | `<name>_readaloud.txt` |
+| `<name>.stuecke/` | `<name>.chunks/` |
+| voices `erzaehler`, `dozent`, `andacht`, `marketing` | `narrator`, `lecturer`, `devotional`, `marketing` |
+
+### Shell names
+
+| Stimmwerk | voicemill |
+|---|---|
+| `ORDNER` | `DIR` |
+| `PY`, `VENV`, `TMP_DIR` | unchanged |
+| `STANDARD_STIMME` | `DEFAULT_VOICE` |
+| `STANDARD_TEMPO` | `DEFAULT_TEMPO` |
+| `info()` | `info()` |
+| `fehler()` | `error()` |
+| `aufraeumen()` | `cleanup()` |
+| `hilfe()` | `usage()` |
+| `stimmen_liste()` | `voice_list()` |
+| `text_aus()` | `text_from()` |
+| `vertonen()` | `narrate()` |
+| `main()` | `main()` |
+| locals `src`, `ext`, `hoer`, `ziel`, `stimme`, `tempo`, `atem`, `text`, `stuecke`, `opts`, `filter`, `ausgabe`, `eingaben`, `rc`, `py`, `kandidat` | `src`, `ext`, `readaloud`, `target`, `voice`, `tempo`, `breath`, `text`, `chunks`, `opts`, `filter`, `output`, `inputs`, `rc`, `py`, `candidate` |
+
+### `tools/qwen.py`
+
+Already English except: `VOICES_DIR` points to `voices`, `DEFAULT_VOICE = "narrator"`,
+`lang_code="english"`, `--stuecke` becomes `--chunks`, log messages English.
+
+### `tools/breath.py`
+
+Already English except: logger `"atem"` becomes `"breath"`, imports `from atem import attenuate`
+become `from breath import attenuate`, messages English.
+
+### `tools/check.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `WPM_ROH` | `WPM_RAW` |
+| `TEMPO` | `TEMPO` |
+| `ECHTZEIT_FAKTOR` | `REALTIME_FACTOR` |
+| `KONTEXT` | `CONTEXT` |
+| `stellen()` | `spots()` |
+| `pruefe()` | `check_file()` |
+| locals `woerter`, `audio_min`, `rechen_min`, `kuerzel`, `titel`, `muster`, `treffer`, `lang` | `words`, `audio_min`, `compute_min`, `acronyms`, `title`, `pattern`, `hits`, `long` |
+
+### `tools/speech_service.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `SCRIPT`, `DEFAULT_SOCKET`, `DEFAULT_LOG`, `DEFAULT_TEMPO`, `LIMIT_DB` | unchanged |
+| `LEERLAUF` | `IDLE` |
+| `LEERLAUF_NAME` | `IDLE_NAME` |
+| `LEERLAUF_MIN` | `IDLE_MIN` |
+| `START_WARTEN` | `START_WAIT` |
+| `BEENDEN_WARTEN` | `QUIT_WAIT` |
+| `MIN_SATZ` | `MIN_SENTENCE` |
+| `PAUSE_SATZ` | `PAUSE_SENTENCE` |
+| `PAUSE_ABSATZ` | `PAUSE_PARAGRAPH` |
+| `MAX_ANFRAGE` | `MAX_REQUEST` |
+| `MAX_LAUTER` | `MAX_LOUDER` |
+| `LIEFERN_TIMEOUT` | `DELIVER_TIMEOUT` |
+| `DATEI_ORDNER` | `FILE_DIR` |
+| `DATEI_ALTER` | `FILE_AGE` |
+| `LETZTE_PCM` | `LAST_PCM` |
+| `STUMM` | `MUTE` |
+| `SPERRE` | `LOCK` |
+| `SPERRE_HALTER` | `LOCK_HOLDER` |
+| `SPERRE_ALTER` | `LOCK_AGE` |
+| `SPERRE_RUNDE` | `LOCK_ROUND` |
+| `_TYPNAME` | `_TYPE_NAME` |
+| `socket_pfad()` | `socket_path()` |
+| `konfig_pfad()` | `config_path()` |
+| `_aus_konfig()` | `_from_config()` |
+| `_ohne_kommentar()` | `_strip_comment()` |
+| `leerlauf_vorgabe()` | `idle_default()` |
+| `stuecke()` | `chunks()` |
+| `text_mit_ansage()` | `text_with_announcement()` |
+| `stimmen()` | `voices()` |
+| `filterkette()` | `filter_chain()` |
+| `nachbearbeiten()` | `postprocess()` |
+| `_feld()` | `_field()` |
+| class `Auftrag` | `Job` |
+| `Auftrag.text`, `stimme`, `tempo`, `mit_atem`, `runde`, `lauter`, `quelle`, `ansage`, `eingang`, `fertig`, `abbruch`, `ergebnis`, `ziel`, `wartet`, `vorbei()` | `text`, `voice`, `tempo`, `keep_breath`, `round`, `louder`, `source`, `announce`, `received`, `done`, `abort`, `result`, `target`, `waiting`, `over()` |
+| class `Dienst` | `Service` |
+| `Dienst.pfad`, `leerlauf`, `auftraege`, `runde`, `zustand`, `fehler`, `ladezeit`, `letzter`, `spricht`, `aktiv`, `ende`, `player`, `aktuell`, `letzte_quelle`, `_gestoppt`, `_player_sperre`, `_sperre` | `path`, `idle`, `jobs`, `round`, `state`, `error`, `load_time`, `last`, `speaking`, `active`, `end`, `player`, `current`, `last_source`, `_stopped`, `_player_lock`, `_lock` |
+| `Dienst.laufen()`, `_leerlauf_vorbei()`, `_verbindung()`, `_bearbeiten()`, `_liefern()`, `_stoppen()`, `_uebernehmen()`, `_sprecher()`, `_sprechen()`, `_sperre_nehmen()`, `_ausgeben()` | `run()`, `_idle_over()`, `_connection()`, `_handle()`, `_deliver()`, `_stop()`, `_take()`, `_speaker()`, `_speak()`, `_lock_take()`, `_output()` |
+| `pcm()` | `pcm()` |
+| `letzte_schreiben()` | `last_write()` |
+| `_haengenden_beenden()` | `_end_hung()` |
+| `_pcm_senden()` | `_pcm_send()` |
+| `_zeile_lesen()` | `_read_line()` |
+| `_erreichbar()` | `_reachable()` |
+| `ende_abwarten()` | `await_end()` |
+| `senden()` | `send()` |
+| `empfangen()` | `receive()` |
+| `datei_schreiben()` | `file_write()` |
+| `dienst_starten()` | `service_start()` |
+| logger `"sprechdienst"` | `"speech_service"` |
+| argparse dest `stimme`, `lauter`, `mit_atem`, `warten`, `liefern`, `datei`, `stopp`, `beenden`, `dienst`, `quelle`, `sonst_aktuell`, `ansage`, `leerlauf` | `voice`, `louder`, `keep_breath`, `wait`, `deliver`, `file`, `stop`, `quit`, `serve`, `source`, `else_current`, `announce`, `idle` |
+
+### `integrations/claude-code/claude_speak.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `REPO`, `COMMAND`, `COMMAND_ARGS`, `LOG_FORMAT`, `TEMPO`, `TIMEOUT`, `PLAYER`, `HOOKS` | unchanged |
+| `EINSCHALTEN` | `TURN_ON` |
+| `BESTAETIGEN` | `CONFIRM` |
+| `START_KENNUNG` | `START_MARKER` |
+| `VORSPANN` | `PREAMBLE` |
+| `DATEI_ABSCHNITT` | `FILE_SECTION` |
+| `DATEI_BESTAETIGEN` | `FILE_CONFIRM` |
+| `KNAPP` | `BRIEF` |
+| `WAS_SONST` | `ALSO_APPLIES` |
+| `VORSPANN_DATEI` | `PREAMBLE_FILE` |
+| `SPRECHEN_EINGABE` | `SPEAK_INPUT` |
+| `SCHALTER` | `SWITCHES` |
+| `MODUS_HALTEN` | `MODE_KEEP` |
+| `HINWEISE` | `NOTICES` |
+| `RUECKFRAGE` | `QUESTION` |
+| `ERSATZ` | `FALLBACK` |
+| `SPRECHEN_COMMAND` | `SPEAK_COMMAND` |
+| `LOG_ZEIT` | `LOG_TIME` |
+| `MARKE` | `MARKER` |
+| `STIMME` | `VOICE` |
+| `LAUTER` | `LOUDER` |
+| `SSH_OPTIONEN` | `SSH_OPTIONS` |
+| `STOPP_TIMEOUT` | `STOP_TIMEOUT` |
+| `TASTE_QUELLE` (value `tastenkuerzel`) | `KEY_SOURCE` (value `keyboard-shortcut`) |
+| `OBERGRENZE_GRUND` | `LIMIT_BASE` |
+| `OBERGRENZE_JE_ZEICHEN` | `LIMIT_PER_CHAR` |
+| `NACHLAUF` | `RUN_ON` |
+| `STOPPWORTE` | `STOP_WORDS` |
+| `NUR_MACOS` | `MACOS_ONLY` |
+| `HIER` (value `hier`) | `HERE` (value `here`) |
+| `LEERLAUF_MAX` | `IDLE_MAX` |
+| `ERKENNUNG_TIMEOUT` | `DETECT_TIMEOUT` |
+| `LEERLAUF` (shell command) | `IDLE` |
+| `FERN_PATH` | `REMOTE_PATH` |
+| `SPIELER_WAHL` | `PLAYER_CHOICE` |
+| `SPERRE_DATEI` | `LOCK_FILE` |
+| `LETZTE_PCM` | `LAST_PCM` |
+| `STUMM` | `MUTE` |
+| `STUMM_RC` | `MUTE_RC` |
+| `SPERRE_ALTER` | `LOCK_AGE` |
+| `SPERRE_PY` | `LOCK_PY` |
+| `SPERRE_DA` | `LOCK_AVAILABLE` |
+| `FERN_STUMM` | `REMOTE_MUTE` |
+| `FERN_PLAYER` | `REMOTE_PLAYER` |
+| `STOPP_PY` | `STOP_PY` |
+| `FERN_STOPP` | `REMOTE_STOP` |
+| `FERN_STUMM_AN` | `REMOTE_MUTE_ON` |
+| `FERN_STUMM_AUS` | `REMOTE_MUTE_OFF` |
+| `FERN_STUMM_LESEN` | `REMOTE_MUTE_READ` |
+| `FERN_PLAYER_NAME` | `REMOTE_PLAYER_NAME` |
+| `HOOKS_NOETIG` | `HOOKS_REQUIRED` |
+| `KONFIG_NAMEN` | `CONFIG_NAMES` |
+| `LEERLAUF_DIENST` | `IDLE_SERVICE` |
+| `VERGLEICH` | `COMPARISON` |
+| `AUS_DATEI` | `FROM_FILE` |
+| logger `"claude_sprechen"` | `"claude_speak"` |
+| `gesprochener_text()` | `spoken_text()` |
+| `regeln()` | `rules()` |
+| `_erstes_wort()` | `_first_word()` |
+| `_modus_wort()` | `_mode_word()` |
+| `modus_aus_eingabe()` | `mode_from_input()` |
+| `schalter_aus_eingabe()` | `switch_from_input()` |
+| `_modus_pfad()` | `_mode_path()` |
+| `modus_schreiben()` | `mode_write()` |
+| `modus_lesen()` | `mode_read()` |
+| `modus()` | `mode()` |
+| `gespraechsmodus()` | `conversation_mode()` |
+| `pausiert()` | `paused()` |
+| `protokollieren()` | `log_line()` |
+| `ansage()` | `announcement()` |
+| `sprechen_sh()` | `speak_sh()` |
+| `aufrufen()` | `invoke()` |
+| `entfernter_befehl()` | `remote_command()` |
+| `_fern_pfad()` | `_remote_path()` |
+| `_repo_unter_home()` | `_repo_under_home()` |
+| `player_befehl()` | `player_command()` |
+| `rechen_befehl()` | `compute_command()` |
+| `geraete()` | `devices()` |
+| `_leerlauf_befehl()` | `_idle_command()` |
+| `geraet_waehlen()` | `choose_device()` |
+| `zustand_ordner()` | `state_dir()` |
+| `player_sperre()` | `player_lock()` |
+| `_kennung()` | `_ident()` |
+| `wiedergabe_starten()` | `playback_start()` |
+| `abspielen()` | `play()` |
+| `_weiterleiten()` | `_forward()` |
+| `_warten()` | `_wait()` |
+| `wiedergabe_stoppen()` | `playback_stop()` |
+| `_gehoert_uns()` | `_is_ours()` |
+| `ist_stoppwort()` | `is_stop_word()` |
+| `_stopp_hier()` | `_stop_here()` |
+| `stopp_geraete()` | `stop_devices()` |
+| `fremd_stoppen()` | `stop_others()` |
+| `ausgabe_stoppen()` | `output_stop()` |
+| `taste_stopp()` | `key_stop()` |
+| `nochmal()` | `replay()` |
+| `stumm_seit()` | `muted_since()` |
+| `_seit()` | `_since()` |
+| `stumm_ziele()` | `mute_targets()` |
+| `stumm_schalten()` | `mute_set()` |
+| `taste_stumm()` | `key_mute()` |
+| `sprechen_lassen()` | `speak_out()` |
+| `hinweis()` | `notice()` |
+| `konfig_pfad()` | `config_path()` |
+| `konfig_lesen()` | `config_read()` |
+| `_ohne_kommentar()` | `_strip_comment()` |
+| `konfig_anwenden()` | `config_apply()` |
+| `settings_pfad()` | `settings_path()` |
+| `_eigene()` | `_ours()` |
+| `hooks_lesen()` | `hooks_read()` |
+| `_abweichungen()` | `_mismatches()` |
+| `_lauf()` | `_run()` |
+| `_version_hier()` | `_version_here()` |
+| `_dienst()` | `_service()` |
+| `pruefen()` | `check()` |
+| `melden()` (inner) | `report()` |
+| argparse positional `ereignis` | `event` |
+| `check` report areas `Hooks`, `Datei`, `Variable`, `Version`, `Rechnen`, `Player`, `Gerät`, `Stumm`, `Ergebnis` | `Hooks`, `File`, `Variable`, `Version`, `Compute`, `Player`, `Device`, `Mute`, `Result` |
+| `check` levels `FEHLER:`, `Hinweis:` | `ERROR:`, `Notice:` |
+| marker file prefix `laeuft-`, key without source `ohne` | `running-`, `none` |
+| inside `LOCK_PY`/`STOP_PY`: `eltern`, `seit`, `ende()`, `wache()`, `ton`, `neu`, `aus`, `kind` | `parent`, `since`, `end()`, `watch()`, `sound`, `new`, `out`, `child` |
+
+### `tools/pdf_to_text.py`
+
+Identifiers are already English. Only strings and the language-bound word lists change (see
+"Rewritten, not translated").
+
+### `tools/readaloud.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `PDF_TO_TXT` (points to `pdf_zu_text.py`) | `PDF_TO_TXT` (points to `pdf_to_text.py`) |
+| `_ORD`, `_ADVERB`, `_MONTHS`, `_ROMAN`, `_NUMWORD`, `_NUMWORD_TEENS`, `_ROMAN_DIGITS`, `_ROMAN_UNIT`, `_ROMAN_AFTER` | same names, English content |
+| `ordinal()`, `_date()`, `_ordinals()`, `_roman_value()`, `_roman_numerals()`, `_arrows()`, `speakable()`, `_list_marker()`, `_item_end()`, `_ends_sentence()`, `_terminate()` | same names, English rules |
+| `_ABBREVIATIONS`, `_SPELL`, `_EXPAND` | same names, English content |
+| `_URL_RE`, `_FOOTREF_RE`, `_HEADING_RE`, `_BACK_MATTER_RE` | same names; `_HEADING_RE` and `_BACK_MATTER_RE` with English content |
+| `_spell_if_listed()`, `_spell()` | same names |
+| `_parse_table()`, `_join_hyphenated()`, `_table_text()` | same names |
+| `convert()`, `_source_text()`, `main()` | same names |
+| `_DATIVE`, `_NOMINATIVE`, `_sogenannt()` | dropped (German case endings) |
+| `_GZ`, `_GENDER_IRREGULAR`, `_GENDER_SG_BARE`, `_DATIV_PL`, `_OBLIQUE_SG`, `_WEAK_SG`, `_gender_stem()`, `_gender_singular()`, `_gender_plural()`, `generic_masculine()` | dropped (German gender forms) |
+| `_ENGINE`, `_QWEN_NO_SPELL`, `_ESPEAK_EXPAND`, `_QWEN_EXPAND`, `_PHRASES`, `_ANGLICISMS`, `_STEMS`, `_anglicisms()`, `_MAX_SENTENCE`, `_SPLIT_MARKS`, `_split_long()`, `_EN_WORDS`, `_DE_WORDS`, `_EN_NOTE`, `_is_english()`, `_drop_english_quotes()` | dropped (Piper branch and English quotes in German text) |
+| heading labels `Kapitel`, `Abschnitt` | `Chapter`, `Section` |
+| margin note label `Stichwort:` | `Note:` |
+| item kinds `para`, `heading`, `caption`, `note`, `table` | unchanged |
+
+### `tests/sample_pdf.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `BREITE`, `HOEHE`, `LINKS`, `RECHTS`, `SATZSPIEGEL` | `WIDTH`, `HEIGHT`, `LEFT`, `RIGHT`, `TEXT_AREA` |
+| `CSS` (class `.titel`) | `CSS` (class `.title`) |
+| `DECKBLATT`, `INHALT`, `SEITE_3`, `SEITE_4` | `COVER`, `CONTENTS`, `PAGE_3`, `PAGE_4` |
+| `_kopfzeile()`, `_fussnote()`, `erzeuge()` | `_header()`, `_footnote()`, `generate()` |
+| locals `pdf`, `nummer`, `html`, `seite` | `pdf`, `number`, `html`, `page` |
+
+### `tests/test_readaloud.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `REPO`, `ERWARTET`, `NEU` | `REPO`, `EXPECTED`, `UPDATE` |
+| `_werkzeug()` | `_tool()` |
+| class `Hoerfassung` | `ReadAloud` |
+| `hoerfassung_pfad`, `_vergleiche()` | `readaloud_path`, `_compare()` |
+| `test_hoerfassung`, `test_pruefen` | `test_readaloud`, `test_check` |
+
+### `tests/test_speech_service.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `REPO`, `MLX_AUDIO` | unchanged |
+| `ABHAENGIG` | `DEPENDENCIES` |
+| `_sockets_erlaubt()` | `_sockets_allowed()` |
+| class `Stuecke` | `Chunks` |
+| `test_kurze_saetze_werden_zusammengefasst` | `test_short_sentences_are_merged` |
+| `test_lange_saetze_bleiben_getrennt` | `test_long_sentences_stay_separate` |
+| `test_kurzer_schlusssatz_haengt_am_vorigen` | `test_short_final_sentence_joins_the_previous` |
+| `test_absaetze_markieren_ihr_ende` | `test_paragraphs_mark_their_end` |
+| `test_ordnungszahl_teilt_den_satz_nicht` | `test_abbreviation_does_not_split_the_sentence` (rewritten, see below) |
+| `test_nur_leerraum_ergibt_nichts` | `test_only_whitespace_yields_nothing` |
+| `test_ueberlange_saetze_werden_geteilt` | `test_overlong_sentences_are_split` |
+| class `Nachbearbeitung` | `Postprocessing` |
+| `test_neutral_ohne_filter` | `test_neutral_without_filter` |
+| `test_filterkette` | `test_filter_chain` |
+| `test_lauter_hebt_an_und_begrenzt_spitzen` | `test_louder_raises_and_limits_peaks` |
+| class `StoppJeQuelle` | `StopPerSource` |
+| `test_stopp_mit_quelle_trifft_nur_diese` | `test_stop_with_source_hits_only_that_source` |
+| `test_stopp_mit_quelle_bricht_laufenden_auftrag_ab` | `test_stop_with_source_aborts_the_running_job` |
+| `test_stopp_zwischen_entnahme_und_uebernahme_greift` | `test_stop_between_dequeue_and_take_applies` |
+| `test_auftrag_nach_dem_stopp_laeuft` | `test_job_after_the_stop_runs` |
+| `test_ansage_nur_beim_wechsel_der_quelle` | `test_announcement_only_when_the_source_changes` |
+| `test_sonst_aktuell_trifft_die_laufende_fremde_ausgabe` | `test_else_current_hits_the_running_foreign_output` |
+| `test_sonst_aktuell_nur_ohne_eigene_ausgabe` | `test_else_current_only_without_own_output` |
+| `test_sonst_aktuell_trifft_keinen_gelieferten_auftrag` | `test_else_current_hits_no_delivered_job` |
+| `test_ohne_sonst_aktuell_bleibt_die_fremde_ausgabe` | `test_without_else_current_the_foreign_output_stays` |
+| `test_stopp_antwortet_mit_dem_treffer` | `test_stop_replies_with_the_hit` |
+| `test_stopp_ohne_quelle_trifft_alle` | `test_stop_without_source_hits_all` |
+| class `PlayerNurUnterSperre`, inner `OhneGeraet` | `PlayerOnlyUnderLock`, `NoDevice` |
+| `test_kurzer_auftrag_startet_den_stream_unter_der_sperre` | `test_short_job_starts_the_stream_under_the_lock` |
+| class `LetzteAusgabe` | `LastOutput` |
+| `test_schreibt_ersetzend_und_nichts_ohne_ton` | `test_writes_by_replacing_and_nothing_without_sound` |
+| `test_ohne_schreibrecht_nur_eine_warnung` | `test_without_write_access_only_a_warning` |
+| class `Leerlaufzeit` | `IdleTime` |
+| `test_ohne_einstellung_die_vorgabe` | `test_without_setting_the_default` |
+| `test_aus_der_datei_und_die_umgebung_davor` | `test_from_the_file_and_the_environment_first` |
+| `test_unbrauchbar_gilt_nicht` | `test_unusable_does_not_count` |
+| `test_leer_zaehlt_wie_nicht_gesetzt` | `test_empty_counts_as_unset` |
+| `test_keine_datei_an_der_stelle` | `test_not_a_file_at_the_path` |
+| `test_dieselbe_zeile_ergibt_denselben_wert_wie_im_hook_skript` | `test_same_line_gives_the_same_value_as_in_the_hook_script` |
+| class `Stummschalter` | `MuteSwitch` |
+| `test_stumm_spielt_nichts_ab` | `test_mute_plays_nothing` |
+| `test_geliefert_wird_trotzdem` | `test_delivery_continues` |
+| class `SperreDesPlayers` | `PlayerLock` |
+| `test_haelt_die_sperre_waehrend_der_wiedergabe` | `test_holds_the_lock_during_playback` |
+| `test_wartet_bis_der_andere_player_fertig_ist` | `test_waits_until_the_other_player_is_done` |
+| `test_stopp_beendet_das_warten` | `test_stop_ends_the_wait` |
+| `test_haengender_halter_wird_beendet` | `test_hung_holder_is_ended` |
+| `test_der_dienst_als_halter_wird_nie_beendet` | `test_the_service_as_holder_is_never_ended` |
+| `test_geliefert_wird_ohne_sperre` | `test_delivery_runs_without_the_lock` |
+| `test_ohne_sperrdatei_wie_bisher` | `test_without_lock_file_as_before` |
+| class `SprecherUebersteht` | `SpeakerSurvives` |
+| `test_fehler_im_auftrag_beendet_den_sprecher_nicht` | `test_error_in_a_job_does_not_end_the_speaker` |
+| class `Datei` | `File` |
+| `test_mp3_im_festen_ordner` | `test_mp3_in_the_fixed_dir` |
+| `test_ohne_ffmpeg_wav` | `test_without_ffmpeg_wav` |
+| `test_datei_schliesst_liefern_und_warten_aus` | `test_file_excludes_deliver_and_wait` |
+| `test_alte_dateien_verschwinden` | `test_old_files_disappear` |
+| class `Liefern` | `Deliver` |
+| `test_ton_kommt_als_pcm_beim_aufrufer_an` | `test_sound_reaches_the_caller_as_pcm` |
+| `test_geschlossener_aufrufer_bricht_den_auftrag_ab` | `test_closed_caller_aborts_the_job` |
+| `test_stopp_loest_ein_haengendes_senden` | `test_stop_releases_a_hung_send` |
+| `test_pcm_begrenzt_auf_16_bit` | `test_pcm_clipped_to_16_bit` |
+| class `Protokoll` | `Protocol` |
+| `test_liefern_schickt_kopfzeile_und_ton` | `test_deliver_sends_header_and_sound` |
+| `test_liefern_endet_still_wenn_der_player_schliesst` | `test_deliver_ends_quietly_when_the_player_closes` |
+| `test_status` | `test_status` |
+| `test_auftrag_wird_angenommen_und_stopp_leert` | `test_job_is_accepted_and_stop_empties` |
+| `test_fehlerhafte_auftraege` | `test_invalid_jobs` |
+| `test_nur_auftraege_halten_den_dienst_wach` | `test_only_jobs_keep_the_service_awake` |
+| `test_zweiter_dienst_endet_sofort` | `test_second_service_ends_at_once` |
+| `test_beenden_raeumt_den_socket_weg` | `test_quit_removes_the_socket` |
+
+### `tests/test_claude_code.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `SKRIPT`, `START` | `SCRIPT`, `START` |
+| `_ps_geht()`, `PS_GEHT` | `_ps_works()`, `PS_WORKS` |
+| helpers `_env()`, `_settings()`, `_hook()`, `_player()`, `_stop()`, `_start()`, `_prompt()`, `_command()`, `_log()` | unchanged |
+| helpers `_lauf()`, `_transkript()`, `_hinweis()`, `_modus()`, `_stoppwort()`, `_stumm()`, `_ton()`, `_ablauf()`, `_laufend()`, `_pruefen()`, `_standard()` | `_run()`, `_transcript()`, `_notice()`, `_mode()`, `_stop_word()`, `_mute()`, `_sound()`, `_sequence()`, `_running()`, `_check()`, `_default()` |
+| helpers `_warten_auf()`, `_warten_auf_start()`, `_warten_bis()`, `_abspielen_mit_grenzen()`, `_halten()`, `_belegt()`, `_im_hintergrund()`, `_auftrag()` | `_wait_for()`, `_wait_for_start()`, `_wait_until()`, `_play_with_limits()`, `_hold()`, `_locked()`, `_in_background()`, `_job()` |
+| locals `attrappen`, `bedingung`, `beim_spielen`, `dienst_seite`, `ohne_modell`, `ohne_sperre`, `sprecher_attrappe`, `ssh_skript`, `hier_ok`, `marken`, `namen`, `stil`, `wortanfang`, `zwischen` | `fakes`, `condition`, `while_playing`, `service_end`, `without_model`, `without_lock`, `fake_speaker`, `ssh_script`, `here_ok`, `markers`, `names`, `style`, `word_start`, `between` |
+| class `Marke` | `Marker` |
+| `test_ohne_marke_nichts` | `test_without_marker_nothing` |
+| `test_marke_wird_gefunden_und_zusammengezogen` | `test_marker_is_found_and_collapsed` |
+| `test_letzte_marke_gewinnt` | `test_last_marker_wins` |
+| class `Ansage` | `Announcement` |
+| `test_projektordner_und_geglaetteter_name` | `test_project_dir_and_smoothed_name` |
+| `test_ohne_ordner_keine_ansage` | `test_without_dir_no_announcement` |
+| class `Hook` | `Hook` |
+| `test_stop_spricht_den_markierten_text` | `test_stop_speaks_the_marked_text` |
+| `test_einstellungen_aus_der_umgebung` | `test_settings_from_the_environment` |
+| `test_sprechen_aus_schaltet_jeden_hook_ab` | `test_speak_off_disables_every_hook` |
+| `test_stop_ohne_marke_ruft_nichts_auf` | `test_stop_without_marker_calls_nothing` |
+| `test_neue_eingabe_laesst_zu_ende_sprechen` | `test_new_input_lets_the_answer_finish` |
+| `test_stoppwort_stoppt_die_eigene_sitzung_und_erreicht_claude_nicht` | `test_stop_word_stops_the_own_session_and_does_not_reach_claude` |
+| `test_stopp_und_saetze_sind_keine_stoppwoerter` | `test_stop_and_sentences_are_not_stop_words` |
+| `test_unterbrechen_wie_bis_0_6_1` | `test_interrupt_as_up_to_0_6_1` (upstream version) |
+| `test_sitzung_und_projekt_beim_sprechen` | `test_session_and_project_when_speaking` |
+| `test_falsches_ereignis_sperrt_keine_eingabe` | `test_wrong_event_blocks_no_input` |
+| `test_kaputte_eingabe_bricht_nicht_ab` | `test_broken_input_does_not_abort` |
+| `test_freigabe_spricht_festen_satz` | `test_approval_speaks_a_fixed_sentence` |
+| `test_rueckfrage_von_claude` | `test_question_from_claude` |
+| `test_mcp_formular_spricht_eingabe` | `test_mcp_form_speaks_input` |
+| `test_aus_und_datei_bleiben_stumm` | `test_off_and_file_stay_silent` |
+| `test_der_letzte_aufruf_zaehlt` | `test_the_last_call_counts` |
+| `test_ohne_gespraechsmodus_stumm` | `test_without_conversation_mode_silent` |
+| `test_zitat_in_einem_werkzeugergebnis_zaehlt_nicht` | `test_quote_in_a_tool_result_does_not_count` |
+| `test_leerlauf_hinweis_bleibt_stumm` | `test_idle_notice_stays_silent` |
+| `test_fehlendes_transkript_bricht_nicht_ab` | `test_missing_transcript_does_not_abort` |
+| `test_sprechen_haelt_den_modus_fest` | `test_speak_records_the_mode` |
+| `test_stummschalter_aendert_den_modus_nicht` | `test_mute_switch_does_not_change_the_mode` |
+| `test_stumm_haelt_den_dienst_hier_an` | `test_mute_stops_the_service_here` |
+| `test_andere_eingaben_halten_nichts_fest` | `test_other_inputs_record_nothing` |
+| `test_aus_uebersteht_das_kompaktieren` | `test_off_survives_compaction` |
+| `test_datei_uebersteht_das_kompaktieren` | `test_file_survives_compaction` |
+| `test_wieder_an_nach_aus` | `test_on_again_after_off` |
+| `test_datei_geht_vor_dem_transkript` | `test_mode_file_comes_before_the_transcript` |
+| `test_ohne_sitzung_und_ohne_schreibrecht_kein_abbruch` | `test_without_session_and_write_access_no_abort` |
+| `test_alte_modus_dateien_werden_geraeumt` | `test_old_mode_files_are_removed` |
+| `test_fork_uebernimmt_den_modus_aus_dem_transkript` | `test_fork_takes_the_mode_from_the_transcript` |
+| `test_fork_im_datei_modus` | `test_fork_in_file_mode` |
+| `test_neue_sitzung_liest_kein_transkript_und_haelt_an_fest` | `test_new_session_reads_no_transcript_and_records_on` |
+| `test_fork_ohne_hinweis_im_transkript_beginnt_mit_ton` | `test_fork_without_hint_in_the_transcript_starts_with_sound` |
+| `test_ohne_marke_im_gespraechsmodus_spricht_der_ersatzsatz` | `test_without_marker_in_conversation_mode_the_fallback_speaks` |
+| `test_ersatzsatz_auch_nach_dem_transkript` | `test_fallback_also_from_the_transcript` |
+| `test_kein_ersatzsatz_wenn_die_sitzung_nur_pausiert` | `test_no_fallback_when_the_session_only_pauses` |
+| `test_kompaktieren_ohne_datei_liest_das_transkript` | `test_compaction_without_mode_file_reads_the_transcript` |
+| `test_kein_ersatzsatz_ausserhalb_des_gespraechsmodus` | `test_no_fallback_outside_conversation_mode` |
+| `test_ersatzsatz_ohne_schreibrecht_fuer_das_protokoll` | `test_fallback_without_write_access_to_the_log` |
+| `test_fehlender_generator_bricht_nicht_ab` | `test_missing_voicemill_does_not_abort` |
+| class `Fernbetrieb` | `RemoteMode` |
+| `test_stop_rechnet_entfernt_und_spielt_hier` | `test_stop_computes_remotely_and_plays_here` |
+| `test_prompt_beendet_nur_die_eigene_wiedergabe_und_stoppt_dort` | `test_prompt_ends_only_the_own_playback_and_stops_there` |
+| `test_fremde_pid_wird_nicht_beendet` | `test_foreign_pid_is_not_ended` |
+| `test_prompt_ohne_wiedergabe_baut_keine_verbindung_auf` | `test_prompt_without_playback_opens_no_connection` |
+| `test_stoppwort_ohne_eigene_wiedergabe_trifft_was_gerade_klingt` | `test_stop_word_without_own_playback_hits_what_is_playing` |
+| `test_stoppwort_holt_die_geraete_aus_dem_stop_hook` | `test_stop_word_takes_the_devices_from_the_stop_hook` |
+| `test_stoppwort_trifft_den_player_hier_und_keine_wartende_sitzung` | `test_stop_word_hits_the_player_here_and_no_waiting_session` |
+| `test_befehl_quotet_fuer_die_shell_dort` | `test_command_quotes_for_the_remote_shell` |
+| `test_player_der_erste_vorhandene` | `test_player_the_first_available` |
+| `test_ffmpeg_ueber_audiotoolbox_nur_auf_macos` | `test_ffmpeg_via_audiotoolbox_only_on_macos` |
+| `test_ssh_gibt_eine_tote_verbindung_auf` | `test_ssh_gives_up_a_dead_connection` |
+| `test_protokoll_mit_uhrzeit_auch_fuer_fremde_meldungen` | `test_log_with_time_also_for_foreign_messages` |
+| `test_haengender_player_endet_an_der_obergrenze` | `test_hung_player_ends_at_the_upper_limit` |
+| `test_haengender_rechenteil_endet_nach_dem_player` | `test_hung_compute_part_ends_after_the_player` |
+| class `StoppwortNachDemDienst` | `StopWordAfterService` |
+| `test_nur_ohne_eigene_wiedergabe_des_dienstes_die_sperre_hier` | `test_lock_here_only_without_the_services_own_playback` |
+| `test_ohne_hier_bleiben_die_geraete` | `test_without_here_the_devices_remain` |
+| class `SperreAmPlayer` | `LockAtPlayer` |
+| `test_nacheinander_und_erst_wenn_ton_kommt` | `test_one_after_another_and_only_when_sound_arrives` |
+| `test_stopp_beendet_den_halter_und_sonst_nichts` | `test_stop_ends_the_holder_and_nothing_else` |
+| `test_stumm_startet_keinen_player` | `test_mute_starts_no_player` |
+| `test_ohne_python3_prueft_die_shell_den_stummschalter` | `test_without_python3_the_shell_checks_the_mute_switch` |
+| `test_der_ton_wird_fuer_nochmal_mitgeschrieben` | `test_the_sound_is_recorded_for_replay` |
+| `test_stopp_beendet_auch_den_player_und_behaelt_den_anfang` | `test_stop_also_ends_the_player_and_keeps_the_start` |
+| `test_endet_der_elternprozess_endet_auch_der_player` | `test_when_the_parent_ends_the_player_ends_too` |
+| `test_obergrenze_beendet_auch_einen_haengenden_player` | `test_upper_limit_also_ends_a_hung_player` |
+| `test_liest_der_halter_eine_datei_schreibt_er_nicht_mit` | `test_holder_reading_a_file_does_not_record` |
+| `test_ohne_ssh_endet_der_wartende_still` | `test_without_ssh_the_waiting_one_ends_quietly` |
+| `test_haengender_halter_wird_abgeloest` | `test_hung_holder_is_replaced` |
+| `test_ohne_sperrdatei_spielt_er_trotzdem` | `test_without_lock_file_it_still_plays` |
+| `test_platzhalter_von_macos_gilt_nicht_als_python` | `test_macos_placeholder_does_not_count_as_python` |
+| class `Einstellungsdatei` | `SettingsFile` |
+| `test_datei_setzt_vorgaben_und_die_umgebung_gilt_davor` | `test_file_sets_defaults_and_the_environment_comes_first` |
+| `test_werte_wie_in_der_shell` | `test_values_as_in_the_shell` |
+| `test_falsche_zeilen_gelten_nicht_und_brechen_nichts_ab` | `test_bad_lines_do_not_count_and_break_nothing` |
+| `test_ohne_datei_wie_bisher` | `test_without_file_as_before` |
+| `test_unlesbare_datei` | `test_unreadable_file` |
+| `test_kommentar_nur_am_wortanfang` | `test_comment_only_at_word_start` |
+| `test_nullzeichen_endet_nicht_mit_traceback` | `test_null_character_does_not_end_in_a_traceback` |
+| `test_stoppwort_nimmt_das_praefix_des_stop_hooks_vor_der_datei` | `test_stop_word_takes_the_stop_hook_prefix_before_the_file` |
+| class `Tastenkuerzel` | `KeyboardShortcuts` |
+| `test_nochmal_spielt_die_letzte_antwort_unter_der_sperre` | `test_replay_plays_the_last_answer_under_the_lock` |
+| `test_nochmal_ohne_antwort` | `test_replay_without_answer` |
+| `test_stopp_trifft_den_halter_und_den_dienst_hier` | `test_stop_hits_the_holder_and_the_service_here` |
+| `test_spielte_der_dienst_bleibt_der_naechste_halter` | `test_if_the_service_played_the_next_holder_stays` |
+| `test_taste_stumm_schaltet_um_und_nochmal_bleibt_still` | `test_key_mute_toggles_and_replay_stays_silent` |
+| class `Stummschalter` | `MuteSwitch` |
+| `test_stumm_und_laut_auf_allen_geraeten` | `test_mute_and_unmute_on_all_devices` |
+| `test_jedes_geraet_nur_einmal` | `test_each_device_only_once` |
+| class `Sitzungsbeginn` | `SessionStart` |
+| `test_regeln_als_kontext_ohne_bestaetigung` | `test_rules_as_context_without_confirmation` |
+| `test_ohne_abschnitt_kein_kontext_und_kein_abbruch` | `test_without_section_no_context_and_no_abort` |
+| `test_fehlende_datei_kein_abbruch` | `test_missing_file_no_abort` |
+| class `Geraetewahl` | `DeviceChoice` |
+| `test_spielt_auf_dem_zuletzt_benutzten_geraet` | `test_plays_on_the_last_used_device` |
+| `test_alle_lange_unbenutzt_bleibt_stumm` | `test_all_long_unused_stays_silent` |
+| `test_ohne_fernziel_rechnet_hier_und_spielt_dort` | `test_without_remote_computes_here_and_plays_there` |
+| `test_hier_ohne_fernziel_spricht_der_dienst_selbst` | `test_here_without_remote_the_service_speaks_itself` |
+| `test_linux_mit_gnome_ueber_dbus` | `test_linux_with_gnome_via_dbus` |
+| `test_prompt_beendet_die_wiedergabe_auch_ohne_fernziel` | `test_prompt_ends_the_playback_also_without_remote` |
+| `test_kein_geraet_antwortet` | `test_no_device_answers` |
+| class `Pruefen` | `Check` |
+| `test_alles_da` | `test_all_present` |
+| `test_sprechen_aus_ist_ein_hinweis` | `test_speak_off_is_a_notice` |
+| `test_schlafendes_geraet_ist_ein_hinweis` | `test_sleeping_device_is_a_notice` |
+| `test_stumm_ist_ein_hinweis` | `test_mute_is_a_notice` |
+| `test_antwortet_kein_geraet_ist_es_ein_problem` | `test_if_no_device_answers_it_is_a_problem` |
+| `test_abweichende_variablen_zwischen_hooks` | `test_mismatched_variables_between_hooks` |
+| `test_einstellungsdatei_statt_praefix` | `test_settings_file_instead_of_prefix` |
+| `test_fehlender_stop_hook_und_fehlende_settings` | `test_missing_stop_hook_and_missing_settings` |
+| `test_praefix_gilt_vor_settings_und_umgebung` | `test_prefix_comes_before_settings_and_environment` |
+| `test_hooks_lesen` | `test_hooks_read` |
+| `test_player_suche_spielt_nicht` | `test_player_search_does_not_play` |
+
+### Word list for local names and helpers
+
+Locals, parameters and private test helpers follow this list. One German word, one English
+word; where a German word has two meanings, both are listed with their context.
+
+| German | English | | German | English |
+|---|---|---|---|---|
+| abbruch | abort | | laeufe | runs |
+| ablauf | sequence | | lauf | run |
+| absatz | paragraph | | laufen | run |
+| absatzende | paragraph_end | | laufend | running |
+| abspielen | play | | laut (switch) | unmute |
+| abweichung | mismatch | | lauter | louder |
+| aktiv | active | | leerlauf | idle |
+| aktuell | current | | leise | quiet |
+| alt | old | | lesen | read |
+| anfang | start (in `rules()`: begin, because `start` is the parameter there) | | leser | reader |
+| anfrage | request | | letzter | last |
+| anhang | attachment | | liefern | deliver |
+| ansage | announcement | | links | left |
+| antwort | reply | | logdatei | log_file |
+| argumente | arguments | | marke | marker |
+| atem | breath | | maskiert | escaped |
+| aufruf | call | | melden | report |
+| aufrufe | calls | | meldung | message |
+| aufrufen | invoke | | meldungen | messages |
+| aufrufer | caller | | modul | module |
+| auftraege | jobs | | modus | mode |
+| auftrag | job | | muster | pattern |
+| aus (mode value) | off | | nachricht | msg |
+| aus (stdout of a run) | out | | neu | new |
+| ausgabe | output | | nummer | number |
+| ausgelassen | skipped | | obergrenze | upper_limit |
+| basis | base | | offen | open_quote |
+| befehl | command | | ordner | dir |
+| befehle | commands | | ort | place |
+| befunde | findings | | orte | places |
+| beginn | begin | | pfad | path |
+| bereich | area | | plattform | platform |
+| dabei | involved | | praefix | prefix |
+| datei | file | | praefixe | prefixes |
+| dateien | files | | probleme | problems |
+| daten | data | | protokoll (file, log) | log_file |
+| dauer | duration | | Protokoll (class, socket) | Protocol |
+| davor | before | | prozess | process |
+| dienst | service | | prozesse | processes |
+| eigen, eigene, eigener | own | | puffer | buffer |
+| eingabe (hook input) | payload | | quelle | source |
+| eingang | received | | rechnen | compute |
+| eingetragen | registered | | rechts | right |
+| eintrag | entry | | runde | round |
+| eintraege | entries | | saetze | sentences |
+| eltern | parent | | satz | sentence |
+| empfangen | receive | | schalter | switch |
+| ende | end | | seit | since |
+| entfernt | remote | | seite | page |
+| ereignis | event | | sekunden | seconds |
+| ereignisse | events | | sitzung | session |
+| ergebnis | result | | skript | script |
+| erreicht | reached | | sonst | else_current |
+| erster_ton | first_audio | | sperre | lock |
+| erstes | first | | spieler | player_proc |
+| erwartet | expected | | spricht | speaking |
+| faden | worker | | stille | silent |
+| faeden | workers | | stimme | voice |
+| fehler | error | | stimmen | voices |
+| fehlt | missing | | stopp | stop |
+| feld | field | | stoppwort | stop_word |
+| fertig | done | | strom | stream |
+| frist | deadline | | stueck | chunk |
+| fremd | foreign | | stuecke | chunks |
+| gefunden | found | | stufe | level |
+| geraet | device | | stumm (switch) | mute |
+| | | | stumm (device without answer in `check`) | silent_one |
+| geraete | devices | | teil | part |
+| gesetzt | recorded | | teile | parts |
+| gespielt | played | | ton | sound |
+| gesprochen | spoken | | treffer | hits |
+| gestartet | started | | typ | expected_type |
+| getroffen | hit | | umgebung | environment |
+| gewartet | waited | | unterbefehl | subcommand |
+| gleich | equals | | verlauf | history |
+| gnade | grace | | vorbei | over |
+| grenze | limit | | vorgabe | default |
+| gruppe | group | | vorher | previous |
+| gruppen | groups | | vorspann | preamble |
+| haengend | hung | | warten | wait |
+| halter | holder | | wartend | queued |
+| herkunft | origin | | wartende | queued_found |
+| hier | here | | wartet | waiting |
+| hinweis | notice | | weitere | extra |
+| hinweise | notices | | wert | value |
+| inhalt | content | | werte | values |
+| ist | actual | | woerter, worte | words |
+| kandidat, kandidaten | candidate, candidates | | wort | word |
+| keines | none_reached | | zeichen | char |
+| kette | chain | | zeile | line |
+| kind | child | | zeilen | lines |
+| kontext | context | | zeit | moment |
+| kopf | header | | ziel | target |
+| kuerzel | acronyms | | zitat | quote |
+| kurz | short | | zusammen | merged |
+| sprechen (test helper) | speak | | zusatz | suffix |
+| | | | zustand | state |
+| | | | zweiter | second |
+| von, bis (parameters of `rules()`) | start, until | | | |
+
+## Rewritten, not translated
+
+Places in Stimmwerk `v0.16.2` that depend on German and get English replacements instead of a
+translation. Line numbers refer to the upstream file at the tag.
+
+| Upstream place | What it does | English replacement |
+|---|---|---|
+| `werkzeuge/hoerfassung.py:100` `_ORD` | German ordinal stems | English ordinals (`first` … `thirty-first`) |
+| `hoerfassung.py:108` `_ADVERB` | `Erstens` … `Zehntens` for numbered list items | `First` … `Tenth` |
+| `hoerfassung.py:110` `_MONTHS` | German month names | English month names |
+| `hoerfassung.py:118-120` `_DATIVE`, `_NOMINATIVE` | case endings of ordinals | dropped: English ordinals do not inflect |
+| `hoerfassung.py:131` `_ABBREVIATIONS` | `z. B.`, `vgl.`, `§`-style legal abbreviations | English abbreviations: `e.g.`, `i.e.`, `cf.`, `etc.`, `vs.`, `approx.` (also capitalized), `Dr.`, `Prof.`, `Mr.`, `Mrs.`, `No.`, `p.`/`pp.`, `ch.`, `fig.`, `vol.`, `ed.`, `et al.`; `§` becomes `section` |
+| `hoerfassung.py:203-209` `_SPELL`, `_QWEN_NO_SPELL` | acronyms espeak read as words | English list of acronyms the voice reads as words but should spell; starts with `IT` and `US`, not yet checked by listening, and grows from listening tests |
+| `hoerfassung.py:214` `_EXPAND` | German compound abbreviations and law codes | English expansions found in the sample texts (`U.S.` and units such as `TWh`); `EUR 50` becomes `50 euros` (amount first, as spoken); German law codes dropped |
+| `hoerfassung.py:269-294` `_ESPEAK_EXPAND`, `_QWEN_EXPAND` | Piper phonetic spellings | dropped with the Piper branch |
+| `hoerfassung.py:297-380` gender rules | generic masculine | dropped: English has no gender star forms |
+| `hoerfassung.py:383-432` `_PHRASES`, `_ANGLICISMS`, `_STEMS` | English terms respelled for espeak | dropped with the Piper branch |
+| `hoerfassung.py:437` `_HEADING_RE` | heading start `[A-ZÄÖÜ„"]` | `[A-Z"“]` |
+| `hoerfassung.py:438` `_BACK_MATTER_RE` | `Glossar`, `Literaturverzeichnis`, … | `Glossary`, `Bibliography`, `References`, `Index`, `List of Abbreviations`, `Works Cited`, `Table of Cases` |
+| `hoerfassung.py:454` `_sogenannt()` | ending of `sog.` | dropped: `so-called` does not inflect |
+| `hoerfassung.py:464` `_date()` | `25.05.2018` to `25. Mai 2018` | ISO `2018-05-25` to `May 25, 2018`; slashed dates stay, they are ambiguous between US and UK order |
+| `hoerfassung.py:471` `_ordinals()` | ordinals before months and after articles | `May 3` and `3 May` read as `May third`, `the third of May`; `3rd edition` to `third edition` |
+| `hoerfassung.py:509` `_ROMAN_AFTER` | Roman numerals after `Anhang`, `Kapitel`, … | after `Annex`, `Appendix`, `Chapter`, `Part`, `Volume`, `Book`, `Title`, `Section`, `Class`, `Phase`, `Stage`, `Act`, `World War`; `München` and `Artikel N` dropped |
+| `hoerfassung.py:539` `_arrows()` | `→` as `zu`, `also`, `Daraus folgt:` | `to`, `so`, `It follows:` |
+| `hoerfassung.py:549` `speakable()` | German rules (`Abs.`, `S.`, `ff.`, `bis`, `oder`, `Strich`, `hoch`, `bedeutet`, `plus`, `und`, `Euro`) | English rules (`p.`, `ff.` as `and following`, ranges with `to`, `or`, `slash`, `to the power of`, `means`, `plus`, `and`, `euros`, `dollars`) |
+| `hoerfassung.py:632` `_list_marker()` | `Erstens:`, `Nummer n:`, `Ziffer`, `Buchstabe`; `(?!Jh\.)` keeps `19. Jh.` from becoming a list item | `First:`, `Number n:`, `Item`, `Letter`; the `Jh.` exception dropped, English writes `19th c.` without a period after the number |
+| `hoerfassung.py:648-674` `_item_end()`, `_terminate()` | conjunctions `und`, `oder`, `sowie`, `beziehungsweise` | `and`, `or`, `as well as`, `respectively` |
+| `hoerfassung.py:715-774` English quote handling | drops English quotes in German text | dropped: in English text there is nothing foreign to drop |
+| `hoerfassung.py:823` captions `Abbildung`, `Tabelle` | figure captions read aloud | `Figure`, `Table` |
+| `hoerfassung.py:834`, `pdf_zu_text.py:703` | margin note marker `[Randnotiz: …]` | `[Margin note: …]` |
+| `hoerfassung.py:862`, `:868` | `Kapitel`, `Abschnitt`, `Stichwort:` | `Chapter`, `Section`, `Note:` |
+| `hoerfassung.py:896` | OCR language `deu` | `eng` |
+| `hoerfassung.py:939` | output suffix `_hoerfassung.txt` | `_readaloud.txt` |
+| `pdf_zu_text.py:269` `_PAGE_NUMBER_RE` | `Seite`, `von` beside `Page`, `of` | `Page`, `of` only |
+| `pdf_zu_text.py:289` `_COORDINATING` | German conjunctions after a hyphen (`Rechts- und`) | `and`, `or`, `nor`, `to`, `as`, `than`, `versus`, `vs`, `vs.` |
+| `pdf_zu_text.py:649` `_NOTE_FUNCTION_WORDS` | German function words | English function words (`and`, `or`, `the`, `of`, `for`, `in`, `with`, …) |
+| `pdf_zu_text.py:868` | page markers `[Seite N]`, `[PDF-Seite N]` | `[Page N]`, `[PDF page N]`; `readaloud.py` splits on the English markers |
+| `werkzeuge/pruefen.py:25` `WPM_ROH` | 125 words per minute, measured on German | kept at 125 until measured on English (Phase 4) |
+| `werkzeuge/pruefen.py:46-67` | German report lines, tempo with a decimal comma, `[A-ZÄÖÜ]` in the acronym pattern, `Nummer 19: Jh.` | English report lines, tempo with a decimal point, `[A-Z]`, `Number 19: c.` |
+| `hoerfassung.py:123` `ordinal(n, ending)` | ordinal with a case ending | `ordinal(n, written)`: the word from `_ORD`, else the written form unchanged |
+| `hoerfassung.py:754-774` `_drop_english_quotes()` | besides dropping quotes it capitalizes every sentence start | the capitalization stays as `_sentence_case()`; the dropping is gone |
+| `werkzeuge/qwen.py:119` | `lang_code="german"` | `lang_code="english"` |
+| `werkzeuge/sprechdienst.py:227` sentence split | no split after `digit.` (German ordinals: `am 26. November`) | no split after common English abbreviations (`Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `No.`, `vs.`, `e.g.`, `i.e.`); English ordinals have no period |
+| `integrationen/claude-code/claude_sprechen.py:98-113` | headings and preambles quoted from `sprechen.md` | the English headings of `speak.md` |
+| `claude_sprechen.py:121-130` `HINWEISE`, `RUECKFRAGE`, `ERSATZ` | spoken notices | `Claude is waiting for your approval.`, `Claude is waiting for your input.`, `Claude has a question for you.`, `Done, the answer is in the text.` |
+| `claude_sprechen.py:157` `STOPPWORTE` | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
+| `claude_sprechen.py:513` `ansage()` | `Aus <Projekt>.` | `From <Project>.` |
+| `claude_sprechen.py:1038-1044`, `:1533` | replies of the mute switch and stop word | English sentences |
+| `claude_sprechen.py:1416` | `Hinweis`/`Hinweise` plural | `notice`/`notices` |
+| `claude_sprechen.py:979` `_seit()` | mute time as `%d.%m. %H:%M` (German date order, no year) | `%Y-%m-%d %H:%M` (ISO, unambiguous in English) |
+| `integrationen/claude-code/sprechen.md:57-116` | rules for spoken German (`Du-Ansprache`, numbers as spoken German, `Täg`) | rules for spoken English; the rule "write by ear where the voice reads German" is dropped |
+| `stimmen/*.txt` | German reference texts | English reference texts (Phase 4) |
+| `tests/beispiel_pdf.py` | German sample script | English sample script with the English cases |
+| `tests/erwartet/*.txt` | expected German output | regenerated from the English sample |
+| tests asserting German strings (`test_claude_code.py`, `test_sprechdienst.py`) | `Aus Notizen.`, `Fertig, …`, stop words, `Gesprächsmodus: stumm hier …`, check output | English strings from the replacements above |
+| all scripts and docs | German messages, help texts, comments | English |
+
+Language-neutral (ported by glossary only): `.github/workflows/*.yml`, `.gitignore`, `LICENSE`,
+`requirements.txt`, `ruff.toml`, `einrichten.sh`, `sprechen.sh`, `vorlesen.sh`,
+`werkzeuge/atem.py`, the remaining code of `werkzeuge/pdf_zu_text.py`, `werkzeuge/qwen.py` and
+`werkzeuge/sprechdienst.py`, the logic of `claude_sprechen.py`, `tests/test_hoerfassung.py`,
+`THIRD_PARTY_LICENSES.md` (except the voices), the `.wav` files (replaced, not ported).
+
+## Deliberate differences
+
+| What | voicemill | Reason |
+|---|---|---|
+| Piper branch of the read-aloud text (`--engine piper`, espeak spellings, sentence splitting at 220 characters, `_tts.txt` output) | dropped; `readaloud.py` always prepares for Qwen | Stimmwerk keeps it unused for comparisons; its content is German phonetics for espeak and has no English counterpart |
+| Gender forms (`Kund*innen`) | dropped | German only |
+| Case endings of ordinals and `sog.` | dropped | German only |
+| Dropping English quotes in German text | dropped | German only |
+| `sprechen.md` rule "Nach Gehör schreiben" (`Täg`, `Mätter-Most`) | dropped | the English voice reads English words as English |
+| Sentence split after `digit.` | replaced by an abbreviation list | German ordinals end with a period, English ones do not; English abbreviations do |
+| OCR language of `readaloud.py` | `eng` | English text |
+| Character classes with `äöüß` and `ÄÖÜ„` in `pdf_to_text.py` (hyphenation in running text and URLs, Word sub-items after `o`) | kept | language-neutral layout code; they keep names such as `Gödel` intact and change nothing for English text |
+| Tool versions in the file headers | `readaloud.py` starts at 1.0.0 (based on `hoerfassung.py` 1.3.0); `pdf_to_text.py` keeps 1.3.0 | `readaloud.py` is rewritten, `pdf_to_text.py` is the same code |
+| Measurements in README and code comments | German measurements are marked as measured on German text until repeated in English | the numbers were taken with German voices and texts |
+| Former name note (`hoerbuch-generator`) | dropped | voicemill never had another name |
+| `/release` language rule | English artifacts | Stimmwerk's exception is German; voicemill follows the workbench default |
+| `.claude/commands/sync-upstream.md` | voicemill only | the sync procedure; it has no upstream counterpart |
+| Coexistence note in the README | voicemill only | both projects on one device would play over each other and each hold a model in memory |
+
+## Voices
+
+Made on 2026-11-28 with `mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit`
+(`lang_code="english"`, at most 400 tokens), two candidates per role, each cloned with the
+same sample text at tempo 1.2. The operator chose by ear. Every reference was transcribed back
+with Whisper large-v3 and matched its text word for word ("one" written as "1").
+
+Every description includes "clear pronunciation in a neutral American accent".
+
+| Voice | Chosen | Reference | Sample | Description |
+|---|---|---|---|---|
+| `narrator` | candidate 2 | 14.0 s | 22.0 s | An American audiobook narrator, male, middle-aged, sonorous warm voice. Expressive and narrative like a non-fiction podcast: strong intonation, questions sound like questions, important points are stressed. |
+| `lecturer` | candidate 2 | 12.0 s | 20.9 s | An American male speaker, middle-aged, warm voice. Lively, engaged delivery like an enthusiastic lecturer: stresses key words, varies pitch and pace clearly, makes small suspense pauses before important points. |
+| `devotional` | candidate 1 | 14.9 s | 21.9 s | An American male speaker, older, deep, warm and gentle voice. Calm, reflective delivery like a pastor leading a quiet devotional: slow pace, relaxed intonation, thoughtful pauses, quiet intensity, never rushed and never theatrical. |
+| `marketing` | candidate 2 | 14.3 s | 21.8 s | An American male speaker, middle-aged, warm, natural voice. Calm conversational tone, close to the listener, like someone showing a colleague a tool at their desk: friendly, confident and low-key. |
+
+The reference texts are in `voices/<name>.txt`; `narrator` and `lecturer` share one, as in
+Stimmwerk. The sample text was two paragraphs, 64 words. The recommended tempo of `marketing`
+was not tested by listening; the hook script keeps 1.1 from Stimmwerk.
+
+## Sync log
+
+One line per run: date, Stimmwerk tag from and to, voicemill version.
+
+| Date | Stimmwerk from | Stimmwerk to | voicemill |
+|---|---|---|---|
+| 2026-11-28 | (none) | v0.16.2 | 0.1.0 |

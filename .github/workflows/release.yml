@@ -1,0 +1,63 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Publish GitHub release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Take the section from the changelog
+        id: changelog
+        run: |
+          VERSION="${GITHUB_REF#refs/tags/v}"
+          HEADING="## [${VERSION}]"
+
+          # Exactly one section may carry this version. Two arise when a second
+          # session writes into the same changelog, and the release text would
+          # then contain both. The test must be literal AND anchored at the start
+          # of the line, hence the same index($0,h)==1 as when cutting out: a
+          # regular expression reads the dots of the version as wildcards, and an
+          # unanchored comparison counts a line that only quotes a heading.
+          [ "$(awk -v h="$HEADING" 'index($0,h)==1' CHANGELOG.md | wc -l)" = 1 ] \
+            || { echo "Expected exactly one section '$HEADING' in CHANGELOG.md"; exit 1; }
+
+          # !p protects the anchor: without it the rule fires again at a second
+          # heading of the same version, sets p anew and skips the exit, and both
+          # sections land in one text. The stop rules come after it, so the anchor
+          # must reject the duplicate itself.
+          awk -v head="$HEADING" '
+            !p && index($0, head) == 1 { p=1; next }
+            /^## / { if (p) exit }
+            /^\[[0-9]/ { if (p) exit }
+            p { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' > release-notes.md
+          test -s release-notes.md || { echo "Empty release text for $VERSION"; exit 1; }
+
+          HEADLINE=$(awk -v head="$HEADING" '
+            index($0, head) == 1 {
+              if (match($0, /- [0-9]{4}-[0-9]{2}-[0-9]{2}: /)) {
+                print substr($0, RSTART + RLENGTH); exit
+              }
+            }
+          ' CHANGELOG.md)
+          if [ -n "$HEADLINE" ]; then
+            echo "title=v${VERSION}: ${HEADLINE}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No headline in the heading of ${VERSION}; the title is only the version number"
+            echo "title=v${VERSION}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ steps.changelog.outputs.title }}
+          body_path: release-notes.md

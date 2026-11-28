@@ -1,0 +1,1557 @@
+"""
+claude_speak.py - Claude Code hooks for spoken answers via the speech service
+
+Connects Claude Code with the speech service of this repo (speak.sh). Speaks only what
+Claude marks for speaking explicitly, not the whole answer: tables, code and paths cannot
+be read aloud. Claude writes the marker in conversation mode (/speak, see speak.md next to
+this file) as an HTML comment at the end of the answer:
+
+    <!-- speak: Spoken version of the answer in full sentences. -->
+
+Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this file):
+    .venv/bin/python integrations/claude-code/claude_speak.py stop     speak the marker
+    .venv/bin/python integrations/claude-code/claude_speak.py prompt   detect the stop word
+    .venv/bin/python integrations/claude-code/claude_speak.py start    mode from the start
+    .venv/bin/python integrations/claude-code/claude_speak.py notification  notice while waiting
+    .venv/bin/python integrations/claude-code/claude_speak.py check    check the setup
+    python3 integrations/claude-code/claude_speak.py key-stop  end what is playing here
+    python3 integrations/claude-code/claude_speak.py replay    the last answer here once more
+    python3 integrations/claude-code/claude_speak.py key-mute  mute or unmute all devices
+
+What the hooks do, when they stay silent and how remote mode and device choice work
+together is in README.md next to this file; here only what is needed to read the code:
+
+- A file under XDG_RUNTIME_DIR (else ~/.cache) records the mode per session (on, off,
+  file). The prompt hook writes it on /speak, the SessionStart hook at the first start of
+  the session, after a fork from the transcript. Without the file the transcript counts.
+- Stop in mode on without a speech marker speaks FALLBACK and writes a line to
+  playback.log, unless the session only pauses (paused).
+- Stop and prompt hook pass the session_id as --source, a stop hits the own session. A
+  stop word without own output hits what is playing right now (output_stop).
+- With SPEAK_REMOTE or SPEAK_DEVICES the playback runs in a background process (play), so
+  that the stop hook returns at once. Locks: playback.lock here for the sessions of this
+  device, player.lock on the device that plays (REMOTE_PLAYER).
+- check is not a hook but a command for the terminal: it reads the hook entries from
+  ~/.claude/settings.json and reports per device what is missing (exit 1).
+- key-stop and replay are for keyboard shortcuts on the device that plays: they act on
+  player.lock and LAST_PCM next to it, where the service runs also on its own playback.
+- /speak mute and /speak unmute (or key-mute) create or delete the file MUTE next to
+  player.lock on this device, on the devices of the device choice and on the Mac that
+  computes. Where it lies, nothing plays (LOCK_PY, REMOTE_PLAYER, play, speak_out, plus
+  the service itself, speech_service.py); the mode of the sessions stays as it was.
+
+Settings via environment variables or per device in ~/.config/voicemill/speak.conf
+(XDG_CONFIG_HOME, one line NAME=VALUE per variable, except SPEAK_OFF); the environment
+comes before the file (config_apply):
+    SPEAK_VOICE      voice from voices/ (default: marketing, a calm conversational tone)
+    SPEAK_TEMPO      speaking tempo 0.5 to 2.0 (default: 1.1)
+    SPEAK_LOUDER     gain in dB, 0 to 15 (default: 8). The voices are at about
+                     -21 LUFS; 8 dB with limiter bring them to about -14 LUFS, as loud as
+                     music on streaming services, so that they stay audible next to it.
+    SPEAK_INTERRUPT  1: every new input aborts the running output (up to Stimmwerk v0.6.1
+                     the behavior without a setting)
+    SPEAK_OFF        1: all hooks do nothing, for services that start Claude without a user
+                     (bots, scheduled runs) and load the user's settings while doing so.
+                     No mode from the start, no sound, no stop word; the input goes
+                     to Claude unchanged
+    SPEAK_REMOTE       ssh target of a Mac that computes (speak.sh --deliver); the sound
+                       plays here
+    SPEAK_REMOTE_REPO  location of this repo there (default: the same path under ~ as here)
+    SPEAK_PLAYER       player command that plays 16-bit PCM (24 kHz, mono) from stdin
+                       (default: the first one from PLAYER)
+    SPEAK_DEVICES      ssh targets or "here", separated by spaces; the sound plays on the
+                       one used last. The stop word reads the variable from the stop hook
+                       in settings.json if the prompt hook does not have it
+    SPEAK_IDLE         seconds; if every device is unused for longer, the answer stays
+                       silent (default: 1800)
+    SPEECH_SERVICE_IDLE  seconds without a job after which the speech service on this device
+                       ends (default: 1200, at least 60); the service reads it itself
+
+Hooks run outside a Bash sandbox; only there are Metal and audio available.
+Errors go to stderr and never abort the session (exit 0). Standard library only.
+"""
+
+# A hook entry with the system Python (3.9 on macOS) would otherwise fail already while
+# loading at "str | None"; the script itself needs only the standard library
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+# SessionStart: the section of speak.md that /speak without an argument loads, without the
+# confirmation; this way speak.md stays the only source of the rules
+COMMAND = Path(__file__).resolve().parent / "speak.md"
+TURN_ON = "## Otherwise: turn the mode on"
+CONFIRM = "Confirm turning it on"
+START_MARKER = "Conversation mode is on in this session from the start"
+PREAMBLE = (START_MARKER + " (SessionStart hook of voicemill), without confirmation. "
+            "/speak off turns it off, /speak file switches to audio files. "
+            "Until then:\n\n")
+# After compaction in file mode: the section "With file" instead of the rules for sound.
+# Without START_MARKER, otherwise mode() would read the context in the transcript as "on"
+FILE_SECTION = "## With `file`"
+FILE_CONFIRM = "Confirm with exactly this answer"
+# The section refers to the rules "Brief" and "Natural" further down; they come along
+BRIEF = "### Brief"
+ALSO_APPLIES = "### What else applies"
+PREAMBLE_FILE = ("The conversation mode of this session is set to file (/speak file, recorded "
+                 "by the hook of voicemill), without confirmation. /speak switches to sound, "
+                 "/speak off turns it off. Until then:\n\n")
+# The prompt hook gets the input as it was typed (hook docs, UserPromptSubmit)
+SPEAK_INPUT = re.compile(r"\s*/speak(?:\s+(.*))?\Z", re.DOTALL)
+# /speak mute and unmute: mute switch for all sessions, the prompt hook handles them
+SWITCHES = ("mute", "unmute")
+MODE_KEEP = 30 * 24 * 3600  # seconds; the next write clears away older mode files
+# Notification: one fixed sentence per type. idle_prompt is missing on purpose: it comes about
+# 60 s after every answer that the stop hook has just spoken
+NOTICES = {
+    "permission_prompt": "Claude is waiting for your approval.",
+    "elicitation_dialog": "Claude is waiting for your input.",
+    "elicitation_url_dialog": "Claude is waiting for your input.",
+}
+# A question from Claude arrives in interfaces based on the Agent SDK as permission_prompt with
+# "Claude needs your permission to use AskUserQuestion" (measured on 2026-11-27 in T3 Code)
+QUESTION = "Claude has a question for you."
+# Stop in conversation mode without a speech marker; otherwise it would stay open whether
+# Claude is still working
+FALLBACK = "Done, the answer is in the text."
+# How a /speak call stands in the transcript (format read on 2026-11-27, Claude Code 2.1.332)
+SPEAK_COMMAND = "<command-name>/speak</command-name>"
+COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.DOTALL)
+# Time in every line: playback.log collects messages of several background processes
+LOG_FORMAT = "%(asctime)s claude_speak: %(message)s"
+LOG_TIME = "%Y-%m-%d %H:%M:%S"
+MARKER = re.compile(r"<!--\s*speak\s*:(.*?)-->", re.DOTALL | re.IGNORECASE)
+VOICE = "marketing"
+TEMPO = "1.1"
+LOUDER = "8"
+TIMEOUT = 30  # seconds; speak.sh returns after accepting the job
+# Remote mode: the prompt hook has 10 s; ssh must not use them up when the Mac sleeps
+# ServerAlive: if a device falls asleep in the middle of playback, ssh gives up after about
+# 15 s. Otherwise it would wait without end and hold the lock, and every later answer of this
+# device would stay silent
+SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+               "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
+STOP_TIMEOUT = 8
+KEY_SOURCE = "keyboard-shortcut"  # never speaks, see key_stop
+# Upper limit of a playback, in case something hangs after all: base time for queue and
+# model start, plus plenty of time per character (the voice speaks about 15 characters per
+# second)
+LIMIT_BASE = 120
+LIMIT_PER_CHAR = 0.25
+RUN_ON = 10  # seconds the compute part still gets after the end of the player
+# An input that consists only of one of these words ends the output of the session.
+# "Stop" is missing on purpose: with it one often stops Claude itself, say in T3 Code during
+# a running answer, and the word should reach Claude then
+STOP_WORDS = {"shh", "shush", "hush", "quiet"}
+# Format of speak.sh --deliver
+PLAYER = [
+    ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le"],
+    ["pw-play", "--raw", "--rate", "24000", "--channels", "1", "--format", "s16", "-"],
+    ["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", "24000", "-c", "1"],
+    # macOS only: ffmpeg directly via AudioToolbox. ffplay drops the start of a stream there
+    # that arrives only bit by bit (measured on 2026-11-27: the first words were missing)
+    ["ffmpeg", "-v", "error", "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "-",
+     "-f", "audiotoolbox", "-"],
+    ["ffplay", "-nodisp", "-nostats", "-autoexit", "-loglevel", "error",
+     "-f", "s16le", "-ar", "24000", "-ch_layout", "mono", "-"],
+]
+MACOS_ONLY = "audiotoolbox"
+# Device choice: "here" is this device, everything else an ssh target
+HERE = "here"
+IDLE_MAX = 1800
+DETECT_TIMEOUT = 6
+# Seconds since the last input, as a shell command for the device itself. Over ssh the
+# session bus address is missing; with systemd sessions it lies under /run/user/<uid>/bus
+IDLE = (
+    "if command -v ioreg >/dev/null 2>&1; then "
+    "ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}'; "
+    'else DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" '
+    "gdbus call --session --dest org.gnome.Mutter.IdleMonitor "
+    "--object-path /org/gnome/Mutter/IdleMonitor/Core "
+    "--method org.gnome.Mutter.IdleMonitor.GetIdletime | awk '{print int($2/1000)}'; fi")
+# Player on another device; over ssh Homebrew is missing from PATH
+REMOTE_PATH = 'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; '
+PLAYER_CHOICE = (
+    "if command -v paplay >/dev/null 2>&1; then "
+    "exec paplay --raw --rate=24000 --channels=1 --format=s16le; "
+    'elif [ "$(uname)" = Darwin ] && command -v ffmpeg >/dev/null 2>&1; then '
+    "exec ffmpeg -v error -f s16le -ar 24000 -ac 1 -i - -f audiotoolbox -; "
+    "elif command -v ffplay >/dev/null 2>&1; then "
+    "exec ffplay -nodisp -nostats -autoexit -loglevel error -f s16le -ar 24000 -ch_layout mono -; "
+    "else echo 'no player (paplay, ffmpeg, ffplay)' >&2; exit 127; fi")
+# Lock on the device that plays: answers of several computers that land there would otherwise
+# sound over each other. Several computers compute on the same Mac, one after another; the
+# buffers of ssh, however, hold up to two MB, about 40 seconds of sound. macOS has no
+# flock(1), hence Python. The lock is taken only when sound arrives: a player waiting for a
+# job not yet computed would otherwise hold the lock while the Mac cannot get rid of the job
+# before it. The holder frees the lock with the end of the player; the file names its PID
+# and the start for the stop word. Waiting happens in rounds instead of blocking: if ssh is
+# gone (stop while waiting), the parent process changes, and the waiting one ends at once and
+# quietly. If the connection breaks without teardown (device fell asleep), the player waits
+# without end for sound, and sshd notices only after hours; a holder older than LOCK_AGE
+# therefore counts as hung and is ended. Without a lock file the player plays without a lock.
+# The speech service takes the same lock while it plays itself (speech_service.py, LOCK).
+# Instead of a PID a word stands in the file then: int() fails on it, and neither the waiting
+# here nor STOP_PY end the service. What it plays the hook stops via its socket.
+# With the lock the player is a child, and the holder records the sound next to the lock
+# file (LAST_PCM, also when aborted): "Replay" plays it on the device that played it.
+# If the holder reads a file, that is "Replay", and it does not record: a stop in the
+# middle would otherwise shorten the last answer. A SIGTERM to the holder (stop word,
+# shortcut, hung holder) also ends the player, as does the end of the parent process
+# (stop word of the own session, ssh gone): otherwise the player would still play out the
+# buffers of holder and pipe, longer than back with exec
+# If MUTE lies next to the lock file, the holder ends with MUTE_RC as soon as it has the lock,
+# and the player does not start (mute switch, mute_set)
+LOCK_FILE = "$HOME/.cache/voicemill/player.lock"
+LAST_PCM = "last.pcm"
+MUTE = "mute"
+MUTE_RC = 75  # no error of the player, play reports it as muted
+LOCK_AGE = 600  # seconds; a spoken answer rarely lasts a minute
+LOCK_PY = (
+    "import fcntl, os, select, sys, time\n"
+    "parent = os.getppid()\n"
+    "select.select([0], [], [])\n"
+    "try:\n"
+    "    os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)\n"
+    "    f = open(sys.argv[1], 'a+')\n"
+    "except OSError:\n"
+    "    f = None\n"
+    "while f is not None:\n"
+    "    try:\n"
+    "        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "        break\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    if os.getppid() != parent or parent == 1:\n"
+    "        sys.exit(0)\n"
+    "    try:\n"
+    "        f.seek(0)\n"
+    "        pid, since = f.read().split()[:2]\n"
+    f"        if time.time() - float(since) > {LOCK_AGE}:\n"
+    "            os.kill(int(pid), 15)\n"
+    "    except (OSError, ValueError):\n"
+    "        pass\n"
+    "    time.sleep(0.2)\n"
+    "if os.getppid() != parent or parent == 1:\n"
+    "    sys.exit(0)\n"
+    f"if os.path.exists(os.path.join(os.path.dirname(sys.argv[1]), {MUTE!r})):\n"
+    f"    sys.exit({MUTE_RC})\n"
+    "if f is None:\n"
+    "    os.execvp(sys.argv[2], sys.argv[2:])\n"
+    "f.seek(0); f.truncate(); f.write('%d %d' % (os.getpid(), time.time())); f.flush()\n"
+    "import signal, stat, subprocess, threading\n"
+    "def end(*_):\n"
+    "    raise SystemExit(143)\n"
+    "signal.signal(signal.SIGTERM, end)\n"
+    "def watch():\n"
+    "    while os.getppid() == parent:\n"
+    "        time.sleep(0.2)\n"
+    "    signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)\n"
+    "threading.Thread(target=watch, daemon=True).start()\n"
+    f"sound = os.path.join(os.path.dirname(sys.argv[1]), {LAST_PCM!r})\n"
+    "new = '%s.%d' % (sound, os.getpid())\n"
+    "out = child = None\n"
+    "rc = 0\n"
+    "try:\n"
+    "    if not stat.S_ISREG(os.fstat(0).st_mode):\n"
+    "        try:\n"
+    "            out = open(new, 'wb')\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "    child = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE)\n"
+    "    try:\n"
+    "        while True:\n"
+    "            block = os.read(0, 65536)\n"
+    "            if not block:\n"
+    "                break\n"
+    "            if out is not None:\n"
+    "                out.write(block)\n"
+    "            child.stdin.write(block)\n"
+    "            child.stdin.flush()\n"
+    "        child.stdin.close()\n"
+    "    except BrokenPipeError:\n"
+    "        pass\n"
+    "    rc = child.wait()\n"
+    "except SystemExit as e:\n"
+    "    if child is not None:\n"
+    "        child.terminate()\n"
+    "        child.wait()\n"
+    "        try:\n"
+    "            child.stdin.close()\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "    rc = e.code\n"
+    "finally:\n"
+    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "    if out is not None:\n"
+    "        out.close()\n"
+    "        try:\n"
+    "            if os.path.getsize(new):\n"
+    "                os.replace(new, sound)\n"
+    "            else:\n"
+    "                os.unlink(new)\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "sys.exit(rc)\n")
+# Under macOS without Command Line Tools /usr/bin/python3 is only a placeholder: it fails and
+# opens the installation dialog on every call. xcode-select -p asks without it
+LOCK_AVAILABLE = ('{ [ "$(uname)" != Darwin ] || [ "$(command -v python3)" != /usr/bin/python3 ] '
+                  "|| xcode-select -p >/dev/null 2>&1; } && python3 -c 'import fcntl' >/dev/null 2>&1")
+# Without python3 the player plays without a lock; the shell checks the mute switch then
+REMOTE_MUTE = f'"$HOME/.cache/voicemill/{MUTE}"'
+REMOTE_PLAYER = (
+    f'{REMOTE_PATH}S="{LOCK_FILE}"; '
+    f"if {LOCK_AVAILABLE}; then exec python3 -c {shlex.quote(LOCK_PY)} \"$S\" "
+    f"sh -c {shlex.quote(PLAYER_CHOICE)}; fi; "
+    f"if [ -e {REMOTE_MUTE} ]; then exit {MUTE_RC}; fi; {PLAYER_CHOICE}")
+# Stop word without own output: end the player that holds the lock there right now. If it is
+# free, nothing plays there, and the PID in the file belongs to an ended player
+STOP_PY = (
+    "import fcntl, os, signal, sys\n"
+    "f = open(sys.argv[1])\n"
+    "try:\n"
+    "    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "except OSError:\n"
+    "    try:\n"
+    "        os.kill(int(f.read().split()[0]), signal.SIGTERM)\n"
+    "    except (OSError, ValueError, IndexError):\n"
+    "        pass\n")
+REMOTE_STOP = (f'{REMOTE_PATH}S="{LOCK_FILE}"; if [ -f "$S" ] && {LOCK_AVAILABLE}; then '
+               f'python3 -c {shlex.quote(STOP_PY)} "$S"; fi; true')
+# Mute switch on another device: exit 0 only if the file is created or gone
+REMOTE_MUTE_ON = (f'mkdir -p "$HOME/.cache/voicemill" && date +%s > {REMOTE_MUTE} '
+                  f"|| exit 1; {REMOTE_STOP}")
+REMOTE_MUTE_OFF = f"rm -f {REMOTE_MUTE}"
+REMOTE_MUTE_READ = f'if [ -e {REMOTE_MUTE} ]; then echo "mute $(head -c 20 {REMOTE_MUTE})"; fi'
+# For check: the same search, only printing the name instead of playing, plus the lock
+REMOTE_PLAYER_NAME = (REMOTE_PATH + re.sub(r"exec (\w+)[^;]*;", r"printf %s \1;", PLAYER_CHOICE)
+                      + f"; if {LOCK_AVAILABLE}; then echo ' with lock'; "
+                      "else echo ' without lock (no python3)'; fi")
+# Entries in settings.json and the subcommand each event calls
+HOOKS = {"Stop": "stop", "UserPromptSubmit": "prompt", "SessionStart": "start",
+         "Notification": "notification"}
+HOOKS_REQUIRED = ("Stop", "UserPromptSubmit")
+# What may stand in the settings file per device (config_path); SPEAK_OFF not, it applies
+# to a service, not to the device
+CONFIG_NAMES = ("SPEAK_VOICE", "SPEAK_TEMPO", "SPEAK_LOUDER", "SPEAK_INTERRUPT",
+                "SPEAK_REMOTE", "SPEAK_REMOTE_REPO", "SPEAK_PLAYER",
+                "SPEAK_DEVICES", "SPEAK_IDLE", "SPEECH_SERVICE_IDLE")
+# Applies to the speech service, not to the hooks: it reads the file itself (speech_service.py,
+# idle_default); the name stands here only so that config_read accepts the line
+IDLE_SERVICE = "SPEECH_SERVICE_IDLE"
+# Variables that must be equal between the hooks that use them; True: otherwise an error.
+# The prompt hook needs the remote mode for the stop on the Mac, the device choice not
+COMPARISON = (
+    (("SPEAK_REMOTE", "SPEAK_REMOTE_REPO"), ("Stop", "UserPromptSubmit", "Notification"),
+     True),
+    (("SPEAK_DEVICES", "SPEAK_IDLE"), ("Stop", "Notification"), True),
+    (("SPEAK_VOICE", "SPEAK_TEMPO", "SPEAK_LOUDER"), ("Stop", "Notification"), False),
+)
+
+log = logging.getLogger("claude_speak")
+
+
+def spoken_text(reply: str) -> str:
+    """Content of the last speech marker, whitespace collapsed; empty without a marker."""
+    hits = MARKER.findall(reply or "")
+    return " ".join(hits[-1].split()) if hits else ""
+
+
+def rules(start: str = TURN_ON, until: str = CONFIRM) -> str:
+    """Section of speak.md from the heading up to before the confirmation, without both;
+    empty if one is missing. Without arguments the rules for sound."""
+    text = COMMAND.read_text(encoding="utf-8")
+    begin = text.find(start)
+    end = text.find(until, begin)
+    if begin < 0 or end < 0:
+        return ""
+    return text[begin + len(start):end].strip()
+
+
+def _first_word(arguments: str) -> str:
+    """First word of the arguments of /speak, lower case and without punctuation: "/speak off."
+    also turns it off."""
+    words = arguments.split()
+    return re.sub(r"\W+", "", words[0].casefold()) if words else ""
+
+
+def _mode_word(arguments: str) -> str | None:
+    """Mode from the arguments of /speak: "off", "file", otherwise "on"; None for mute and
+    unmute, which do not change the mode of the session."""
+    first = _first_word(arguments)
+    if first in SWITCHES:
+        return None
+    return first if first in ("off", "file") else "on"
+
+
+def mode_from_input(prompt: str) -> str | None:
+    """Mode that an input /speak [off | file] sets; None for any other input."""
+    hits = SPEAK_INPUT.match(prompt or "")
+    return _mode_word(hits.group(1) or "") if hits else None
+
+
+def switch_from_input(prompt: str) -> str | None:
+    """"mute" or "unmute" for /speak mute and /speak unmute, otherwise None."""
+    hits = SPEAK_INPUT.match(prompt or "")
+    word = _first_word(hits.group(1) or "") if hits else ""
+    return word if word in SWITCHES else None
+
+
+def _mode_path(session: str) -> Path:
+    return state_dir() / "mode" / _ident(session)
+
+
+def mode_write(session: str, value: str) -> None:
+    """Records the mode of the session in a file; compaction keeps the session_id, and the
+    SessionStart hook finds it again afterwards."""
+    target = _mode_path(session)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    limit = time.time() - MODE_KEEP
+    for old in target.parent.iterdir():
+        try:
+            if old.stat().st_mtime < limit:
+                old.unlink()
+        except OSError:
+            pass  # a second session is clearing away the same file right now
+    new = target.with_name(f"{target.name}.{os.getpid()}")
+    new.write_text(value + "\n", encoding="utf-8")
+    os.replace(new, target)
+
+
+def mode_read(session: str) -> str | None:
+    """Recorded mode of the session: "on", "off", "file" or None without a file."""
+    if not session:
+        return None
+    try:
+        value = _mode_path(session).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return value if value in ("on", "off", "file") else None
+
+
+def mode(transcript: str) -> str | None:
+    """Conversation mode of the session from its transcript: "on", "off", "file" or None
+    without a hint. The last entry counts, the context of the SessionStart hook (on) or a
+    call of /speak. The transcript format is not documented; if it changes, there is no
+    hint anymore, and notice and fallback stay silent."""
+    state = None
+    with open(transcript, encoding="utf-8", errors="replace") as file:
+        for line in file:
+            if START_MARKER not in line and SPEAK_COMMAND not in line:
+                continue  # saves parsing the other lines, transcripts get large
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            msg = entry.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            attachment = entry.get("attachment")
+            # Only the input itself; tool results that quote the text are lists
+            if (entry.get("type") == "user" and isinstance(content, str)
+                    and SPEAK_COMMAND in content):
+                hits = COMMAND_ARGS.search(content)
+                state = _mode_word(hits.group(1) if hits else "") or state
+            elif (isinstance(attachment, dict) and attachment.get("type") == "hook_additional_context"
+                  and START_MARKER in str(attachment.get("content"))):
+                state = "on"
+    return state
+
+
+def conversation_mode(payload: dict) -> str | None:
+    """Mode of the session: first the file of the prompt hook, otherwise the transcript (say a
+    session that began before the update, or an interface that passes /speak differently to
+    the hook); None if both say nothing."""
+    state = mode_read(str(payload.get("session_id") or ""))
+    transcript = str(payload.get("transcript_path") or "")
+    if state is None and transcript:
+        try:
+            state = mode(transcript)
+        except (OSError, ValueError) as e:  # ValueError: null byte in the path
+            log.error("Transcript not readable: %s", e)
+    return state
+
+
+def paused(payload: dict) -> bool:
+    """Whether the stop hook reports a pause instead of an end: background tasks are running or
+    a wake-up is scheduled (background_tasks, session_crons). An interim message carries no
+    speech marker, the fallback "Done" would be wrong then."""
+    return any(isinstance(payload.get(field), list) and bool(payload.get(field))
+               for field in ("background_tasks", "session_crons"))
+
+
+def log_line(message: str) -> None:
+    """One line in playback.log, also without a background process that writes there."""
+    dir = state_dir()
+    try:
+        dir.mkdir(parents=True, exist_ok=True)
+        with open(dir / "playback.log", "a", encoding="utf-8") as file:
+            file.write(f"{time.strftime(LOG_TIME)} claude_speak: {message}\n")
+    except OSError as e:
+        log.error("playback.log not writable: %s", e)
+
+
+def announcement(payload: dict) -> str:
+    """"From <Project>." for the speech service, which speaks it only when the session changes.
+    Project is the last part of CLAUDE_PROJECT_DIR, which Claude Code sets for the hooks;
+    the cwd of the input can be a subdirectory after a cd."""
+    dir = os.environ.get("CLAUDE_PROJECT_DIR") or str(payload.get("cwd") or "")
+    name = re.sub(r"[-_.]+", " ", Path(dir).name).strip() if dir else ""
+    return f"From {name[:1].upper()}{name[1:]}." if name else ""
+
+
+def speak_sh() -> Path:
+    # VOICEMILL_DIR only for tests and different setups; otherwise this repo
+    return Path(os.environ.get("VOICEMILL_DIR", REPO)) / "speak.sh"
+
+
+def invoke(args: list[str], text: str | None = None) -> int:
+    script = speak_sh()
+    if not script.is_file():
+        log.error("speak.sh missing: %s", script)
+        return 1
+    try:
+        run = subprocess.run(["/bin/bash", str(script), *args], input=text or "", text=True,
+                             capture_output=True, timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.error("speak.sh failed: %s", e)
+        return 1
+    if run.returncode != 0:
+        log.error("speak.sh: %s", run.stderr.strip())
+    return run.returncode
+
+
+# --- Remote mode -------------------------------------------------------------------------
+
+def remote_command(target: str, args: list[str]) -> list[str]:
+    """ssh call of speak.sh on the Mac. ssh joins the arguments into one line for the shell
+    there, therefore each is quoted on its own; ~ becomes "$HOME", so that it is resolved
+    there and not here."""
+    return ["ssh", *SSH_OPTIONS, target,
+            " ".join([_remote_path("speak.sh"), *map(shlex.quote, args)])]
+
+
+def _remote_path(name: str) -> str:
+    """Path of a file in the repo on the Mac, quoted for the shell there."""
+    repo = os.environ.get("SPEAK_REMOTE_REPO") or _repo_under_home()
+    if repo.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(repo[2:].rstrip("/") + "/" + name)
+    return shlex.quote(repo.rstrip("/") + "/" + name)
+
+
+def _repo_under_home() -> str:
+    try:
+        return "~/" + str(REPO.relative_to(Path.home()))
+    except ValueError:
+        return str(REPO)
+
+
+def player_command() -> list[str] | None:
+    own = os.environ.get("SPEAK_PLAYER")
+    if own:
+        return shlex.split(own)
+    return next((p for p in PLAYER if shutil.which(p[0])
+                 and (MACOS_ONLY not in p or sys.platform == "darwin")), None)
+
+
+def compute_command(args: list[str]) -> list[str]:
+    """speak.sh with --deliver: on the Mac from SPEAK_REMOTE, otherwise on this device."""
+    target = os.environ.get("SPEAK_REMOTE", "")
+    return remote_command(target, args) if target else ["/bin/bash", str(speak_sh()), *args]
+
+
+# --- Device choice -----------------------------------------------------------------------
+
+def devices() -> list[str]:
+    return os.environ.get("SPEAK_DEVICES", "").split()
+
+
+def _idle_command(device: str) -> list[str]:
+    return ["/bin/sh", "-c", IDLE] if device == HERE else ["ssh", *SSH_OPTIONS, device, IDLE]
+
+
+def choose_device(candidates: list[str]) -> str | None:
+    """The device with the shortest time since the last input; None if none answers or all
+    have been unused for longer than SPEAK_IDLE. The devices answer in parallel, a sleeping
+    one costs at most DETECT_TIMEOUT."""
+    runs = {}
+    for device in candidates:
+        try:
+            runs[device] = subprocess.Popen(_idle_command(device), stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            log.error("Idle time of %s cannot be queried: %s", device, e)
+    values: dict[str, int] = {}
+    deadline = time.monotonic() + DETECT_TIMEOUT
+    for device, run in runs.items():
+        try:
+            out, _ = run.communicate(timeout=max(0.1, deadline - time.monotonic()))
+            values[device] = int(out.split()[0])
+        except subprocess.TimeoutExpired:
+            run.kill()
+            run.wait()
+        except (ValueError, IndexError):
+            pass  # no number: no ioreg, no GNOME, or ssh failed
+    try:
+        limit = float(os.environ.get("SPEAK_IDLE", IDLE_MAX))
+    except ValueError:
+        limit = IDLE_MAX
+    if not values:
+        log.info("Device choice: no device answers")
+        return None
+    device, seconds = min(values.items(), key=lambda w: w[1])
+    log.info("Device choice: %s", ", ".join(f"{g} {s} s" for g, s in values.items()))
+    return device if seconds <= limit else None
+
+
+def state_dir() -> Path:
+    base = os.environ.get("XDG_RUNTIME_DIR") or str(Path.home() / ".cache")
+    return Path(base) / "voicemill"
+
+
+def player_lock() -> Path:
+    """LOCK_FILE on this device. Not under XDG_RUNTIME_DIR: REMOTE_PLAYER comes over ssh,
+    and the variable is often missing there."""
+    return Path.home() / ".cache" / "voicemill" / "player.lock"
+
+
+def _ident(source: str) -> str:
+    return hashlib.sha256(source.encode()).hexdigest()[:16] if source else "none"
+
+
+def playback_start(args: list[str], text: str, source: str) -> None:
+    """Hand the playback to a process of its own in a session of its own and return: a hook
+    that ran until the end of the output would run into the time limit of Claude Code."""
+    dir = state_dir()
+    dir.mkdir(parents=True, exist_ok=True)
+    with open(dir / "playback.log", "a", encoding="utf-8") as log_file:
+        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "play"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                 stderr=log_file, start_new_session=True)
+    child.stdin.write(json.dumps({"args": args, "text": text, "source": source}).encode())
+    child.stdin.close()
+
+
+def play(job: dict) -> int:
+    """In the background process: choose the device, wait in line, then lead the delivered
+    sound into the player. The marker with the own PID lets the prompt hook end this process
+    together with ssh and player; they fall into the same process group."""
+    target = os.environ.get("SPEAK_REMOTE", "")
+    dir = state_dir()
+    dir.mkdir(parents=True, exist_ok=True)
+    marker = dir / f"running-{_ident(job.get('source', ''))}-{os.getpid()}"
+    marker.touch()
+    begin = time.monotonic()
+    log.info("Job: %d characters", len(job.get("text", "")))
+    try:
+        device = None
+        if devices():
+            device = choose_device(devices())
+            if device is None:
+                log.info("no device in use, the answer stays silent")
+                return 0
+        if device in (None, HERE) and muted_since() is not None:
+            # If another device plays, its holder (LOCK_PY) checks its own file
+            log.info("muted, the answer stays silent")
+            return 0
+        if device == HERE and not target:
+            # If this device computes and plays, the service plays itself as without device choice
+            rc = invoke([*job["args"], "-"], job["text"])
+            if rc == 0:
+                log.info("handed to the service here")
+            return rc
+        player = player_command() if device in (None, HERE) else ["ssh", *SSH_OPTIONS, device,
+                                                                   REMOTE_PLAYER]
+        if not player:
+            log.error("no player (paplay, pw-play, aplay, ffmpeg, ffplay, SPEAK_PLAYER)")
+            return 1
+        name = player[0]
+        if device in (None, HERE):
+            # The same lock as REMOTE_PLAYER: if another computer plays over ssh on this
+            # device, both stay in line, and a stop word hits the holder here
+            player = [sys.executable, "-c", LOCK_PY, str(player_lock()), *player]
+        with open(dir / "playback.lock", "w") as lock:
+            # Two sessions on this device: the Mac delivers faster than the player plays,
+            # and both answers would otherwise sound over each other
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            log.info("Playback on %s, computed on %s", device or HERE, target or HERE)
+            ssh = subprocess.Popen(compute_command([*job["args"], "--deliver", "-"]),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
+            player_proc = subprocess.Popen(player, stdin=ssh.stdout, stderr=subprocess.PIPE)
+            ssh.stdout.close()  # only the player reads; if it ends, ssh gets SIGPIPE
+            workers = [_forward(ssh.stderr, f"Compute on {target or HERE}"),
+                       _forward(player_proc.stderr, f"Player on {device or HERE}")]
+            try:
+                try:
+                    ssh.stdin.write(job["text"].encode())
+                    ssh.stdin.close()
+                except BrokenPipeError:
+                    pass
+                deadline = LIMIT_BASE + LIMIT_PER_CHAR * len(job["text"])
+                # SIGTERM first: the holder of the lock then ends its player and frees the
+                # recording, a SIGKILL would leave a hung player without a lock behind
+                if not _wait(player_proc, deadline, grace=2):
+                    log.error("Playback on %s aborted after %d s (upper limit)",
+                              device or HERE, deadline)
+                    _wait(ssh, 0)
+                    return 0
+                if not _wait(ssh, RUN_ON):
+                    log.error("speak.sh on %s did not end %d s after the player, ended",
+                              target or HERE, RUN_ON)
+                    return 0
+                # If the player ends early, ssh dies of SIGPIPE; no error of the Mac
+                if player_proc.returncode == MUTE_RC:
+                    log.info("%s is muted, the answer stays silent", device or HERE)
+                elif player_proc.returncode == 0 and ssh.returncode != 0:
+                    log.error("speak.sh on %s ended with %s", target or HERE, ssh.returncode)
+                elif player_proc.returncode != 0:
+                    log.error("Player %s ended with %s", name, player_proc.returncode)
+                else:
+                    log.info("Playback on %s done after %.1f s", device or HERE,
+                             time.monotonic() - begin)
+            finally:
+                for worker in workers:
+                    worker.join(timeout=2)
+    finally:
+        marker.unlink(missing_ok=True)
+    return 0
+
+
+def _forward(stream, name: str) -> threading.Thread:
+    """Messages of ssh or the player with the time into the log, instead of raw on stderr."""
+    def read() -> None:
+        with stream:
+            for line in stream:
+                text = line.decode(errors="replace").rstrip()
+                if text:
+                    log.warning("%s: %s", name, text)
+    worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    return worker
+
+
+def _wait(process: subprocess.Popen, deadline: float, grace: float = 0) -> bool:
+    """Wait for the end; after the deadline end the process and return False. With grace
+    first SIGTERM and that many seconds of time, then SIGKILL."""
+    try:
+        process.wait(timeout=deadline)
+        return True
+    except subprocess.TimeoutExpired:
+        if grace:
+            process.terminate()
+            try:
+                process.wait(timeout=grace)
+                return False
+            except subprocess.TimeoutExpired:
+                pass
+        process.kill()
+        process.wait()
+        return False
+
+
+def playback_stop(source: str) -> int:
+    """End running and waiting playbacks of this source on this device; returns how many
+    markers there were."""
+    markers = list(state_dir().glob(f"running-{_ident(source)}-*"))
+    for marker in markers:
+        try:
+            pid = int(marker.name.rsplit("-", 1)[1])
+            if _is_ours(pid):
+                os.killpg(pid, signal.SIGTERM)
+        except (ValueError, ProcessLookupError, PermissionError):
+            pass
+        marker.unlink(missing_ok=True)
+    return len(markers)
+
+
+def _is_ours(pid: int) -> bool:
+    """Protection against a reused PID after a crash: the process must still be this
+    script. Under Linux that is in /proc, otherwise (macOS) ps answers."""
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    if cmdline.exists():
+        try:
+            return b"claude_speak" in cmdline.read_bytes()
+        except OSError:
+            return False
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True,
+                             timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return True  # without ps only the marker remains
+    return b"claude_speak" in out.stdout
+
+
+def is_stop_word(prompt: str) -> bool:
+    """Input that consists only of a stop word; case and punctuation do not count, so that it
+    also works by dictation ("Shh."). A letter that stands three or more times counts as two:
+    speech recognition also writes "Shhh!"."""
+    word = re.sub(r"\W+", "", prompt.casefold())
+    return re.sub(r"(.)\1{2,}", r"\1\1", word) in STOP_WORDS
+
+
+def _stop_here(args: list[str], deadline: float) -> str:
+    """speak.sh --stop with --else-current; returns what the service hit."""
+    script = speak_sh()
+    try:
+        run = subprocess.run(["/bin/bash", str(script), "--stop", *args], text=True,
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=deadline)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.error("speak.sh failed: %s", e)
+        return ""
+    if run.returncode != 0:
+        log.error("speak.sh: %s", run.stderr.strip())
+    return run.stdout.strip()
+
+
+def stop_devices() -> list[str]:
+    """Devices for the stop word. Only the stop hook needs the device choice, therefore
+    SPEAK_DEVICES often stands only before it; if the variable is missing in the prompt hook,
+    its value from settings.json counts."""
+    if "SPEAK_DEVICES" in os.environ and "SPEAK_DEVICES" not in FROM_FILE:
+        return devices()
+    # As in the stop hook, the settings file counts only after settings.json
+    try:
+        data = json.loads(settings_path().read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return devices()
+        environment, _, prefixes = hooks_read(data)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return devices()
+    return {**environment, **prefixes.get("Stop", {})}.get(
+        "SPEAK_DEVICES", os.environ.get("SPEAK_DEVICES", "")).split()
+
+
+def stop_others(extra: list[tuple[str, list[str]]] | None = None,
+                end: float | None = None, here: bool = True) -> None:
+    """Stop word while nothing runs for the own session: end what is playing right now, that
+    is here and on every device of the device choice the player that holds the lock. Waiting
+    ones stay. extra are commands (target, command) that run at the same time as those for the
+    devices; end is the moment (time.monotonic) by which all must be done. Without here the
+    lock on this device stays untouched."""
+    commands = [(g, ["ssh", *SSH_OPTIONS, g, REMOTE_STOP]) for g in stop_devices() if g != HERE]
+    if here and player_lock().is_file():
+        # Also without "here" in the device choice: another session or another computer
+        # can play here
+        commands.insert(0, (HERE, [sys.executable, "-c", STOP_PY, str(player_lock())]))
+    runs = []
+    for device, command in [*commands, *(extra or [])]:
+        try:
+            runs.append((device, subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                                  stdout=subprocess.DEVNULL,
+                                                  stderr=subprocess.DEVNULL)))
+        except OSError as e:
+            log.error("Stop on %s cannot be started: %s", device, e)
+    # In parallel, so that a sleeping device does not hold up the others
+    end = time.monotonic() + STOP_TIMEOUT if end is None else end
+    for device, run in runs:
+        if not _wait(run, max(0.0, end - time.monotonic())):
+            log.error("Stop on %s not done in time, aborted", device)
+
+
+def output_stop(session: str, source: list[str], remote: str,
+                foreign: bool = False) -> None:
+    """End the output of the own session. With foreign (stop word) and without own output
+    what is playing right now, even if it comes from another session or another computer."""
+    # With device choice the playback may run as a background process; without a marker
+    # this costs only a look into the directory
+    own = playback_stop(session)
+    else_current = foreign and bool(source) and not own
+    if not remote:
+        if not else_current:
+            invoke(["--stop", *source])
+            return
+        # One deadline for both: the prompt hook has ten seconds. The service here otherwise
+        # replies in a third of a second, the devices get the rest
+        end = time.monotonic() + STOP_TIMEOUT
+        hit = _stop_here([*source, "--else-current"], STOP_TIMEOUT / 2)
+        if hit != "own":
+            # If the service played ("current"), it held the lock here, and whoever takes it
+            # after the abort only waited. Without a usable lock file the service plays without
+            # it, and a simultaneous player here would stay; that is in its log
+            stop_others(end=end, here=hit != "current")
+        return
+    if else_current:
+        # The Mac at the same time as the devices: one after another, a sleeping device plus
+        # ssh to the Mac did not fit into the ten seconds of the prompt hook
+        stop_others([(remote, remote_command(remote, ["--stop", *source,
+                                                      "--else-current"]))])
+        return
+    # Fall silent here first, that is immediate; then abort the job on the Mac. Without a
+    # marker nothing runs for this session, not there either: the background process lives
+    # until ssh ends. ssh on every stop would otherwise cost the setup, with a sleeping Mac up
+    # to the ConnectTimeout
+    if not own:
+        return
+    try:
+        subprocess.run(remote_command(remote, ["--stop", *source]),
+                       capture_output=True, timeout=STOP_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.error("Stop on %s failed: %s", remote, e)
+
+
+def key_stop() -> int:
+    """Keyboard shortcut: end what is playing on this device. That is the holder of the lock
+    (REMOTE_PLAYER, remote mode, "Replay") and, where the service plays itself, its job.
+    Waiting answers stay, as with the stop word without own output."""
+    # The service first, as with the stop word: if its answer waits for the lock, an ended
+    # holder frees it, and a stop after that would hit the waiting answer. A source without
+    # jobs: this way --else-current hits only what the service plays itself. Without .venv
+    # no service runs here (say a device that only plays)
+    hit = ""
+    if (speak_sh().parent / ".venv" / "bin" / "python").exists():
+        hit = _stop_here(["--source", KEY_SOURCE, "--else-current"], STOP_TIMEOUT)
+    lock = player_lock()
+    # If the service played, it held the lock; the next holder in it only waited. Without
+    # a usable lock file the service plays without it (warning in its log)
+    if lock.exists() and hit != "current":
+        try:
+            subprocess.run([sys.executable, "-c", STOP_PY, str(lock)], timeout=STOP_TIMEOUT,
+                           stdin=subprocess.DEVNULL, capture_output=True)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log.error("Lock cannot be checked: %s", e)
+    return 0
+
+
+def replay() -> int:
+    """Keyboard shortcut: the last answer this device played, once more, under the same
+    lock. Returns at once; the player runs in a session of its own."""
+    sound = player_lock().with_name(LAST_PCM)
+    # A Shortcuts app starts without Homebrew in PATH, like ssh (REMOTE_PATH)
+    os.environ["PATH"] = os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"
+    player = player_command()
+    if not sound.exists():
+        log.error("No answer played on this device yet (%s missing)", sound)
+        return 1
+    if not player:
+        log.error("no player (paplay, pw-play, aplay, ffmpeg, ffplay, SPEAK_PLAYER)")
+        return 1
+    if muted_since() is not None:
+        # The holder would not play anyway; this way the shortcut says so
+        log.error("This device is muted, /speak unmute lifts it")
+        return 1
+    dir = state_dir()
+    try:
+        dir.mkdir(parents=True, exist_ok=True)
+        with open(sound, "rb") as payload, open(dir / "playback.log", "a") as log_file:
+            # An intermediate process waits for LOCK_PY: if its parent process ended, it would
+            # take that for an ended ssh and give up
+            subprocess.Popen([sys.executable, "-c",
+                              "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))",
+                              sys.executable, "-c", LOCK_PY, str(player_lock()), *player],
+                             stdin=payload, stdout=subprocess.DEVNULL, stderr=log_file,
+                             start_new_session=True)
+    except OSError as e:
+        log.error("Replay cannot be started: %s", e)
+        return 1
+    return 0
+
+
+# --- Mute switch for all sessions ----------------------------------------------------------
+
+def muted_since() -> float | None:
+    """Since when this device is muted (seconds since 1970); 0.0 if the file names no time,
+    None if it is not muted."""
+    try:
+        content = player_lock().with_name(MUTE).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    try:
+        return float(content.split()[0])
+    except (ValueError, IndexError):
+        return 0.0
+
+
+def _since(seconds: float) -> str:
+    return f" since {time.strftime('%Y-%m-%d %H:%M', time.localtime(seconds))}" if seconds else ""
+
+
+def mute_targets() -> list[str]:
+    """Other devices the mute switch acts on: the device choice, as with the stop word,
+    and the Mac that computes. It plays the answers of its own sessions."""
+    remote = os.environ.get("SPEAK_REMOTE", "")
+    return [g for g in dict.fromkeys([*stop_devices(), remote]) if g and g != HERE]
+
+
+def mute_set(mute: bool) -> str:
+    """All sessions muted or unmuted again: create or delete the file MUTE here and on every
+    device from mute_targets. Mute also ends what is playing right now and empties the queue
+    of the service. Returns the sentence for the user, with the devices that ssh did not
+    reach: the old state still holds there."""
+    file = player_lock().with_name(MUTE)
+    here_ok = True
+    try:
+        if mute:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(f"{int(time.time())}\n", encoding="utf-8")
+        else:
+            file.unlink(missing_ok=True)
+    except OSError as e:
+        log.error("Mute switch cannot be written here: %s", e)
+        here_ok = False
+    remote = os.environ.get("SPEAK_REMOTE", "")
+    commands = []
+    for target in mute_targets():
+        command = REMOTE_MUTE_ON if mute else REMOTE_MUTE_OFF
+        if mute and target == remote:
+            command += f"; {_remote_path('speak.sh')} --stop >/dev/null 2>&1; true"
+        commands.append((target, ["ssh", *SSH_OPTIONS, target, command]))
+    if mute and player_lock().exists():
+        commands.append(("", [sys.executable, "-c", STOP_PY, str(player_lock())]))
+    if mute and (speak_sh().parent / ".venv" / "bin" / "python").exists():
+        # Without a source --stop hits all jobs, also the waiting ones
+        commands.append(("", ["/bin/bash", str(speak_sh()), "--stop"]))
+    reached, missing = [], []
+    runs = []
+    for target, command in commands:
+        try:
+            runs.append((target, subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                                  stdout=subprocess.DEVNULL,
+                                                  stderr=subprocess.DEVNULL)))
+        except OSError as e:
+            log.error("Mute switch on %s cannot be started: %s", target or HERE, e)
+            if target:
+                missing.append(target)
+    # In parallel and with one deadline for all: the prompt hook has ten seconds
+    end = time.monotonic() + STOP_TIMEOUT
+    for target, run in runs:
+        done = _wait(run, max(0.0, end - time.monotonic()))
+        if target:
+            (reached if done and run.returncode == 0 else missing).append(target)
+    parts = ([HERE] if here_ok else []) + ([f"on {', '.join(reached)}"] if reached else [])
+    places = " and ".join(parts) or "nowhere"
+    if mute:
+        sentence = f"Conversation mode: muted {places}. /speak unmute lifts it."
+        rest = "it keeps playing there"
+    else:
+        sentence = f"Conversation mode: unmuted again {places}."
+        rest = "it stays muted there until /speak unmute reaches it"
+    if missing or not here_ok:
+        sentence += f" Not reached: {', '.join([*([] if here_ok else [HERE]), *missing])}; {rest}."
+    log_line(f"Mute switch {'on' if mute else 'off'}: {sentence}")
+    return sentence
+
+
+def key_mute() -> int:
+    """Keyboard shortcut: flip the mute switch, depending on whether this device is muted right
+    now. The sentence goes to stdout, so that a Shortcuts app can show it."""
+    print(mute_set(muted_since() is None))
+    return 0
+
+
+def speak_out(payload: dict, text: str) -> None:
+    """Text with voice, session and announcement to the service, via device choice or remote
+    mode in a background process, otherwise directly."""
+    session = str(payload.get("session_id") or "")
+    source = ["--source", session] if session else []
+    name = announcement(payload) if source else ""
+    speak = ["-v", os.environ.get("SPEAK_VOICE", VOICE),
+             "-t", os.environ.get("SPEAK_TEMPO", TEMPO),
+             "--louder", os.environ.get("SPEAK_LOUDER", LOUDER), *source,
+             *(["--announce", name] if name else [])]
+    if os.environ.get("SPEAK_REMOTE") or devices():
+        try:
+            playback_start(speak, text, session)
+        except OSError as e:
+            log.error("Playback cannot be started: %s", e)
+    elif muted_since() is not None:
+        log.info("muted, the answer stays silent")
+    else:
+        invoke([*speak, "-"], text)
+
+
+def notice(payload: dict) -> str:
+    """Sentence for a notification hook; empty if the type has none or the conversation mode
+    of the session is not recognizably on."""
+    sentence = NOTICES.get(str(payload.get("notification_type") or ""), "")
+    if not sentence:
+        return ""
+    state = conversation_mode(payload)
+    if state != "on":
+        log.info("Notice %s without sound: conversation mode %s", payload.get("notification_type"),
+                 state or "not detectable")
+        return ""
+    if "AskUserQuestion" in str(payload.get("message") or ""):
+        return QUESTION
+    return sentence
+
+
+# --- Settings per device ------------------------------------------------------------------
+
+def config_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "voicemill" / "speak.conf"
+
+
+def config_read(path: Path) -> tuple[dict[str, str], list[str]]:
+    """Values from the settings file and messages about lines that do not count. One line
+    per variable, NAME=VALUE, values quoted as in the shell; # starts a comment. Without a
+    file empty."""
+    try:
+        if path.exists() and not path.is_file():
+            # A pipe at this place would hold the hook while reading
+            return {}, [f"{path} is not a file"]
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}, []
+    except (OSError, UnicodeDecodeError) as e:
+        return {}, [f"{path} not readable: {e}"]
+    values: dict[str, str] = {}
+    messages = []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, equals, value = line.partition("=")
+        name = name.strip()
+        if name == "SPEAK_OFF":
+            messages.append(f"Line {number}: SPEAK_OFF belongs in the environment of the "
+                            "service without a user, the file would mute the whole device")
+            continue
+        if not equals or name not in CONFIG_NAMES:
+            messages.append(f"Line {number}: {name or line} is not a setting "
+                            f"({', '.join(CONFIG_NAMES)})")
+            continue
+        if "\0" in value:
+            # os.environ would not take the value, the hook would end with a traceback
+            messages.append(f"Line {number}: {name} contains a null character")
+            continue
+        try:
+            parts = shlex.split(_strip_comment(value))
+            # One word, also quoted with spaces ('a b'), counts as written; several stay
+            # one command, which SPEAK_PLAYER splits again
+            values[name] = parts[0] if len(parts) == 1 else shlex.join(parts)
+        except ValueError as e:
+            messages.append(f"Line {number}: {name} not readable ({e})")
+    return values, messages
+
+
+def _strip_comment(value: str) -> str:
+    """Value up to the comment. # starts it as in the shell only at the start of a word and
+    outside of quotes; shlex would also see it in the middle of a word (a#b). A copy is in
+    speech_service.py (SPEECH_SERVICE_IDLE), a test keeps both equal."""
+    open_quote = ""  # open quotation mark
+    escaped = False
+    word_start = True
+    for i, char in enumerate(value):
+        before, word_start = word_start, False
+        if escaped:
+            escaped = False
+        elif open_quote:
+            if char == open_quote:
+                open_quote = ""
+            elif char == "\\" and open_quote == '"':
+                escaped = True
+        elif char == "\\":
+            escaped = True
+        elif char in "'\"":
+            open_quote = char
+        elif char == "#" and before:
+            return value[:i]
+        elif char.isspace():
+            word_start = True
+    return value
+
+
+# Names that config_apply set from the file: for the stop word the prefix of the stop hook
+# comes before them (stop_devices)
+FROM_FILE: set[str] = set()
+
+
+def config_apply(report: bool = True) -> None:
+    """Settings file as defaults into the environment: what is already set (prefix in the
+    hook command, env in settings.json) comes before the file. Without report it keeps quiet
+    about lines that do not count; check names them itself."""
+    values, messages = config_read(config_path())
+    for message in messages if report else ():
+        log.error("Settings: %s", message)
+    for name, value in values.items():
+        if name not in os.environ:
+            os.environ[name] = value
+            FROM_FILE.add(name)
+
+
+# --- check -------------------------------------------------------------------------------
+
+def settings_path() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+
+
+def _ours(name: str) -> bool:
+    """Variable of this integration: SPEAK_* and the idle time of the service, which the
+    stop hook starts and which inherits its environment."""
+    return name.startswith("SPEAK_") or name == IDLE_SERVICE
+
+
+def hooks_read(data: dict) -> tuple[dict[str, str], dict[str, list[str]],
+                                    dict[str, dict[str, str]]]:
+    """From settings.json: the SPEAK_* variables and SPEECH_SERVICE_IDLE under env, per
+    event the subcommands of this script that are registered there, and per event the same
+    variables before the command with the matching subcommand (at the first such
+    entry)."""
+    env = data.get("env")
+    environment = {k: str(v) for k, v in (env.items() if isinstance(env, dict) else ())
+                   if _ours(k)}
+    registered: dict[str, list[str]] = {}
+    prefixes: dict[str, dict[str, str]] = {}
+    hooks = data.get("hooks") or {}
+    for event, groups in hooks.items() if isinstance(hooks, dict) else ():
+        for group in groups if isinstance(groups, list) else ():
+            for hook in (group.get("hooks") or []) if isinstance(group, dict) else ():
+                command = str(hook.get("command") or "") if isinstance(hook, dict) else ""
+                if "claude_speak.py" not in command:
+                    continue
+                try:
+                    parts = shlex.split(command)
+                except ValueError:
+                    parts = command.split()
+                script = next((i for i, t in enumerate(parts)
+                               if t.endswith("claude_speak.py")), -1)
+                subcommand = parts[script + 1] if 0 <= script < len(parts) - 1 else ""
+                registered.setdefault(event, []).append(subcommand)
+                if subcommand != HOOKS.get(event) or event in prefixes:
+                    continue
+                prefix = prefixes[event] = {}
+                for part in parts:
+                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", part):
+                        break
+                    name, value = part.split("=", 1)
+                    if _ours(name):
+                        prefix[name] = value
+    return environment, registered, prefixes
+
+
+def _mismatches(environment: dict[str, str], prefixes: dict[str, dict[str, str]],
+                file: dict[str, str] | None = None) -> list[tuple[str, bool]]:
+    """Variables that differ between the hooks that use them, as text and whether that is a
+    problem. Per hook the settings file applies, over it env from settings.json, over that
+    the prefix."""
+    messages = []
+    for names, events, problem in COMPARISON:
+        involved = [e for e in events if e in prefixes]
+        for name in names:
+            values = {e: {**(file or {}), **environment, **prefixes[e]}.get(name) for e in involved}
+            if len(set(values.values())) > 1:
+                messages.append((f"{name} differs: " + ", ".join(
+                    f"{e} {w if w is not None else '(not set)'}"
+                    for e, w in values.items()), problem))
+    return messages
+
+
+def _run(command: list[str], deadline: float) -> tuple[int, str, str]:
+    """Command with a deadline; returns exit code (124 on timeout), stdout, last stderr line."""
+    try:
+        run = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                             timeout=deadline)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"no answer after {deadline:g} s"
+    except OSError as e:
+        return 127, "", str(e)
+    error = run.stderr.strip().splitlines()
+    return run.returncode, run.stdout, error[-1] if error else ""
+
+
+def _version_here() -> str:
+    rc, out, _ = _run(["git", "-C", str(REPO), "describe", "--tags", "--always", "--dirty"],
+                      STOP_TIMEOUT)
+    return out.strip() if rc == 0 and out.strip() else "unknown"
+
+
+def _service(rc: int, out: str, error: str) -> tuple[str, bool]:
+    """Output of speak.sh --status as text and whether it shows a problem."""
+    try:
+        status = json.loads(out)
+    except ValueError:
+        return f"speak.sh failed ({rc}): {error or 'no output'}", True
+    if not isinstance(status, dict):
+        return f"speak.sh --status delivered no JSON object: {out.strip()[:80]}", True
+    state = status.get("state")
+    if state == "off":
+        return "Service off, starts with the first job", False
+    if state == "error" or not status.get("ok"):
+        return f"Service with error: {status.get('error') or state}", True
+    return f"Service {state}", False
+
+
+def check() -> int:
+    """Check the setup of this device and report line by line; exit 1 if something is missing.
+    Reads no stdin and belongs to no hook event."""
+    problems = 0
+    notices = 0
+
+    def report(area: str, text: str, problem: bool = False, notice: bool = False) -> None:
+        nonlocal problems, notices
+        problems += problem
+        notices += notice and not problem
+        level = "ERROR: " if problem else "Notice: " if notice else ""
+        print(f"{area:<9} {level}{text}")
+
+    path = settings_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError) as e:
+        report("Hooks", f"{path} not readable: {e}", True)
+        data = {}
+    environment, registered, prefixes = hooks_read(data)
+    file, messages = config_read(config_path())
+    if file or messages:
+        report("File", f"{config_path()}: {len(file)} setting(s)")
+    for message in messages:
+        report("File", message, True)
+    if data:
+        for event, subcommand in HOOKS.items():
+            found = registered.get(event, [])
+            if subcommand in found:
+                report("Hooks", f"{event}: {subcommand}")
+            elif found:
+                report("Hooks", f"{event} calls {', '.join(found)} instead of {subcommand}",
+                       True)
+            else:
+                report("Hooks", f"{event} missing" +
+                       ("" if event in HOOKS_REQUIRED else " (optional)"),
+                       event in HOOKS_REQUIRED)
+        for text, problem in _mismatches(environment, prefixes, file):
+            report("Hooks", text, problem, notice=True)
+    # As with the stop hook: Claude Code gives it its environment including env from
+    # settings.json, the prefix before the command comes before both. The environment here
+    # stands for that of Claude Code; main has already entered the settings file as defaults
+    os.environ.update({**environment, **prefixes.get("Stop", {})})
+    off = os.environ.get("SPEAK_OFF") == "1"
+    for name in sorted(k for k in os.environ if _ours(k)):
+        if not (off and name == "SPEAK_OFF"):  # the notice follows for that
+            report("Variable", f"{name}={os.environ[name]}")
+    if off:
+        report("Variable", "SPEAK_OFF=1: all hooks do nothing, meant for services without a user",
+               notice=True)
+
+    here = _version_here()
+    report("Version", f"{here} (this clone)")
+    target = os.environ.get("SPEAK_REMOTE", "")
+    if target:
+        rc, out, error = _run(remote_command(target, ["--status"]), STOP_TIMEOUT)
+        if rc == 255 or rc == 124:
+            report("Compute", f"{target}: ssh does not answer ({error})", True)
+        else:
+            text, problem = _service(rc, out, error)
+            rc_v, version, _ = _run(["ssh", *SSH_OPTIONS, target,
+                                     f"git -C {_remote_path('')} describe --tags --always --dirty"],
+                                    STOP_TIMEOUT)
+            version = version.strip() if rc_v == 0 and version.strip() else "unknown"
+            mismatch = "" if version == here else f", unlike here ({here})"
+            report("Compute", f"{target}: ssh ok, {version}{mismatch}, {text}", problem)
+    else:
+        rc, out, error = _run(["/bin/bash", str(speak_sh()), "--status"], STOP_TIMEOUT)
+        text, problem = _service(rc, out, error)
+        report("Compute", f"{HERE}: {text}", problem)
+
+    # Only remote mode needs a player here; otherwise the service plays itself
+    if target and (not devices() or HERE in devices()):
+        player = player_command()
+        report("Player", f"{HERE}: {player[0] if player else 'none found'}", not player)
+
+    try:
+        limit = float(os.environ.get("SPEAK_IDLE", IDLE_MAX))
+    except ValueError:
+        limit = IDLE_MAX
+    # A sleeping device is the normal case of the device choice, another one plays then.
+    # It is an error only if none answers
+    findings: list[tuple[str, bool, bool]] = []  # text, problem, ssh does not answer
+    # A notice, not an error: whoever mutes for a meeting and forgets it should see it here
+    silent: list[tuple[str, float]] = []
+    if muted_since() is not None:
+        silent.append((HERE, muted_since() or 0.0))
+    for device in devices():
+        if device == HERE:
+            command = _idle_command(HERE)
+        else:
+            command = ["ssh", *SSH_OPTIONS, device,
+                       f'echo "idle $({IDLE})"; echo "player $({REMOTE_PLAYER_NAME})"; '
+                       f"{REMOTE_MUTE_READ}"]
+        rc, out, error = _run(command, DETECT_TIMEOUT)
+        if device != HERE and rc in (124, 255):
+            findings.append((f"{device}: ssh does not answer ({error})", True, True))
+            continue
+        values = dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
+        line = next((z for z in out.splitlines() if z.startswith(MUTE)), None)
+        if device != HERE and line is not None:
+            moment = line[len(MUTE):].strip()
+            silent.append((device, float(moment) if moment.isdigit() else 0.0))
+        seconds = (values.get("idle", "") if device != HERE else out).strip()
+        parts = []
+        problem = False
+        if seconds.isdigit():
+            parts.append(f"Idle {seconds} s" +
+                         (f", over {limit:g} s: it would not speak there" if int(seconds) > limit
+                          else ""))
+        else:
+            parts.append("no idle time (neither ioreg nor GNOME)")
+            problem = True
+        if device != HERE:
+            name = values.get("player", "").strip()
+            parts.append(f"Player {name}" if name else "no player (paplay, ffmpeg, ffplay)")
+            problem = problem or not name
+        findings.append((f"{device}: {', '.join(parts)}", problem, False))
+    none_reached = all(silent_one for _, _, silent_one in findings)
+    for text, problem, silent_one in findings:
+        report("Device", text, problem and (none_reached or not silent_one), notice=silent_one)
+    for device, since in silent:
+        report("Mute", f"{device}{_since(since)}, /speak unmute lifts it", notice=True)
+
+    suffix = f" ({notices} notice{'s' if notices > 1 else ''})" if notices else ""
+    print(f"Result: {'all present' if not problems else f'{problems} problem(s)'}{suffix}")
+    return 1 if problems else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Claude Code hooks for the speech service")
+    # play is internal: the background process of remote mode
+    parser.add_argument("event", choices=["stop", "prompt", "start", "notification",
+                                          "check", "play", "key-stop", "replay",
+                                          "key-mute"])
+    try:
+        args = parser.parse_args()
+    except SystemExit:
+        # argparse ends with exit 2 on a wrong argument, and exit 2 at UserPromptSubmit
+        # drops every input. A typo in the hook entry (say "Stop") must not do that
+        return 0
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format=LOG_FORMAT,
+                        datefmt=LOG_TIME)
+    config_apply(report=args.event != "check")
+
+    if args.event == "check":
+        return check()
+    # Keyboard shortcuts read no stdin: a Shortcuts app may pass nothing in
+    if args.event == "key-stop":
+        return key_stop()
+    if args.event == "replay":
+        return replay()
+    if args.event == "key-mute":
+        return key_mute()
+
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    # A service without a user that loads the user's settings: no mode, no sound, and a "Shh"
+    # in its input goes to Claude. stdin is read, so that Claude Code does not hit a closed
+    # pipe while writing
+    if os.environ.get("SPEAK_OFF") == "1" and args.event != "play":
+        return 0
+
+    # Hooks mostly apply globally. Without a session ID an input in a second session would
+    # abort the answer of the first
+    session = str(payload.get("session_id") or "")
+
+    if args.event == "start":
+        # After compaction the mode that /speak set in this session counts;
+        # after /clear a new session begins and with it the sound
+        recorded = mode_read(session)
+        if recorded is None:
+            if payload.get("source") in ("resume", "fork", "compact"):
+                # A fork has a new ID and therefore no file, but its transcript has the
+                # history of the original session; likewise a session from before upstream
+                # v0.10.0 or one whose file was cleared away (MODE_KEEP, restart with
+                # XDG_RUNTIME_DIR)
+                recorded = conversation_mode(payload)
+            if session:
+                # Also "on": without the file, stop and notification hook would read the
+                # transcript every time to learn the mode
+                try:
+                    mode_write(session, recorded or "on")
+                except OSError as e:
+                    log.error("Mode not recorded: %s", e)
+        if recorded == "off":
+            return 0
+        try:
+            if recorded == "file":
+                file, style = rules(FILE_SECTION, FILE_CONFIRM), rules(BRIEF, ALSO_APPLIES)
+                part = f"{file}\n\n{BRIEF}\n\n{style}" if file and style else ""
+            else:
+                part = rules()
+        except OSError as e:
+            log.error("speak.md not readable: %s", e)
+            return 0
+        if not part:
+            log.error("Rules not found in %s", COMMAND)
+            return 0
+        preamble = PREAMBLE_FILE if recorded == "file" else PREAMBLE
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                                 "additionalContext": preamble + part}},
+                         ensure_ascii=False))
+        return 0
+
+    if args.event == "play":
+        try:
+            return play(payload)
+        except (OSError, KeyError, TypeError) as e:
+            log.error("Playback failed: %s", e)
+            return 1
+
+    source = ["--source", session] if session else []
+    remote = os.environ.get("SPEAK_REMOTE", "")
+
+    if args.event == "prompt":
+        prompt = str(payload.get("prompt", ""))
+        switch = switch_from_input(prompt)
+        if switch:
+            # As with the stop word, the input does not reach Claude: the mode of the session
+            # stays, and an answer with a marker would stay silent anyway
+            print(json.dumps({"decision": "block", "reason": mute_set(switch == "mute")},
+                             ensure_ascii=False))
+            return 0
+        new = mode_from_input(prompt)
+        if new and session:
+            try:
+                mode_write(session, new)
+            except OSError as e:
+                log.error("Mode not recorded: %s", e)
+        # A new input lets the running answer finish speaking; the next one lines up behind
+        # it. Only a stop word or SPEAK_INTERRUPT=1 aborts
+        stop_word = is_stop_word(prompt)
+        if stop_word or os.environ.get("SPEAK_INTERRUPT") == "1":
+            output_stop(session, source, remote, foreign=stop_word)
+        if stop_word:
+            # Claude does not get the stop word; the reason is shown only to the user
+            print(json.dumps({"decision": "block", "reason": "Conversation mode: output stopped."},
+                             ensure_ascii=False))
+        return 0
+
+    if args.event == "notification":
+        text = notice(payload)
+    elif mode_read(session) in ("off", "file"):
+        # A marker despite /speak off, say quoted; in file mode it would come twice
+        text = ""
+    else:
+        text = spoken_text(str(payload.get("last_assistant_message", "")))
+        if not text and not paused(payload) and conversation_mode(payload) == "on":
+            # The line counts how often Claude forgets the marker
+            log_line(f"Answer without speech marker, fallback ({_ident(session)})")
+            text = FALLBACK
+    if text:
+        speak_out(payload, text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

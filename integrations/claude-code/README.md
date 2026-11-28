@@ -1,0 +1,452 @@
+# Conversation mode for Claude Code
+
+With `/speak` Claude Code reads out every answer in a short version written for the ear,
+locally with the voices of this repo and without a cloud. The written answer with tables,
+code and paths stays in the window. A new input lets the running answer finish speaking;
+"Shh" as the only input aborts it.
+
+Ported from Stimmwerk. Measurements on this page were taken with Stimmwerk and its German
+voices unless they say otherwise.
+
+## How the parts work together
+
+| Part | File | Task |
+|---|---|---|
+| Speech service | `speak.sh`, `tools/speech_service.py` | keeps the model loaded, speaks sentence by sentence, stop per session |
+| Hook script | `claude_speak.py` | Stop: speech marker from the answer to `speak.sh`, on request over ssh and to the device used last; UserPromptSubmit: `--stop` on a stop word; SessionStart (optional): mode from the start; Notification (optional): notice when Claude waits for an approval; `check`: check the setup |
+| Command | `speak.md` | `/speak` turns the mode on, `/speak file` switches to audio files in the answer, `/speak off` turns it off again |
+
+In conversation mode Claude writes an HTML comment `<!-- speak: … -->` at the end of every
+answer. Only this text is spoken. Without `/speak` there is no marker, and the hooks do
+nothing. The rules for the spoken version (length, sentence structure, writing out numbers)
+are in `speak.md`.
+
+**Not together with Stimmwerk on one device.** The two projects use different files, sockets
+and variables and therefore share no lock. With the hooks of both on one device, answers would
+play over each other, and two services would each hold a model in memory. Register the hooks
+of only one of them per device.
+
+## Requirements
+
+- Mac with Apple Silicon and macOS, as for the rest of the repo
+- `./setup.sh` run once
+- Claude Code with hooks (stop hooks get the answer text in the field `last_assistant_message`)
+
+## Setup
+
+**1. Check the service**, in the repo folder:
+
+```bash
+./speak.sh --wait -v marketing -t 1.1 --louder 8 "The speech service is working."
+```
+
+The first call loads the model and therefore takes longer.
+
+**2. Register the hooks** in `~/.claude/settings.json` under `hooks`; existing entries stay.
+Replace `<REPO>` by the absolute path of this repo:
+
+```json
+"hooks": {
+  "Stop": [{"hooks": [{"type": "command", "async": true,
+    "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py stop"}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 10,
+    "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py prompt"}]}]
+}
+```
+
+`async` on the stop hook does not hold Claude Code up while the job is handed over.
+
+**Optional: always on.** A third hook makes every session start in conversation mode, without
+`/speak`; `/speak off` turns it off for the session:
+
+```json
+"SessionStart": [{"hooks": [{"type": "command",
+  "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py start"}]}]
+```
+
+It prints the section "Otherwise: turn the mode on" from `speak.md` as context, about 1,000
+tokens per session (measured in Stimmwerk). SessionStart also fires when a session is resumed
+(`--resume`, `--continue`), after `/clear` and after compaction. Without a call of `/speak`
+every session therefore speaks, also sessions that work in the background; the hook does not
+recognize them.
+
+The UserPromptSubmit hook records the mode that `/speak` sets per session in a file
+(`voicemill/mode/` under `XDG_RUNTIME_DIR`, otherwise `~/.cache`; the next write clears away
+files older than 30 days). On compaction and on resume the session ID stays the same, and the
+SessionStart hook prints the recorded mode: after `/speak off` no context, after `/speak file`
+the section "With file" together with the rules "Brief" and "Natural". At the first start of
+a session the SessionStart hook creates the file with "on". A fork (`--fork-session`,
+`/branch`, `/fork`, a session that moves to the background) gets a new session ID, but its
+transcript contains the history of the original session; the hook then reads the mode from
+there. The same happens on resume and compaction when the file is missing. After `/clear` a
+new session begins, and the sound is on again.
+
+If you abort `/speak off` with Esc while Claude is already answering, the call stays in the
+history and the file matches it. If you abort while the hooks are still checking the input, it
+does not reach Claude ([hook docs](https://code.claude.com/docs/en/hooks.md#userpromptsubmit));
+if the hook has already written the file in these milliseconds, it counts anyway. Then enter
+`/speak` or `/speak off` once more.
+
+If a service starts Claude without a user and loads the user's settings while doing so (a bot
+via the Agent SDK with `settingSources: ["user", …]`, a scheduled `claude -p` without
+`--setting-sources`), it sets `SPEAK_OFF=1`. Then all hooks of this script do nothing, for
+example in a systemd unit with `Environment=SPEAK_OFF=1`. Claude Code passes its environment on
+to the hooks ([hook docs](https://code.claude.com/docs/en/hooks.md#common-input-fields)). If a
+bot in the Agent SDK sets the option `env` itself, it replaces the environment completely; then
+`SPEAK_OFF` must be there. If the service does not load the user's settings at all
+(`--setting-sources project`), no hook of the user reaches it, but it then also loses their
+permissions and MCP servers.
+
+**Optional: notice when Claude waits.** If Claude waits for an approval, there is no answer and
+therefore nothing to speak. A notification hook then says "Claude is waiting for your
+approval.", for a form of an MCP server "Claude is waiting for your input.":
+
+```json
+"Notification": [{"matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog",
+  "hooks": [{"type": "command", "async": true,
+    "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py notification"}]}]
+```
+
+In remote mode and with device choice (below) it needs the same variables in front of the
+command as the stop hook. Claude Code fires it when an approval has been waiting for about six seconds; in the
+terminal every key press postpones the deadline, in interfaces based on the Agent SDK not
+([hook docs](https://code.claude.com/docs/en/hooks.md#notification)). The hook speaks only
+when the session is in conversation mode. It reads that from the file of the UserPromptSubmit
+hook (above), and only without it from the transcript: there the last call of `/speak` or the
+context of the SessionStart hook counts. After `/speak off` and `/speak file` it stays silent.
+Limit of the fallback: the format of the transcript is not documented, and if it changes, the
+notice stays silent without the file. The notice after 60 seconds without input
+(`idle_prompt`) is not spoken, it would otherwise follow every spoken answer. A question from
+Claude itself (tool `AskUserQuestion`) arrived in T3 Code as `permission_prompt` with the
+message "Claude needs your permission to use AskUserQuestion", six seconds after the question
+(measured on 2026-11-27); for it the hook says "Claude has a question for you." In the
+terminal this is unchecked.
+
+**3. Link the command**, for all projects or for one only:
+
+```bash
+ln -s <REPO>/integrations/claude-code/speak.md ~/.claude/commands/speak.md
+ln -s <REPO>/integrations/claude-code/speak.md <PROJECT>/.claude/commands/speak.md
+```
+
+A link instead of a copy: a `git pull` in this repo then brings hook script and command to the
+same state. A running service keeps the old state until `./speak.sh --quit` ends it; the hook
+takes over the next start.
+
+## Use
+
+| What | How |
+|---|---|
+| Conversation mode on | `/speak` |
+| Conversation mode off | `/speak off` |
+| Audio file in the answer instead of sound, say on a phone | `/speak file`; back with `/speak` |
+| Abort the output | enter only a stop word: "Shh", "Shush", "Hush" or "Quiet", punctuation does not matter; Claude does not get it. Or `./speak.sh --stop` |
+| All sessions on all devices silent, say for a meeting | `/speak mute`; back with `/speak unmute`. Claude gets neither, see below |
+| Ask further | just type: the running answer finishes speaking, the next one follows |
+| End the service | `./speak.sh --quit`; otherwise it ends 20 minutes after the last job (inputs without a spoken answer do not count; adjustable with `SPEECH_SERVICE_IDLE`) |
+
+The mode applies per session.
+
+**Answer without a speech marker:** If Claude forgets the marker in conversation mode, say after
+a long chain of tool calls, the stop hook says "Done, the answer is in the text." and writes a
+line `Answer without speech marker` to `playback.log` (in the state directory like the mode
+file). The lines show how often this happens. In the modes `off` and `file` and in sessions for
+which neither file nor transcript show conversation mode, it stays silent. It also stays silent
+when Claude only pauses: if the stop hook reports running background tasks or a scheduled
+wake-up (`background_tasks`, `session_crons`), the answer is an interim message, and that
+carries no marker.
+
+**Several sessions:** The service speaks answers from different sessions one after another. A
+stop word aborts the output of its own session. If nothing runs for it, it hits the answer that
+is playing right now, also from another session: you type "Shh" into the window with the focus,
+but maybe another one spoke. Waiting answers of other sessions stay. When the speaking session
+changes, the answer starts with the name of the project folder, such as "From Notes." for a
+folder `notes`.
+
+**Mute switch for all sessions:** `/speak mute` in any session creates the file
+`~/.cache/voicemill/mute`, on this device, on every device from `SPEAK_DEVICES` and on the Mac
+from `SPEAK_REMOTE`. What is playing there right now aborts, and the service empties its queue.
+As long as the file lies there, the device plays nothing: the player under the lock does not
+start, and the service plays nothing itself, whatever session and computer the job comes from,
+not even via `./speak.sh` in the terminal. Audio for other devices it still delivers.
+`/speak unmute` deletes the file on the same devices. Neither touches the mode of the sessions.
+Sessions that were on before speak again afterwards, and a session that starts during the silence is
+covered as well. The prompt hook catches both inputs and names the devices it reached. A device
+that ssh does not reach, such as a sleeping one, keeps its old state; that is in the message,
+and `check` shows a muted device as a notice. On a device where the player plays without
+`python3` and therefore without a lock, `/speak mute` does not abort what is playing there right
+now; but the next answer it no longer plays. As a keyboard shortcut: `key-mute` (see below).
+
+**Why "stop" is not a stop word:** With "stop" one often halts Claude itself, say in an
+interface that passes inputs on during a running answer. The word should then reach Claude and
+not be caught by the hook. Up to Stimmwerk v0.6.1 every new input aborted the output;
+`SPEAK_INTERRUPT=1` restores that.
+
+## Settings
+
+Via a file per device or via environment variables, such as before the command in the hook
+(`SPEAK_LOUDER=12 <REPO>/.venv/bin/python …`) or under `env` in the settings of Claude Code.
+
+**Settings file:** `~/.config/voicemill/speak.conf` (under `XDG_CONFIG_HOME`, if set), one line
+`NAME=VALUE` per variable, values quoted as in the shell, `#` starts a comment:
+
+```sh
+# Server without MLX: the Mac computes, the sound plays on the device used last
+SPEAK_REMOTE=<MAC>
+SPEAK_REMOTE_REPO='~/<path of the repo on the Mac>'
+SPEAK_DEVICES='laptop <MAC>'
+```
+
+Then the hook commands are the same on all devices, without a prefix, and stop, prompt and
+notification hook read the same values. A variable in the environment or as a prefix comes
+before the file. `SPEAK_OFF` does not belong in the file, it would mute the whole device; it
+stays in the environment of the service without a user. Lines that do not count (unknown name,
+open quotation mark, `export` in front) the hook reports on stderr and `check` as an error; the
+rest still counts.
+
+No shell reads the file: `~` and `$HOME` stay as they are written. For `SPEAK_REMOTE_REPO`
+that is right, `~/` there means the home on the Mac. Give your own player in `SPEAK_PLAYER` with
+the full path, the hook would not find `~/bin/player`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SPEAK_VOICE` | `marketing` | voice from `voices/`, calm conversational tone |
+| `SPEAK_TEMPO` | `1.1` | speaking tempo, 0.5 to 2.0 |
+| `SPEAK_LOUDER` | `8` | gain in dB, 0 to 15, with limiter |
+| `SPEAK_INTERRUPT` | empty | `1`: every new input aborts the running output, as up to Stimmwerk v0.6.1 |
+| `SPEAK_OFF` | empty | `1`: all hooks do nothing, for services without a user: no mode from the start, no sound, no stop word |
+| `SPEAK_REMOTE`, `SPEAK_REMOTE_REPO`, `SPEAK_PLAYER` | empty | remote mode, see below |
+| `SPEAK_DEVICES`, `SPEAK_IDLE` | empty, `1800` | device choice, see below |
+| `SPEECH_SERVICE_IDLE` | `1200` | seconds without a job after which the speech service ends, at least 60 |
+
+**Keep the service warm longer:** After the end of the service the next job loads the model
+again. In the log of a Mac running Stimmwerk the first sound then came after about 6 seconds
+instead of about 2 (measured over 315 answers, 2026-11-28). `SPEECH_SERVICE_IDLE=3600` keeps the
+service for an hour, as long as it occupies about 2 GB of memory. The line belongs in the file
+of the Mac on which the service runs: the service reads it itself, also when another device
+starts it over ssh. It counts from the next start, `./speak.sh --quit` ends the running one. A
+number below 60, not a number or `inf` does not count; that is then in the log of the service.
+
+**Volume:** The German voices of Stimmwerk were at about −21 LUFS, music on streaming services
+is at about −14 LUFS. With 8 dB the German `marketing.wav` was at −14.0 LUFS (measured on
+2026-11-26). The English voices are not measured yet. If the voice still gets lost next to loud
+music, set `SPEAK_LOUDER` to 12; above that it sounds increasingly pressed, because the limiter
+has to catch more.
+
+## On a device without MLX (remote mode)
+
+On Linux or on a Mac without Apple Silicon a Mac in the network computes, and the device you
+work on plays the sound itself. The way runs over ssh, no open port is needed.
+
+```
+this device: stop hook ──ssh──► Mac: speak.sh --deliver ──► speech service
+             player    ◄── sound sentence by sentence, 16-bit PCM, 24 kHz mono (48 KB/s)
+```
+
+**Requirements on the Mac:** this repo with `./setup.sh`, login with an ssh key without a
+prompt (the hooks use `BatchMode=yes`). Whether MLX gets the GPU in an ssh session:
+
+```bash
+ssh <MAC> '<REPO>/.venv/bin/python -c "import mlx.core as mx; print(mx.default_device())"'
+```
+
+`Device(gpu, 0)` is expected.
+
+**On this device:**
+
+1. Clone this repo, only for the hook script; `./setup.sh` is not needed here. The script
+   needs Python from 3.9 and only the standard library.
+2. Keep a player ready. The script takes the first available of `paplay`, `pw-play`, `aplay`,
+   `ffmpeg` (only under macOS, output via AudioToolbox) and `ffplay`, or the command from
+   `SPEAK_PLAYER`, which plays 16-bit PCM with 24 kHz mono from stdin. `ffplay` needs FFmpeg 5.1
+   or newer (option `-ch_layout`) and under macOS drops the first seconds of a stream that
+   arrives only bit by bit; therefore `ffmpeg` first there. Checked in Stimmwerk are `paplay`
+   under Linux and `ffmpeg` 9.1 under macOS; `pw-play` and `aplay` are unchecked (as of
+   2026-11-27).
+3. Register the hooks as above, with `python3` instead of `.venv/bin/python` and the variables
+   in front:
+
+   ```json
+   "command": "SPEAK_REMOTE=<MAC> python3 <REPO>/integrations/claude-code/claude_speak.py stop"
+   ```
+
+   Likewise for `prompt`. If the repo lies on the Mac in another place than under the same path
+   in `~`, `SPEAK_REMOTE_REPO` names it.
+4. Optionally in `~/.ssh/config` for the Mac `ControlMaster auto`, `ControlPath` and
+   `ControlPersist 10m`: every call then uses the open connection and saves the setup.
+
+| Variable | Meaning |
+|---|---|
+| `SPEAK_REMOTE` | ssh target of the Mac, such as a host from `~/.ssh/config`; without it this device computes itself |
+| `SPEAK_REMOTE_REPO` | location of the repo on the Mac (default: the same path under `~` as here) |
+| `SPEAK_PLAYER` | own player command, such as `aplay -q -t raw -f S16_LE -r 24000 -c 1` |
+
+**How it behaves:** The stop hook hands the playback to a background process and returns at
+once. Several sessions of this device speak one after another, a lock under
+`$XDG_RUNTIME_DIR/voicemill/` (otherwise `~/.cache/voicemill/`) keeps them in line. A stop word
+ends the playback of its own session here at once and stops the job on the Mac. If nothing runs
+for the session, it stops the playback that is playing here right now, what the service on the
+Mac plays itself, and, with device choice, the player on every device (below); for that it opens
+connections, in parallel and at most eight seconds each. Any other input never opens one.
+Errors of the playback are in `playback.log` in the same folder, every line with date and time,
+plus job, start and end of every playback. The Mac must be awake and reachable; if it is not,
+it stays silent, and the session goes on.
+
+## Sound on the device you are working on right now
+
+If Claude Code runs on a server or another Mac and you work from a laptop (terminal via ssh,
+an interface such as T3 Code), the sound belongs on the laptop. `SPEAK_DEVICES` names the
+devices that may play it, as ssh targets; `here` stands for the device Claude Code runs on:
+
+```json
+"command": "SPEAK_DEVICES='here laptop' <REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py stop"
+```
+
+Before every answer the hook asks the devices in parallel how long the last input at keyboard
+or mouse is ago (macOS: `ioreg`, Linux with GNOME: Mutter IdleMonitor via D-Bus), and plays on
+the one used last. If all are unused for longer than `SPEAK_IDLE` seconds (default 1800), the
+answer stays silent: then someone works elsewhere, say on the phone, and no computer should
+speak into an empty room. A sleeping device does not answer and delays the answer by at most
+six seconds.
+
+| Case | Setting |
+|---|---|
+| Claude Code on the Mac with MLX, sound also on a laptop | `SPEAK_DEVICES='here laptop'` |
+| Claude Code on a server without sound, a Mac computes | `SPEAK_REMOTE=<MAC>` and `SPEAK_DEVICES='laptop <MAC>'` |
+
+On the chosen device `paplay` plays, under macOS `ffmpeg` from Homebrew via AudioToolbox
+(otherwise `ffplay`), called over ssh; a clone of the repo is needed there only for the
+keyboard shortcuts (below). If the choice is `here` and this device computes itself, the
+service plays as without device choice. The choice is logged with the measured times in
+`playback.log` (folder as above). A stop word of the session itself also aborts the playback on
+the other device. Without a lock (below) what the player has already buffered still plays out
+there, about three seconds with `ffmpeg` under macOS, about five with `ffplay` (measured in
+Stimmwerk on 2026-11-27). With a lock the holder ends the player as soon as the connection is
+gone.
+
+**Several computers, one device:** If answers of two computers land on the same device, such as
+from the server and from the Mac on the laptop, the device plays them one after another. The
+player there takes a lock (`~/.cache/voicemill/player.lock`) as soon as the first sound arrives,
+and frees it with its end. More precisely a small Python process holds the lock, starts the
+player as a child, passes the sound on to it and records it for the "Replay" shortcut (below).
+Without the lock the answers played over each other: the Mac computes them one after another,
+but the buffers of ssh hold up to 40 seconds of sound. The player of the remote mode on the
+device itself takes the same lock. The lock needs `python3` on the device; `check` shows "with
+lock" or "without lock", without `python3` the device plays as before. Under macOS without
+Command Line Tools `/usr/bin/python3` does not count as `python3`: it is only a placeholder
+there that opens the installation dialog on every call. If a player holds the lock for longer
+than ten minutes, it counts as hung, and the next one ends it; this way, for example, a player
+ends whose connection broke when the device fell asleep. The speech service on the Mac that
+computes takes the same lock while it plays an answer of the sessions there itself; otherwise an
+answer that another computer plays on this Mac and the next own one would play over each
+other, because the service ticks off a delivered job as soon as the sound is sent, and that is
+faster than the player speaks. If one of its own answers waits for the lock, that is in the log of the
+service with the waiting time, and a stop word then hits the player that is speaking, not the
+waiting answer.
+
+For the stop word the prompt hook asks the same devices. If `SPEAK_DEVICES` is set only in front of
+the stop hook, as in the example above, it reads the value there from `settings.json`. With the
+settings file (above, "Settings") this detour is not needed; if the variable is set in both
+places, the prefix of the stop hook also counts for the stop word.
+
+## Keyboard shortcuts: stop, replay and mute
+
+Three commands for keyboard shortcuts on the device that plays. They read no stdin and need only
+`python3` (from 3.9) and a clone of this repo on the device:
+
+| Command | Effect |
+|---|---|
+| `python3 <REPO>/integrations/claude-code/claude_speak.py key-stop` | ends what is playing on this device: the player that holds the lock and, where the service runs, its own playback. Waiting answers stay |
+| `python3 <REPO>/integrations/claude-code/claude_speak.py replay` | plays the last answer this device played once more, under the same lock; returns at once. Not on a muted device |
+| `python3 <REPO>/integrations/claude-code/claude_speak.py key-mute` | flips the mute switch like `/speak mute` and `/speak unmute`, depending on whether this device is muted right now, and prints the message. It reads the devices from the settings file and from `settings.json`; ssh must go through without a prompt |
+
+For "Replay" the player under the lock records the sound (`~/.cache/voicemill/last.pcm`, about
+50 KB per second), as does the service what it plays itself. An aborted answer lies there only
+up to the point of the abort; an aborted "Replay" does not shorten it. Without `python3` on the
+device there is neither lock nor recording. Unlike a stop word, the shortcut does not first have
+to be sent as an input in a window. The limit from above applies here too: on the Mac that
+computes, "Replay" can overlap with an answer that the service plays there itself.
+
+**macOS, Shortcuts app:** create one shortcut per command with the action "Run Shell Script",
+enter the command above and assign a keyboard shortcut in the details of the shortcut. As
+`python3` enter the one from Homebrew (`/opt/homebrew/bin/python3`) or `/usr/bin/python3`; the
+latter only with installed Command Line Tools, otherwise every key press opens the installation
+dialog. In the settings of the app under "Advanced" running scripts must be allowed. `replay`
+adds Homebrew to PATH itself, because the app starts without it. The labels in the interface may
+differ depending on the macOS version.
+
+**Linux with GNOME:** Settings, Keyboard, "Custom Shortcuts", with the same command.
+
+## On the phone: file instead of sound (`/speak file`)
+
+The hook does not reach a phone, it has no ssh. Some interfaces, however, play an audio file
+embedded in the answer; T3 Code shows a Markdown embed on its own line as a player, on the iPhone
+since version 2.2.0 (2026-10-28), started by tapping. `/speak file` switches to that: before every
+answer Claude calls `speak.sh --file`, which stores the spoken version as MP3 under
+`~/Library/Caches/voicemill/files/` and prints the path, and embeds the file at the end of the
+answer. There is no speech marker in this mode, the stop hook stays silent, even if a marker is
+there after all. The mode survives compaction (file per session, above under "Setup"). The next
+call deletes MP3 files older than seven days; older answers then show no player anymore.
+
+The mode needs the speech service on the device Claude Code runs on (Mac with Apple Silicon).
+In a sandbox `speak.sh` needs an exception, because Metal is missing there; the fixed storage
+folder makes sure that the call with the exception writes nowhere else. Measured in Stimmwerk on
+2026-11-27: about three seconds for two sentences with the model loaded.
+
+## Checking the setup
+
+```bash
+python3 <REPO>/integrations/claude-code/claude_speak.py check
+```
+
+On every device in the terminal, not from a sandbox (ssh and the socket of the service fail
+there). The command reads the hook entries from `~/.claude/settings.json` and computes with the
+variables the stop hook sees: the environment of the terminal, over it the `SPEAK_*` variables
+under `env`, over that those before the command of the stop hook. Per line it reports:
+
+| Area | Content |
+|---|---|
+| `Hooks` | which events call this script, Stop and UserPromptSubmit are required; plus variables that differ between the hooks (see below) |
+| `Variable` | the settings the stop hook runs with |
+| `Version` | state of this clone (`git describe`) |
+| `Compute` | with `SPEAK_REMOTE`: whether ssh answers, state of the clone there and state of the service; otherwise the service here. `off` is not an error, the first job starts it |
+| `Player` | in remote mode the player here |
+| `Device` | per device from `SPEAK_DEVICES`: idle time and player, or that ssh does not answer. A sleeping device is only a notice as long as another one answers |
+
+The comparison runs per variable between the hooks that use it: `SPEAK_REMOTE` and
+`SPEAK_REMOTE_REPO` between Stop, UserPromptSubmit and Notification (the prompt hook needs them
+for the stop on the Mac), `SPEAK_DEVICES` and `SPEAK_IDLE` between Stop and Notification. If
+they differ, that is an error. If voice, tempo or volume differ between Stop and Notification,
+that is only a notice.
+
+If something is missing, the line contains `ERROR:`, and the command ends with exit 1;
+`Notice:` does not change the exit code. Limit: the command does not read hooks in the settings
+of a project (`.claude/settings.json`) or in `settings.local.json`; if they are registered only
+there, it reports them as missing.
+
+## Symptoms
+
+| Symptom | Cause | Remedy |
+|---|---|---|
+| No notice when Claude waits for an approval | Notification hook missing, the session is not in conversation mode, or the approval came before about six seconds were over | `check`; the reason is in the line `Notice … without sound` on stderr of the hook. In remote mode the hook needs the same variables as the stop hook |
+| A bot or a scheduled run speaks, or its answers end with `<!-- speak: … -->` | The service loads the user's settings, and the SessionStart hook turns the mode on | `SPEAK_OFF=1` in the environment of the service, such as `Environment=` in its systemd unit; then restart the service |
+| No sound, `./speak.sh --status` reports `"state": "off"` | Hooks missing or not taking effect | check the hook entries; log `~/Library/Logs/voicemill/speech_service.log` |
+| `Model cannot be loaded: … No Metal device available` | The service was started from a sandbox | `./speak.sh --quit` in the terminal; the hook takes over the next start |
+| No sound although the service runs | The answer carries no speech marker | call `/speak` again |
+| Output breaks off in the middle of a sentence | stop word, or `SPEAK_INTERRUPT=1` and a new input or the report of a background agent in the same session | intended with the stop word; otherwise remove `SPEAK_INTERRUPT` |
+| The voice lags behind the text | several inputs in a short time, the answers are queued | "Shh" empties the queue of the session |
+| The speech marker is visible in the window | the interface does not hide HTML comments | display only |
+| Remote mode: no sound | Mac not reachable, ssh asks for a password, or no player found | read `playback.log`; `echo "This is a sentence from the Mac." \| ssh <MAC> '<REPO>/speak.sh --deliver -' \| <player>` by hand |
+| Device choice: sound on the wrong device or none | idle times other than expected, device does not answer, or all over `SPEAK_IDLE` | read the line `Device choice:` in `playback.log` |
+| `playback.log`: `Playback on … aborted after … (upper limit)`, `Player ssh ended with 255` or `speak.sh on … did not end … after the player, ended` | The device fell asleep during playback, or the connection broke. ssh gives up after about 15 s, otherwise the playback ends at the latest at the upper limit (two minutes plus a quarter second per character) | nothing to do, the next answer plays again; if it happens often, check the sleep settings of the device |
+| Device choice: device chosen, but nothing to hear | The player takes the default output of the device, such as a monitor instead of the built-in speakers | switch the output on the device (macOS: System Settings > Sound > Output) |
+| `/speak file`: no player in the answer | The embed is not alone on its line, or the interface plays no embeds | check the line; older T3 Code versions on the iPhone show "Image unavailable" |
+
+## Tests
+
+```bash
+.venv/bin/python -m unittest tests.test_claude_code -v
+```
+
+The tests do not start the service. They replace `speak.sh` by a script that records its
+arguments, and they also run without MLX.
