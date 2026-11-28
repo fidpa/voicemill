@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-11-28: README leads with voice mode for Claude Code
+
+### Changed
+
+- **README opening.** The first paragraph, "Why voicemill exists" and the first feature now
+  start with conversation mode for Claude Code, the main purpose of the port; audiobooks follow
+  as the second use. "Alternatives" lists two voice projects for Claude Code, cc-vox (the
+  closest approach) and mcp-voice-hooks. No code changed.
+
 ## [0.1.0] - 2026-11-28: Initial English port of Stimmwerk v0.16.2
 
 ### Added
@@ -30,4 +39,5 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.1.1]: https://github.com/fidpa/voicemill/releases/tag/v0.1.1
 [0.1.0]: https://github.com/fidpa/voicemill/releases/tag/v0.1.0

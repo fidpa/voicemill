@@ -30,7 +30,7 @@ Update this table at the end of each session; a new session continues from here.
 | 3. Port code, tests, workflows | done (2026-11-28) | all code, tests and workflows of the file map ported; 169 tests as upstream, all passing on 2026-11-28 (including the ones that need `voices/narrator.*` and Metal); `LICENSE` identical to upstream, file modes as upstream |
 | 4. English voices | done (2026-11-28) | four voices in `voices/`, see "Voices" below |
 | 5. Documentation, local commands, workbench | done (2026-11-28) | README, CHANGELOG, THIRD_PARTY_LICENSES, integration README, `.claude/commands/release.md` and `sync-upstream.md`; workbench: `VOICEMILL.md`, `STIMMWERK.md`, `CLAUDE.md`, `docs/README.md`, `bin/sync.sh` |
-| 6. Review and release v0.1.0 | open | |
+| 6. Review and release v0.1.0 | done (2026-11-28) | release review in its own session, verdict: ready to release; v0.1.0 published by `release.yml`, `lint.yml` green on `main` |
 
 ## File map
 
@@ -856,6 +856,7 @@ Language-neutral (ported by glossary only): `.github/workflows/*.yml`, `.gitigno
 | Former name note (`hoerbuch-generator`) | dropped | voicemill never had another name |
 | `/release` language rule | English artifacts | Stimmwerk's exception is German; voicemill follows the workbench default |
 | `.claude/commands/sync-upstream.md` | voicemill only | the sync procedure; it has no upstream counterpart |
+| README opening (first paragraph, "Why voicemill exists", first feature) | leads with conversation mode for Claude Code, audiobooks second; "Alternatives" also lists voice hooks for Claude Code | the main purpose of the port and how it is found on GitHub (operator, 2026-11-28); Stimmwerk leads with audiobooks |
 | Coexistence note in the README | voicemill only | both projects on one device would play over each other and each hold a model in memory |
 
 ## Voices

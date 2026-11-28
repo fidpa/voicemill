@@ -7,7 +7,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10%20to%203.12-blue?style=flat-square&logo=python&logoColor=white)
 ![Status](https://img.shields.io/badge/Status-Alpha-orange?style=flat-square)
 
-voicemill speaks English text with natural voices, locally on a Mac with Apple Silicon and via Qwen3-TTS. It turns books, articles, talk transcripts, scripts and your own notes into audiobooks as MP3, and in conversation mode it speaks the answers of Claude Code. No text leaves the computer, there is no account and no cost.
+voicemill makes Claude Code talk. In conversation mode Claude adds a short version written for the ear to every answer, and a natural voice reads it aloud while the written answer with code and tables stays on screen. The speech is computed locally on a Mac with Apple Silicon via Qwen3-TTS: no cloud voice, no account, no cost. The same voices also turn books, articles, talk transcripts, scripts and your own notes into audiobooks as MP3.
 
 voicemill is the English port of [Stimmwerk](https://github.com/fidpa/stimmwerk), which does the same for German text. The code follows Stimmwerk file by file; the parts that depend on the language (the read-aloud text, the rules for spoken answers, the voices) are written for English. [PORTING.md](PORTING.md) records which Stimmwerk version the port is based on and where it differs.
 
@@ -15,19 +15,22 @@ voicemill is the English port of [Stimmwerk](https://github.com/fidpa/stimmwerk)
 
 ## Why voicemill exists
 
+Claude Code answers in text, so following a long task means watching the window. Reading that written answer aloud does not work well: tables, paths and code turn into noise. In voicemill Claude writes the spoken version itself, by rules for the ear: one to three sentences, the result first, numbers written out, no code. "Shh" as the only input stops the voice, and answers from several sessions play one after another instead of over each other.
+
 If you want to listen to a longer text instead of reading it, you have two bad options. Cloud services sound good, but the text goes to someone else's server. Fast local speech engines such as Piper sounded wooden in the tests of the original project. And reading a PDF aloud as it is fails on footnotes, page numbers and abbreviations, whatever the voice.
 
 voicemill combines a natural voice that runs entirely on the Mac with a read-aloud text for English. The read-aloud text turns "e.g." into "for example" and "on 3 October" into "on the third of October", and leaves out what gets in the way when listening.
 
 ## Features
 
+- **Voice mode for Claude Code:** With `/speak` Claude adds a spoken version to every answer, and two hooks pass it to the speech service. A stop word, a mute switch for all sessions, playback on the device you used last, computing on a Mac for a Linux machine over ssh, and a file mode for phones come with it. Setup: [integrations/claude-code/](integrations/claude-code/README.md).
 - **Natural voice, locally:** Qwen3-TTS via MLX on the Mac's GPU.
 - **Read-aloud text for PDFs:** leaves out the table of contents, footnotes, page numbers, bibliography and web addresses, writes out abbreviations, dates and ordinals (`e.g.`, `cf. pp. 8-15`, `§ 2`, `2018-05-25`) and reads tables as sentences.
 - **Four voices in the repo:** `narrator` (audiobook narrator, default), `lecturer` (engaged lecturer), `devotional` (calm, reflective speaker for devotions and sermons) and `marketing` (friendly conversational tone for short explainer and product videos, the default of conversation mode). All four are synthetic and belong to no real person. Your own voices come from a recording of 10 to 20 seconds.
 - **Quieter breaths:** The synthetic voice breathes in audibly. A detection model trained on breathing finds the breaths and lowers them by 18 dB without cutting anything out.
 - **Check beforehand:** `tools/check.py` shows spots that usually need rework and estimates length and compute time.
 - **Resume after an abort:** Finished chunks are kept. The same call continues at the first missing chunk after an abort.
-- **Speak right away:** `speak.sh` speaks short texts straight out of the speaker, sentence by sentence, via a service that keeps the model loaded. Meant for the answers of an AI assistant, see [Speak right away instead of narrating](#speak-right-away-instead-of-narrating). Ready-made for Claude Code: [conversation mode](integrations/claude-code/README.md).
+- **Speak right away:** `speak.sh` speaks short texts straight out of the speaker, sentence by sentence, via a service that keeps the model loaded. Meant for the answers of an AI assistant, see [Speak right away instead of narrating](#speak-right-away-instead-of-narrating); conversation mode is built on it.
 - **Setup with Claude:** If you use Claude Code, it can guide you through setup, a listening test and long runs. The guide for that is at the end of this file.
 
 ## Known limitations
@@ -227,7 +230,9 @@ For the speech service the tests check everything except speech itself: how the 
 
 | Tool | Strength | Weakness for this purpose |
 |------|----------|---------------------------|
-| voicemill (this repo) | natural voice, read-aloud text for abbreviations, footnotes and tables | Apple Silicon only, somewhat uniform, slower than real-time voices |
+| voicemill (this repo) | spoken version written by Claude for the ear, natural voice, read-aloud text for abbreviations, footnotes and tables | Apple Silicon only, somewhat uniform, slower than real-time voices |
+| [cc-vox](https://github.com/BestSithInEU/cc-vox) | the closest approach: Claude writes a short spoken summary that the stop hook reads aloud; installs as a plugin, several speech engines (among them Qwen3-TTS and Kokoro), also without Apple Silicon | not tested here |
+| [mcp-voice-hooks](https://github.com/johnmatthewtennant/mcp-voice-hooks) | speech input as well: talk to Claude while it works, optional speech output | not tested here |
 | macOS speech (`say`) | built in, there at once, very fast | no preparation of the text; sound not compared here |
 | [Piper](https://github.com/rhasspy/piper) | very fast, runs on almost any computer | sounded wooden in the tests of the original project |
 | [ebook2audiobook](https://github.com/DrewThomasson/ebook2audiobook) | whole e-books with chapters, voice cloning, cross-platform | not tested here |
