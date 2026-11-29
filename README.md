@@ -9,6 +9,10 @@
 
 voicemill makes Claude Code talk. In conversation mode Claude adds a short version written for the ear to every answer, and a natural voice reads it aloud while the written answer with code and tables stays on screen. The speech is computed locally on a Mac with Apple Silicon via Qwen3-TTS: no cloud voice, no account, no cost. The same voices also turn books, articles, talk transcripts, scripts and your own notes into audiobooks as MP3.
 
+https://github.com/user-attachments/assets/32332e69-bd7d-412e-826f-9ffc54afb0b8
+
+*Watch with sound: Claude fixes a failing test. The window shows the full answer with cause and fix, and the voice sums it up in three sentences.*
+
 voicemill is the English port of [Stimmwerk](https://github.com/fidpa/stimmwerk), which does the same for German text. The code follows Stimmwerk file by file; the parts that depend on the language (the read-aloud text, the rules for spoken answers, the voices) are written for English. [PORTING.md](PORTING.md) records which Stimmwerk version the port is based on and where it differs.
 
 > **Note to Claude:** Read this file in full before you start anything, and follow the section [Guide for Claude](#guide-for-claude) at the end. Everything you need to know about decisions and pitfalls is in this file.
@@ -149,7 +153,7 @@ The first call starts a service in the background (`tools/speech_service.py`) th
 echo "This is a sentence from the Mac." | ssh mac '~/voicemill/speak.sh --deliver -' | aplay -q -t raw -f S16_LE -r 24000 -c 1
 ```
 
-**As a file:** With `--file` the service stores the speech as MP3 under `~/Library/Caches/voicemill/files/` and prints the path, say for embedding in a chat interface. The next call deletes files older than seven days.
+**As a file:** With `--file` the service stores the speech as MP3 under `~/Library/Caches/voicemill/files/` and prints the path, say for embedding in a chat interface. The next call deletes files older than seven days. On a device without MLX, `speak.sh --file` fetches the sound from a Mac over ssh (`integrations/claude-code/README.md`, "Without MLX").
 
 **Claude Code:** The service comes ready-made for Claude Code. With `/speak` Claude adds a short version written for the ear to every answer, and two hooks pass it to `speak.sh`. Two more are optional: one turns the mode on in every session from the start, one announces when Claude waits for an approval. `claude_speak.py check` reports whether everything is in place on a device. Hook script, command and setup: [integrations/claude-code/](integrations/claude-code/README.md).
 

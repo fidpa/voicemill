@@ -122,6 +122,18 @@ message "Claude needs your permission to use AskUserQuestion", six seconds after
 (measured on 2026-11-27); for it the hook says "Claude has a question for you." In the
 terminal this is unchecked.
 
+Before a question the answer with its marker is often already in the text, but the turn ends
+only after the user's answer. Up to voicemill 0.1.1 only the fixed sentence sounded, and the
+marker before it was lost. Now the hook looks in the end of the transcript for the last marker
+since the last input and speaks it before the sentence. It records per session what it has
+spoken (directory `spoken` next to `mode`): a second notice in the same turn does not repeat the
+marker, and the stop hook stays silent if no new text with a marker came after the question. A
+new input deletes the record (prompt hook), so an identical marker in the next turn sounds
+again. Without a `session_id` the hook records nothing and is more likely to speak the marker
+twice. The rule for it is in `speak.md` ("Before a question"). The entry with the text is in the
+transcript before the notice arrives: in Stimmwerk on 2026-11-28 it was there six seconds
+earlier.
+
 **3. Link the command**, for all projects or for one only:
 
 ```bash
@@ -211,6 +223,8 @@ the full path, the hook would not find `~/bin/player`.
 | Variable | Default | Meaning |
 |---|---|---|
 | `SPEAK_VOICE` | `marketing` | voice from `voices/`, calm conversational tone |
+| `SPEAK_VOICES` | empty | voice per project, pairs `project=voice`, see below |
+| `SPEAK_ANNOUNCE` | empty | `0`: no "From <Project>." when the speaking session changes |
 | `SPEAK_TEMPO` | `1.1` | speaking tempo, 0.5 to 2.0 |
 | `SPEAK_LOUDER` | `8` | gain in dB, 0 to 15, with limiter |
 | `SPEAK_INTERRUPT` | empty | `1`: every new input aborts the running output, as up to Stimmwerk v0.6.1 |
@@ -218,6 +232,17 @@ the full path, the hook would not find `~/bin/player`.
 | `SPEAK_REMOTE`, `SPEAK_REMOTE_REPO`, `SPEAK_PLAYER` | empty | remote mode, see below |
 | `SPEAK_DEVICES`, `SPEAK_IDLE` | empty, `1800` | device choice, see below |
 | `SPEECH_SERVICE_IDLE` | `1200` | seconds without a job after which the speech service ends, at least 60 |
+
+**Voice per project:** `SPEAK_VOICES='voicemill=lecturer notes=narrator'` lets every named
+project speak with its voice, all others with `SPEAK_VOICE`. Project is the directory name that
+the announcement also names (last part of `CLAUDE_PROJECT_DIR`), in upper or lower case. Four
+voices come with the repo, `devotional`, `lecturer`, `narrator` and `marketing`; your own go
+into `voices/`. The announcement "From <Project>." stays unless `SPEAK_ANNOUNCE=0` turns it off.
+`check` reports a part without `=` or a voice that does not exist in `voices/` as an error; the
+hook then speaks with `SPEAK_VOICE` instead of staying silent. In remote mode neither of the two
+checks the voice, because it lies in `voices/` on the Mac from `SPEAK_REMOTE`. The line belongs
+on every device the sessions run on, because the stop hook there chooses the voice. File mode
+keeps using the voice that `speak.md` names.
 
 **Keep the service warm longer:** After the end of the service the next job loads the model
 again. In the log of a Mac running Stimmwerk the first sound then came after about 6 seconds
@@ -383,15 +408,38 @@ The hook does not reach a phone, it has no ssh. Some interfaces, however, play a
 embedded in the answer; T3 Code shows a Markdown embed on its own line as a player, on the iPhone
 since version 2.2.0 (2026-10-28), started by tapping. `/speak file` switches to that: before every
 answer Claude calls `speak.sh --file`, which stores the spoken version as MP3 under
-`~/Library/Caches/voicemill/files/` and prints the path, and embeds the file at the end of the
-answer. There is no speech marker in this mode, the stop hook stays silent, even if a marker is
-there after all. The mode survives compaction (file per session, above under "Setup"). The next
-call deletes MP3 files older than seven days; older answers then show no player anymore.
+`~/Library/Caches/voicemill/files/` (on a device without MLX see below) and prints the path,
+and embeds the file at the end of the answer. There is no speech marker in this mode, the stop
+hook stays silent, even if a marker is there after all. The mode survives compaction (file per
+session, above under "Setup"). The next call deletes MP3 files older than seven days; older
+answers then show no player anymore.
 
-The mode needs the speech service on the device Claude Code runs on (Mac with Apple Silicon).
-In a sandbox `speak.sh` needs an exception, because Metal is missing there; the fixed storage
-folder makes sure that the call with the exception writes nowhere else. Measured in Stimmwerk on
-2026-11-27: about three seconds for two sentences with the model loaded.
+On a Mac with Apple Silicon the speech service computes where Claude Code runs. In a sandbox
+`speak.sh` needs an exception, because Metal is missing there; the fixed storage folder makes
+sure that the call with the exception writes nowhere else. Measured in Stimmwerk on 2026-11-27:
+about three seconds for two sentences with the model loaded.
+
+**Without MLX**, say on a Linux server: if the environment (`.venv`) is missing, `speak.sh --file`
+hands over to `claude_speak.py file`. This way the call in `speak.md` stays the same on every
+device. `file` fetches the sound as remote mode does, with `speak.sh --deliver` over ssh from
+the Mac in `SPEAK_REMOTE`, and stores it here: as MP3 if `ffmpeg` is there, otherwise as WAV
+(24 kHz, mono, 16 bit). T3 Code on the phone plays the WAV as well (checked in Stimmwerk on
+2026-11-28). Stored under `${XDG_CACHE_HOME:-~/.cache}/voicemill/files/`, on macOS as with the
+service, with the same limit of seven days. Voice, tempo and gain come from the options,
+otherwise as with the stop hook from `SPEAK_VOICE`, `SPEAK_TEMPO` and `SPEAK_LOUDER`. These
+variables, `SPEAK_REMOTE` and `SPEAK_REMOTE_REPO` count as in the stop hook: a real environment
+variable first, then the prefix before the stop hook in `settings.json`, then env there, last
+the settings file. `file` reads the prefix itself, because Claude calls the command via Bash and
+the prefix is missing there. ssh must be allowed out of the shell of Claude Code; in a sandbox
+the call needs an exception like `speak.sh` on the Mac.
+
+`file` reports errors as one sentence on stderr with exit 1; the hooks still always end with 0:
+
+| Message | Meaning |
+|---|---|
+| `No Mac to compute: SPEAK_REMOTE is missing …` | No Mac is set on this device; on a Mac the environment is missing instead (`./setup.sh`) |
+| `No sound from the Mac <target>: <last line of ssh>` | ssh failed, or the service on the Mac reported an error, say "Service not reachable" |
+| `The Mac <target> delivered no complete sound after <n> s` | deadline exceeded, the same as for playback |
 
 ## Checking the setup
 

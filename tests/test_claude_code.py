@@ -71,6 +71,12 @@ class Announcement(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(announcement({}), "")
 
+    def test_voice_pairs(self):
+        from claude_speak import voice_pairs
+        self.assertEqual(voice_pairs(" A=lecturer  b=narrator =x y= z "),
+                         ({"a": "lecturer", "b": "narrator"}, ["=x", "y=", "z"]))
+        self.assertEqual(voice_pairs(""), ({}, []))
+
 
 class Hook(unittest.TestCase):
     def setUp(self):
@@ -167,6 +173,50 @@ class Hook(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(call, "-v marketing -t 1.1 --louder 8 --source abc --announce From Notes. -\nHello.")
 
+    def _project(self, dir: str, env: dict) -> str:
+        rc, call = self._run("stop", {"session_id": "abc", "cwd": f"/x/projects/{dir}",
+                                      "last_assistant_message": "<!-- speak: Hello. -->"},
+                             env)
+        self.assertEqual(rc, 0)
+        return call
+
+    def test_own_voice_per_project_with_announcement(self):
+        voices = {"SPEAK_VOICES": "Notes=lecturer other=narrator"}
+        self.assertEqual(self._project("notes", voices),
+                         "-v lecturer -t 1.1 --louder 8 --source abc --announce From Notes. -\nHello.")
+        # Without a pair SPEAK_VOICE applies
+        self.assertEqual(self._project("third", {**voices, "SPEAK_VOICE": "devotional"}),
+                         "-v devotional -t 1.1 --louder 8 --source abc --announce From Third. -\nHello.")
+
+    def test_announcement_can_be_turned_off(self):
+        env = {"SPEAK_VOICES": "notes=lecturer", "SPEAK_ANNOUNCE": "0"}
+        self.assertEqual(self._project("notes", env),
+                         "-v lecturer -t 1.1 --louder 8 --source abc -\nHello.")
+        # Only "0" turns it off
+        self.assertIn("--announce From Notes.",
+                      self._project("notes", {"SPEAK_ANNOUNCE": "off"}))
+
+    def test_unknown_voice_speaks_with_the_default(self):
+        # The service would reject the voice, and the answer would stay silent
+        (self.tmp / "voices").mkdir()
+        for name in ("marketing", "lecturer"):
+            (self.tmp / "voices" / f"{name}.wav").write_bytes(b"")
+        call = self._project("notes", {"SPEAK_VOICES": "notes=lectrer broken"})
+        self.assertTrue(call.startswith("-v marketing "), call)
+        self.assertTrue(self._project("notes", {"SPEAK_VOICES": "notes=lecturer"})
+                        .startswith("-v lecturer "))
+
+    def test_remote_mode_does_not_check_the_voice_here(self):
+        # An own voice may lie only on the Mac that computes
+        from claude_speak import project_voice
+        (self.tmp / "voices").mkdir()
+        (self.tmp / "voices" / "marketing.wav").write_bytes(b"")
+        env = self._env({"SPEAK_VOICES": "notes=own", "CLAUDE_PROJECT_DIR": "/x/notes"})
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(project_voice({}), "marketing")
+            os.environ["SPEAK_REMOTE"] = "mac"
+            self.assertEqual(project_voice({}), "own")
+
     def test_wrong_event_blocks_no_input(self):
         # Exit 2 at UserPromptSubmit drops the input; argparse ends exactly that way on a
         # wrong argument
@@ -220,6 +270,89 @@ class Hook(unittest.TestCase):
             "transcript_path": self._transcript(START)})
         self.assertEqual(rc, 0)
         self.assertTrue(call.endswith("Claude has a question for you."), call)
+
+    @staticmethod
+    def _claude(text: str) -> dict:
+        return {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": text},
+            {"type": "tool_use", "name": "AskUserQuestion", "input": {}}]}}
+
+    def _question(self, *entries: dict) -> str:
+        self.log_file.unlink(missing_ok=True)
+        rc, call = self._run("notification", {
+            "session_id": "abc", "notification_type": "permission_prompt",
+            "message": "Claude needs your permission to use AskUserQuestion",
+            "transcript_path": self._transcript(*entries)})
+        self.assertEqual(rc, 0)
+        return call
+
+    def _stop(self, reply: str) -> str:
+        self.log_file.unlink(missing_ok=True)
+        rc, call = self._run("stop", {"session_id": "abc", "last_assistant_message": reply})
+        self.assertEqual(rc, 0)
+        return call
+
+    def test_question_speaks_the_marker_before_it_first(self):
+        # Observed on 2026-11-28: answer with marker, then AskUserQuestion. The turn ends only
+        # after the user's answer, and only the fixed sentence sounded
+        question = "Done. <!-- speak: Version zero point fifteen is out. May I post it? -->"
+        payload = {"type": "user", "message": {"role": "user", "content": "Go on"}}
+        call = self._question(START, payload, self._claude(question))
+        self.assertTrue(call.endswith("Version zero point fifteen is out. May I post it? "
+                                      "Claude has a question for you."), call)
+        # A second notice in the same turn does not repeat the marker
+        call = self._question(START, payload, self._claude(question))
+        self.assertTrue(call.endswith("\nClaude has a question for you."), call)
+        # If no new text comes afterwards, the stop hook stays silent, also without a fallback
+        self.assertEqual(self._stop(question), "")
+        # It speaks the next answer with a marker again, even if it reads the same
+        self.assertTrue(self._stop(question).endswith("May I post it?"))
+        self.assertTrue(self._stop("Thanks. <!-- speak: It is posted. -->")
+                        .endswith("It is posted."))
+
+    def test_marker_from_an_earlier_turn_does_not_count(self):
+        # The user's input separates the turns; the answer to the question is a tool result
+        # and does not separate
+        old = self._claude("<!-- speak: Old answer. -->")
+        payload = {"type": "user", "message": {"role": "user", "content": "Go on"}}
+        without = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "AskUserQuestion", "input": {}}]}}
+        self.assertTrue(self._question(START, old, payload, without)
+                        .endswith("\nClaude has a question for you."))
+        result = {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "content": "Answer: Yes"}]}}
+        call = self._question(START, payload, self._claude("<!-- speak: First question? -->"),
+                              result, without)
+        self.assertTrue(call.endswith("\nFirst question? Claude has a question for you."), call)
+
+    def test_same_marker_in_the_next_turn_sounds_again(self):
+        # The stop hook spoke it in the turn before; the new input deletes the record
+        question = "<!-- speak: Shall I go on? -->"
+        self.assertTrue(self._stop(question).endswith("Shall I go on?"))
+        self.assertEqual(self._run("prompt", {"session_id": "abc", "prompt": "Yes"})[0], 0)
+        payload = {"type": "user", "message": {"role": "user", "content": "Yes"}}
+        self.assertTrue(self._question(START, payload, self._claude(question))
+                        .endswith("\nShall I go on? Claude has a question for you."))
+
+    def test_line_separator_in_the_text_keeps_the_boundary(self):
+        # JSON leaves U+2028 unescaped; the input stays one entry and separates the turns
+        old = self._claude("<!-- speak: Old answer. -->")
+        payload = {"type": "user", "message": {"role": "user", "content": "One\U00002028Two"}}
+        without = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "AskUserQuestion", "input": {}}]}}
+        self.assertTrue(self._question(START, old, payload, without)
+                        .endswith("\nClaude has a question for you."))
+
+    def test_approval_speaks_an_open_marker_too(self):
+        payload = {"type": "user", "message": {"role": "user", "content": "Do it"}}
+        call = self._notice(START, payload, self._claude("<!-- speak: I am deleting now. -->"))
+        self.assertTrue(call.endswith("\nI am deleting now. Claude is waiting for your approval."),
+                        call)
+
+    def test_without_conversation_mode_no_marker(self):
+        call = self._question({"type": "user", "message": {"content": "Hello"}},
+                              self._claude("<!-- speak: Question? -->"))
+        self.assertEqual(call, "")
 
     def test_mcp_form_speaks_input(self):
         self.assertTrue(self._notice(self._command(), kind="elicitation_dialog")
@@ -467,6 +600,154 @@ class Hook(unittest.TestCase):
         # on would count, and with its device choice the job would go out via ssh
         self.assertEqual(run.returncode, 0)
         self.assertIn("speak.sh missing", run.stderr)
+
+
+class FileWithoutMlx(unittest.TestCase):
+    """file: fetch the sound via a fake ssh, store it as a file, print the path. A fake ffmpeg
+    in PATH replaces the real one, otherwise the test would find the one from Homebrew."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="file"))
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.log_file, self.payload = self.tmp / "ssh.txt", self.tmp / "stdin.txt"
+        self._script("ssh", 'printf "%s\\n" "$*" >> "$LOG_FILE"\n'
+                            'case "$*" in *--deliver*) cat > "$PAYLOAD"; printf PCMPCM;; esac\n')
+        self._script("ffmpeg", 'for a; do target="$a"; done; printf MP3 > "$target"\n')
+        self._script("python3", f'exec "{sys.executable}" "$@"\n')
+        self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.tmp),
+                    "XDG_CACHE_HOME": str(self.tmp / "cache"),
+                    "XDG_CONFIG_HOME": str(self.tmp / "config"),
+                    "XDG_RUNTIME_DIR": str(self.tmp / "run"), "SPEAK_REMOTE": "mac",
+                    "LOG_FILE": str(self.log_file), "PAYLOAD": str(self.payload)}
+        self.dir = (self.tmp / "Library" / "Caches" / "voicemill" / "files"
+                    if sys.platform == "darwin"
+                    else self.tmp / "cache" / "voicemill" / "files")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _script(self, name: str, body: str) -> None:
+        file = self.bin / name
+        file.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        file.chmod(0o755)
+
+    def _run(self, *arguments: str, env: dict | None = None,
+             command: list[str] | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(command or [sys.executable, str(SCRIPT), "file", *arguments],
+                              text=True, capture_output=True, timeout=20,
+                              env={**self.env, **(env or {})})
+
+    def test_mp3_with_sound_from_the_mac(self):
+        run = self._run("-v", "lecturer", "Hello, I am done.")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        path = Path(run.stdout.strip())
+        self.assertEqual((path.parent, path.suffix), (self.dir, ".mp3"))
+        self.assertEqual(path.read_bytes(), b"MP3")
+        self.assertEqual(self.payload.read_text(encoding="utf-8"), "Hello, I am done.")
+        call = self.log_file.read_text(encoding="utf-8")
+        for part in ("-v lecturer", "-t 1.1", "--louder 8", "--deliver -"):
+            self.assertIn(part, call)
+
+    def test_without_ffmpeg_a_wav(self):
+        import wave
+        self._script("ffmpeg", 'for a; do target="$a"; done; printf half > "$target"; exit 1\n')
+        run = self._run("Hello.")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        path = Path(run.stdout.strip())
+        self.assertEqual(path.suffix, ".wav")
+        with wave.open(str(path)) as w:
+            self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()),
+                             (1, 2, 24000))
+            self.assertEqual(w.readframes(10), b"PCMPCM")
+        # No half MP3 stays behind
+        self.assertEqual([p.suffix for p in self.dir.iterdir()], [".wav"])
+
+    def test_mac_unreachable_one_sentence_and_exit_1(self):
+        self._script("ssh", 'echo "ssh: connect to host mac port 22: Connection refused" >&2; '
+                            "exit 255\n")
+        run = self._run("Hello.")
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(run.stdout, "")
+        self.assertIn("No sound from the Mac mac: ssh: connect to host mac port 22: "
+                      "Connection refused", run.stderr)
+        self.assertFalse(self.dir.exists() and any(self.dir.iterdir()))
+
+    def test_without_mac_one_sentence_and_exit_1(self):
+        env = {k: v for k, v in self.env.items() if k != "SPEAK_REMOTE"}
+        run = subprocess.run([sys.executable, str(SCRIPT), "file", "Hello."], text=True,
+                             capture_output=True, timeout=20, env=env)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("No Mac to compute", run.stderr)
+        self.assertFalse(self.log_file.exists())
+
+    def test_mac_from_the_stop_hook_prefix(self):
+        # Claude calls file via Bash, where the prefix before the hook command is missing
+        settings = self.tmp / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{
+            "type": "command",
+            "command": "SPEAK_REMOTE=computer python3 x/claude_speak.py stop"}]}]}}),
+            encoding="utf-8")
+        env = {k: v for k, v in self.env.items() if k != "SPEAK_REMOTE"}
+        run = subprocess.run([sys.executable, str(SCRIPT), "file", "Hello."], text=True,
+                             capture_output=True, timeout=20, env=env)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("computer", self.log_file.read_text(encoding="utf-8"))
+
+    def test_prefix_before_settings_env_as_in_the_hook(self):
+        # Claude Code also sets env from settings.json in the shell; the prefix comes before
+        # it, a real environment variable with a different value before both
+        settings = self.tmp / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"env": {"SPEAK_REMOTE": "fromenv"}, "hooks": {
+            "Stop": [{"hooks": [{"type": "command", "command":
+                                 "SPEAK_REMOTE=prefix python3 x/claude_speak.py stop"}]}]}}),
+            encoding="utf-8")
+        self.assertEqual(self._run("Hello.", env={"SPEAK_REMOTE": "fromenv"}).returncode, 0)
+        self.assertIn("prefix", self.log_file.read_text(encoding="utf-8"))
+        self.log_file.unlink()
+        self.assertEqual(self._run("Hello.", env={"SPEAK_REMOTE": "real"}).returncode, 0)
+        call = self.log_file.read_text(encoding="utf-8")
+        self.assertIn("real", call)
+        self.assertNotIn("prefix", call)
+
+    def test_text_from_stdin_and_empty_text(self):
+        run = subprocess.run([sys.executable, str(SCRIPT), "file", "-"], input="From stdin.",
+                             text=True, capture_output=True, timeout=20, env=self.env)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.payload.read_text(encoding="utf-8"), "From stdin.")
+        run = self._run("   ")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("No text", run.stderr)
+
+    def test_old_files_disappear(self):
+        self.dir.mkdir(parents=True)
+        old = self.dir / "speak-old.mp3"
+        old.write_bytes(b"x")
+        os.utime(old, (1, 1))
+        foreign = self.dir / "other.mp3"
+        foreign.write_bytes(b"x")
+        os.utime(foreign, (1, 1))
+        self.assertEqual(self._run("Hello.").returncode, 0)
+        self.assertFalse(old.exists())
+        self.assertTrue(foreign.exists())
+
+    def test_speak_sh_without_environment_forwards(self):
+        # This is how speak.md calls file mode on every device; without .venv speak.sh
+        # jumps to file
+        copy = self.tmp / "repo"
+        copy.mkdir()
+        shutil.copy(SCRIPT.parent.parent.parent / "speak.sh", copy / "speak.sh")
+        (copy / "integrations").symlink_to(SCRIPT.parent.parent)
+        run = self._run(command=["/bin/bash", str(copy / "speak.sh"), "--file", "-v",
+                                 "marketing", "-t", "1.1", "--louder", "8", "Hello."])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(Path(run.stdout.strip()).suffix, ".mp3")
+        # Without --file the notice about the missing environment stays
+        run = self._run(command=["/bin/bash", str(copy / "speak.sh"), "Hello."])
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("Environment missing", run.stderr)
 
 
 class RemoteMode(unittest.TestCase):
@@ -1586,6 +1867,34 @@ class Check(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("Notice: SPEAK_OFF=1: all hooks do nothing", out)
         self.assertNotIn("Variable  SPEAK_OFF=1\n", out)  # only once, as a notice
+
+    def test_voices_per_project(self):
+        # Without remote mode this clone computes, and its voices/ count
+        vm = self.tmp / "vm"
+        (vm / "voices").mkdir(parents=True)
+        for name in ("lecturer", "marketing"):
+            (vm / "voices" / f"{name}.wav").write_bytes(b"")
+        (vm / "speak.sh").write_text('echo \'{"ok": true, "state": "ready"}\'\n',
+                                     encoding="utf-8")
+        script = "python3 $HOME/vm/integrations/claude-code/claude_speak.py"
+        self._settings({"Stop": self._hook(f"{script} stop"),
+                        "UserPromptSubmit": self._hook(f"{script} prompt")})
+        local = {"VOICEMILL_DIR": str(vm)}
+        rc, out = self._check(SPEAK_VOICES="notes=lecturer", **local)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Variable  SPEAK_VOICES=notes=lecturer", out)
+        self.assertNotIn("Voice ", out)
+        rc, out = self._check(SPEAK_VOICES="notes=lectrer broken", **local)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR: SPEAK_VOICES: broken is not a pair project=voice", out)
+        self.assertIn("ERROR: SPEAK_VOICES: there is no lectrer for notes (lecturer, "
+                      "marketing)", out)
+        # In remote mode the voices lie on the Mac; only the form is checked here
+        self._default()
+        rc, out = self._check(SPEAK_VOICES="notes=own broken", **local)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR: SPEAK_VOICES: broken is not a pair project=voice", out)
+        self.assertNotIn("own for notes", out)
 
     def test_sleeping_device_is_a_notice(self):
         self._default("office asleep")

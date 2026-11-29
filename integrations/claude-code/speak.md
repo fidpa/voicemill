@@ -29,7 +29,9 @@ For the rest of this session, until `/speak` or `/speak off`, the following appl
    Find `<REPO>` once per session. This file lies in the repo under
    `integrations/claude-code/speak.md` and is usually linked in:
    `readlink -f .claude/commands/speak.md || readlink -f ~/.claude/commands/speak.md`
-   gives the target, `<REPO>` is the part before it. The command prints the path of an MP3.
+   gives the target, `<REPO>` is the part before it. The command prints the path of an MP3,
+   or of a WAV if ffmpeg is missing. On a device without MLX it fetches the sound from the Mac
+   that computes.
 3. Write the answer and, as the last line and alone on that line, embed the file:
    `![Spoken version](<path>)`.
 
@@ -38,7 +40,8 @@ If the call fails, write the answer without the file and name the error in one s
 "Service not reachable" usually means: the service was not running, and a start from a sandbox
 fails because Metal is missing there. Then say that a call of `speak.sh` in the terminal or an
 answer with `/speak` (sound) starts it; after that it stays for 20 minutes, unless
-`SPEECH_SERVICE_IDLE` sets something else.
+`SPEECH_SERVICE_IDLE` sets something else. "No sound from the Mac" or "No Mac to compute"
+means: on this device without MLX the Mac is not reachable or not set (`SPEAK_REMOTE`).
 
 Confirm with exactly this answer, without a file:
 
@@ -113,6 +116,9 @@ next desk would say it.
 - **No `-->` in the text**, it ends the marker early.
 - **Only at the end of the finished answer.** If Claude works with tools for a longer time
   in between, interim messages get no marker.
+- **Before a question** (AskUserQuestion) the marker stands at the end of the text right
+  before the call, with the question as its last sentence. The hook speaks it as soon as the
+  question appears. The answer after the question gets a marker of its own again.
 
 Confirm turning it on with exactly this answer, without further explanation:
 

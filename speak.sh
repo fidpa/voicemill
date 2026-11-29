@@ -24,7 +24,16 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly DIR
 readonly PY="${DIR}/.venv/bin/python"
 
-[[ -x "${PY}" ]] || { echo "ERROR: Environment missing, run ./setup.sh first" >&2; exit 1; }
+if [[ ! -x "${PY}" ]]; then
+    # Without an environment, say on a Linux server without MLX: --file fetches the sound from
+    # the Mac in SPEAK_REMOTE and stores the file here (claude_speak.py file). This way the
+    # call in speak.md stays the same on every device
+    for arg in "$@"; do
+        [[ "${arg}" == "--file" ]] && exec python3 "${DIR}/integrations/claude-code/claude_speak.py" file "$@"
+    done
+    echo "ERROR: Environment missing, run ./setup.sh first" >&2
+    exit 1
+fi
 # The models are public; without this Hugging Face asks for a token on every run
 export HF_HUB_VERBOSITY=error
 # Over ssh, Homebrew is missing from PATH. A service started that way would not find ffmpeg

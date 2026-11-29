@@ -15,9 +15,9 @@ language requires otherwise. Such places are listed below with a reason.
 | Field | Value |
 |---|---|
 | Repository | `fidpa/stimmwerk` |
-| Tag | `v0.16.2` |
-| Commit | `d92a5ee3e7c55b3a6afa1e65a77b93fc9854f7a7` |
-| Read from | the tag (`git show v0.16.2:<path>`), never the working tree |
+| Tag | `v0.19.0` |
+| Commit | `afdee525fa1690407d026d9db76821c50a71d6c7` |
+| Read from | the tag (`git show v0.19.0:<path>`), never the working tree |
 
 ## Port status
 
@@ -34,7 +34,7 @@ Update this table at the end of each session; a new session continues from here.
 
 ## File map
 
-Every tracked file of Stimmwerk `v0.16.2` (35 files) and its counterpart.
+Every tracked file of Stimmwerk `v0.19.0` (35 files) and its counterpart.
 
 | Stimmwerk | voicemill | How |
 |---|---|---|
@@ -83,19 +83,21 @@ voicemill and Stimmwerk share no file, directory, socket, lock or variable on on
 
 | What | Stimmwerk | voicemill |
 |---|---|---|
-| Settings file | `~/.config/hoerbuch-generator/sprechen.conf` | `~/.config/voicemill/speak.conf` |
-| Cache directory (player lock, mute switch, last audio) | `~/.cache/hoerbuch-generator/` | `~/.cache/voicemill/` |
-| Player lock | `~/.cache/hoerbuch-generator/player.lock` | `~/.cache/voicemill/player.lock` |
-| Mute switch | `~/.cache/hoerbuch-generator/stumm` | `~/.cache/voicemill/mute` |
-| Last played audio | `~/.cache/hoerbuch-generator/letzte.pcm` | `~/.cache/voicemill/last.pcm` |
-| State directory of the hooks | `$XDG_RUNTIME_DIR/hoerbuch-generator/` (else `~/.cache/…`) | `$XDG_RUNTIME_DIR/voicemill/` (else `~/.cache/voicemill/`) |
+| Settings file | `~/.config/stimmwerk/sprechen.conf` | `~/.config/voicemill/speak.conf` |
+| Cache directory (player lock, mute switch, last audio) | `~/.cache/stimmwerk/` | `~/.cache/voicemill/` |
+| Player lock | `~/.cache/stimmwerk/player.lock` | `~/.cache/voicemill/player.lock` |
+| Mute switch | `~/.cache/stimmwerk/stumm` | `~/.cache/voicemill/mute` |
+| Last played audio | `~/.cache/stimmwerk/letzte.pcm` | `~/.cache/voicemill/last.pcm` |
+| State directory of the hooks | `$XDG_RUNTIME_DIR/stimmwerk/` (else `~/.cache/…`) | `$XDG_RUNTIME_DIR/voicemill/` (else `~/.cache/voicemill/`) |
 | Mode file per session | `…/modus/<id>` | `…/mode/<id>` |
 | Playback log and lock | `…/wiedergabe.log`, `…/wiedergabe.lock` | `…/playback.log`, `…/playback.lock` |
 | Playback marker | `…/laeuft-<id>-<pid>` | `…/running-<id>-<pid>` |
-| Socket | `~/Library/Caches/hoerbuch-generator/sprechdienst.sock` | `~/Library/Caches/voicemill/speech_service.sock` |
+| Spoken marker per session | `…/gesprochen/<id>` | `…/spoken/<id>` |
+| Audio files of `file` without MLX (Linux) | `${XDG_CACHE_HOME:-~/.cache}/stimmwerk/dateien/sprechen-*` | `${XDG_CACHE_HOME:-~/.cache}/voicemill/files/speak-*` |
+| Socket | `~/Library/Caches/stimmwerk/sprechdienst.sock` | `~/Library/Caches/voicemill/speech_service.sock` |
 | Service lock | `…/sprechdienst.lock` | `…/speech_service.lock` |
-| Service log | `~/Library/Logs/hoerbuch-generator/sprechdienst.log` | `~/Library/Logs/voicemill/speech_service.log` |
-| Audio files (`--file`) | `~/Library/Caches/hoerbuch-generator/dateien/sprechen-*.mp3` | `~/Library/Caches/voicemill/files/speak-*.mp3` |
+| Service log | `~/Library/Logs/stimmwerk/sprechdienst.log` | `~/Library/Logs/voicemill/speech_service.log` |
+| Audio files (`--file`) | `~/Library/Caches/stimmwerk/dateien/sprechen-*.mp3` | `~/Library/Caches/voicemill/files/speak-*.mp3` |
 | Lock holder word of the service | `dienst` | `service` |
 | Command | `/sprechen [aus \| datei \| stumm \| laut]` | `/speak [off \| file \| mute \| unmute]` |
 | Speech marker | `<!-- sprechen: … -->` | `<!-- speak: … -->` |
@@ -112,6 +114,8 @@ uses them.
 | Stimmwerk | voicemill |
 |---|---|
 | `SPRECHEN_STIMME` | `SPEAK_VOICE` |
+| `SPRECHEN_STIMMEN` (voice per project) | `SPEAK_VOICES` |
+| `SPRECHEN_ANSAGE` | `SPEAK_ANNOUNCE` |
 | `SPRECHEN_TEMPO` | `SPEAK_TEMPO` |
 | `SPRECHEN_LAUTER` | `SPEAK_LOUDER` |
 | `SPRECHEN_UNTERBRECHEN` | `SPEAK_INTERRUPT` |
@@ -123,7 +127,7 @@ uses them.
 | `SPRECHEN_LEERLAUF` | `SPEAK_IDLE` |
 | `SPRECHDIENST_LEERLAUF` | `SPEECH_SERVICE_IDLE` |
 | `SPRECHDIENST_SOCKET` | `SPEECH_SERVICE_SOCKET` |
-| `HOERBUCH_GENERATOR` (repo override for tests) | `VOICEMILL_DIR` |
+| `STIMMWERK_DIR` (repo override for tests; `HOERBUCH_GENERATOR` up to v0.18.1) | `VOICEMILL_DIR` |
 | `ERWARTUNG_NEU` (rewrite expected test output) | `UPDATE_EXPECTED` |
 | `HF_HUB_VERBOSITY`, `XDG_*`, `CLAUDE_*`, `TMPDIR` | unchanged |
 
@@ -165,6 +169,8 @@ uses them.
 | `claude_sprechen.py taste-stopp` | `key-stop` |
 | `claude_sprechen.py nochmal` | `replay` |
 | `claude_sprechen.py taste-stumm` | `key-mute` |
+| `claude_sprechen.py datei TEXT` (file without MLX) | `file TEXT` |
+| `claude_sprechen.py datei -v, --stimme`, `-t, --tempo`, `--lauter`, `--datei` (hidden) | `-v, --voice`, `-t, --tempo`, `--louder`, `--file` |
 | `/sprechen` arguments `aus`, `datei`, `stumm`, `laut` | `/speak` arguments `off`, `file`, `mute`, `unmute` |
 | Mode values `an`, `aus`, `datei` | `on`, `off`, `file` |
 
@@ -348,6 +354,11 @@ become `from breath import attenuate`, messages English.
 | `LEERLAUF_DIENST` | `IDLE_SERVICE` |
 | `VERGLEICH` | `COMPARISON` |
 | `AUS_DATEI` | `FROM_FILE` |
+| `ZUG_FENSTER` | `TURN_WINDOW` |
+| `GESPROCHEN_HINWEIS` (value `hinweis`) | `SPOKEN_NOTICE` (value `notice`) |
+| `GESPROCHEN_STOP` (value `stop`) | `SPOKEN_STOP` (value `stop`) |
+| `FERN_BIN` | `REMOTE_BIN` |
+| `DATEI_ALTER` | `FILE_AGE` |
 | logger `"claude_sprechen"` | `"claude_speak"` |
 | `gesprochener_text()` | `spoken_text()` |
 | `regeln()` | `rules()` |
@@ -356,13 +367,18 @@ become `from breath import attenuate`, messages English.
 | `modus_aus_eingabe()` | `mode_from_input()` |
 | `schalter_aus_eingabe()` | `switch_from_input()` |
 | `_modus_pfad()` | `_mode_path()` |
+| `_alte_wegraeumen()` | `_clear_old()` |
 | `modus_schreiben()` | `mode_write()` |
 | `modus_lesen()` | `mode_read()` |
 | `modus()` | `mode()` |
 | `gespraechsmodus()` | `conversation_mode()` |
 | `pausiert()` | `paused()` |
 | `protokollieren()` | `log_line()` |
+| `projekt()` | `project()` |
 | `ansage()` | `announcement()` |
+| `stimmen_paare()` | `voice_pairs()` |
+| `vorhandene_stimmen()` | `available_voices()` |
+| `projekt_stimme()` | `project_voice()` |
 | `sprechen_sh()` | `speak_sh()` |
 | `aufrufen()` | `invoke()` |
 | `entfernter_befehl()` | `remote_command()` |
@@ -389,6 +405,10 @@ become `from breath import attenuate`, messages English.
 | `ausgabe_stoppen()` | `output_stop()` |
 | `taste_stopp()` | `key_stop()` |
 | `nochmal()` | `replay()` |
+| `datei_ordner()` | `file_dir()` |
+| `_aus_settings()` | `_from_settings()` |
+| `_datei_ablegen()` | `_file_store()` |
+| `datei_befehl()` | `file_command()` |
 | `stumm_seit()` | `muted_since()` |
 | `_seit()` | `_since()` |
 | `stumm_ziele()` | `mute_targets()` |
@@ -396,6 +416,12 @@ become `from breath import attenuate`, messages English.
 | `taste_stumm()` | `key_mute()` |
 | `sprechen_lassen()` | `speak_out()` |
 | `hinweis()` | `notice()` |
+| `marke_im_zug()` | `marker_in_turn()` |
+| `_gesprochen_pfad()` | `_spoken_path()` |
+| `gesprochen_merken()` | `spoken_record()` |
+| `gesprochen_vergessen()` | `spoken_forget()` |
+| `gesprochen_von()` | `spoken_by()` |
+| `offene_marke()` | `open_marker()` |
 | `konfig_pfad()` | `config_path()` |
 | `konfig_lesen()` | `config_read()` |
 | `_ohne_kommentar()` | `_strip_comment()` |
@@ -410,7 +436,9 @@ become `from breath import attenuate`, messages English.
 | `pruefen()` | `check()` |
 | `melden()` (inner) | `report()` |
 | argparse positional `ereignis` | `event` |
-| `check` report areas `Hooks`, `Datei`, `Variable`, `Version`, `Rechnen`, `Player`, `Gerät`, `Stumm`, `Ergebnis` | `Hooks`, `File`, `Variable`, `Version`, `Compute`, `Player`, `Device`, `Mute`, `Result` |
+| `check` report areas `Hooks`, `Datei`, `Variable`, `Stimme`, `Version`, `Rechnen`, `Player`, `Gerät`, `Stumm`, `Ergebnis` | `Hooks`, `File`, `Variable`, `Voice`, `Version`, `Compute`, `Player`, `Device`, `Mute`, `Result` |
+| state subdirectory `gesprochen/` | `spoken/` |
+| locals of the new functions: `paare`, `falsch`, `gleich`, `standard`, `vorhanden`, `grund`, `texte` | `pairs`, `invalid`, `equals`, `default`, `available`, `reason`, `texts` |
 | `check` levels `FEHLER:`, `Hinweis:` | `ERROR:`, `Notice:` |
 | marker file prefix `laeuft-`, key without source `ohne` | `running-`, `none` |
 | inside `LOCK_PY`/`STOP_PY`: `eltern`, `seit`, `ende()`, `wache()`, `ton`, `neu`, `aus`, `kind` | `parent`, `since`, `end()`, `watch()`, `sound`, `new`, `out`, `child` |
@@ -544,6 +572,7 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | helpers `_env()`, `_settings()`, `_hook()`, `_player()`, `_stop()`, `_start()`, `_prompt()`, `_command()`, `_log()` | unchanged |
 | helpers `_lauf()`, `_transkript()`, `_hinweis()`, `_modus()`, `_stoppwort()`, `_stumm()`, `_ton()`, `_ablauf()`, `_laufend()`, `_pruefen()`, `_standard()` | `_run()`, `_transcript()`, `_notice()`, `_mode()`, `_stop_word()`, `_mute()`, `_sound()`, `_sequence()`, `_running()`, `_check()`, `_default()` |
 | helpers `_warten_auf()`, `_warten_auf_start()`, `_warten_bis()`, `_abspielen_mit_grenzen()`, `_halten()`, `_belegt()`, `_im_hintergrund()`, `_auftrag()` | `_wait_for()`, `_wait_for_start()`, `_wait_until()`, `_play_with_limits()`, `_hold()`, `_locked()`, `_in_background()`, `_job()` |
+| locals of the new tests: `stimmen`, `aufruf`, `frage`, `eingabe`, `alt`, `ohne`, `ergebnis`, `lokal`, `kopie`, `rumpf`, `befehl`, `pfad`, `teil`, `fremd` | `voices`, `call`, `question`, `payload`, `old`, `without`, `result`, `local`, `copy`, `body`, `command`, `path`, `part`, `foreign` |
 | locals `attrappen`, `bedingung`, `beim_spielen`, `dienst_seite`, `ohne_modell`, `ohne_sperre`, `sprecher_attrappe`, `ssh_skript`, `hier_ok`, `marken`, `namen`, `stil`, `wortanfang`, `zwischen` | `fakes`, `condition`, `while_playing`, `service_end`, `without_model`, `without_lock`, `fake_speaker`, `ssh_script`, `here_ok`, `markers`, `names`, `style`, `word_start`, `between` |
 | class `Marke` | `Marker` |
 | `test_ohne_marke_nichts` | `test_without_marker_nothing` |
@@ -552,6 +581,7 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | class `Ansage` | `Announcement` |
 | `test_projektordner_und_geglaetteter_name` | `test_project_dir_and_smoothed_name` |
 | `test_ohne_ordner_keine_ansage` | `test_without_dir_no_announcement` |
+| `test_stimmen_paare` | `test_voice_pairs` |
 | class `Hook` | `Hook` |
 | `test_stop_spricht_den_markierten_text` | `test_stop_speaks_the_marked_text` |
 | `test_einstellungen_aus_der_umgebung` | `test_settings_from_the_environment` |
@@ -562,10 +592,22 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_stopp_und_saetze_sind_keine_stoppwoerter` | `test_stop_and_sentences_are_not_stop_words` |
 | `test_unterbrechen_wie_bis_0_6_1` | `test_interrupt_as_up_to_0_6_1` (upstream version) |
 | `test_sitzung_und_projekt_beim_sprechen` | `test_session_and_project_when_speaking` |
+| helper `_projekt()` | `_project()` |
+| `test_eigene_stimme_je_projekt_mit_ansage` | `test_own_voice_per_project_with_announcement` |
+| `test_ansage_abschaltbar` | `test_announcement_can_be_turned_off` |
+| `test_unbekannte_stimme_spricht_mit_der_vorgabe` | `test_unknown_voice_speaks_with_the_default` |
+| `test_fernbetrieb_prueft_die_stimme_nicht_hier` | `test_remote_mode_does_not_check_the_voice_here` |
 | `test_falsches_ereignis_sperrt_keine_eingabe` | `test_wrong_event_blocks_no_input` |
 | `test_kaputte_eingabe_bricht_nicht_ab` | `test_broken_input_does_not_abort` |
 | `test_freigabe_spricht_festen_satz` | `test_approval_speaks_a_fixed_sentence` |
 | `test_rueckfrage_von_claude` | `test_question_from_claude` |
+| helpers `_claude()`, `_rueckfrage()`, `_stop()` (in `Hook`) | `_claude()`, `_question()`, `_stop()` |
+| `test_rueckfrage_spricht_zuerst_die_marke_davor` | `test_question_speaks_the_marker_before_it_first` |
+| `test_marke_aus_einem_frueheren_zug_zaehlt_nicht` | `test_marker_from_an_earlier_turn_does_not_count` |
+| `test_gleiche_marke_im_naechsten_zug_klingt_wieder` | `test_same_marker_in_the_next_turn_sounds_again` |
+| `test_zeilentrenner_im_text_hebt_die_grenze_nicht_auf` | `test_line_separator_in_the_text_keeps_the_boundary` |
+| `test_freigabe_spricht_eine_offene_marke_ebenso` | `test_approval_speaks_an_open_marker_too` |
+| `test_ohne_gespraechsmodus_keine_marke` | `test_without_conversation_mode_no_marker` |
 | `test_mcp_formular_spricht_eingabe` | `test_mcp_form_speaks_input` |
 | `test_aus_und_datei_bleiben_stumm` | `test_off_and_file_stay_silent` |
 | `test_der_letzte_aufruf_zaehlt` | `test_the_last_call_counts` |
@@ -594,6 +636,17 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_kein_ersatzsatz_ausserhalb_des_gespraechsmodus` | `test_no_fallback_outside_conversation_mode` |
 | `test_ersatzsatz_ohne_schreibrecht_fuer_das_protokoll` | `test_fallback_without_write_access_to_the_log` |
 | `test_fehlender_generator_bricht_nicht_ab` | `test_missing_voicemill_does_not_abort` |
+| class `DateiOhneMlx` | `FileWithoutMlx` |
+| helpers `_skript()`, `_lauf()` (in `DateiOhneMlx`), env `PROTOKOLL`, `EINGABE` | `_script()`, `_run()`, env `LOG_FILE`, `PAYLOAD` |
+| `test_mp3_mit_ton_vom_mac` | `test_mp3_with_sound_from_the_mac` |
+| `test_ohne_ffmpeg_eine_wav` | `test_without_ffmpeg_a_wav` |
+| `test_mac_nicht_erreichbar_ein_satz_und_exit_1` | `test_mac_unreachable_one_sentence_and_exit_1` |
+| `test_ohne_mac_ein_satz_und_exit_1` | `test_without_mac_one_sentence_and_exit_1` |
+| `test_mac_aus_dem_praefix_des_stop_hooks` | `test_mac_from_the_stop_hook_prefix` |
+| `test_praefix_vor_env_aus_settings_wie_im_hook` | `test_prefix_before_settings_env_as_in_the_hook` |
+| `test_text_von_stdin_und_leerer_text` | `test_text_from_stdin_and_empty_text` |
+| `test_alte_dateien_verschwinden` | `test_old_files_disappear` |
+| `test_sprechen_sh_ohne_umgebung_leitet_weiter` | `test_speak_sh_without_environment_forwards` |
 | class `Fernbetrieb` | `RemoteMode` |
 | `test_stop_rechnet_entfernt_und_spielt_hier` | `test_stop_computes_remotely_and_plays_here` |
 | `test_prompt_beendet_nur_die_eigene_wiedergabe_und_stoppt_dort` | `test_prompt_ends_only_the_own_playback_and_stops_there` |
@@ -659,6 +712,7 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | class `Pruefen` | `Check` |
 | `test_alles_da` | `test_all_present` |
 | `test_sprechen_aus_ist_ein_hinweis` | `test_speak_off_is_a_notice` |
+| `test_stimmen_je_projekt` (directory `hg`) | `test_voices_per_project` (directory `vm`) |
 | `test_schlafendes_geraet_ist_ein_hinweis` | `test_sleeping_device_is_a_notice` |
 | `test_stumm_ist_ein_hinweis` | `test_mute_is_a_notice` |
 | `test_antwortet_kein_geraet_ist_es_ein_problem` | `test_if_no_device_answers_it_is_a_problem` |
@@ -775,10 +829,16 @@ word; where a German word has two meanings, both are listed with their context.
 | | | | zustand | state |
 | | | | zweiter | second |
 | von, bis (parameters of `rules()`) | start, until | | | |
+| falsch (not a pair, in `voice_pairs()`) | invalid | | projekt | project |
+| frage, rueckfrage | question | | rumpf | body |
+| grund | reason | | standard | default |
+| kopie | copy | | texte | texts |
+| lokal | local | | vorhanden | available |
+| paare | pairs | | zug | turn |
 
 ## Rewritten, not translated
 
-Places in Stimmwerk `v0.16.2` that depend on German and get English replacements instead of a
+Places in Stimmwerk `v0.19.0` that depend on German and get English replacements instead of a
 translation. Line numbers refer to the upstream file at the tag.
 
 | Upstream place | What it does | English replacement |
@@ -819,18 +879,18 @@ translation. Line numbers refer to the upstream file at the tag.
 | `hoerfassung.py:754-774` `_drop_english_quotes()` | besides dropping quotes it capitalizes every sentence start | the capitalization stays as `_sentence_case()`; the dropping is gone |
 | `werkzeuge/qwen.py:119` | `lang_code="german"` | `lang_code="english"` |
 | `werkzeuge/sprechdienst.py:227` sentence split | no split after `digit.` (German ordinals: `am 26. November`) | no split after common English abbreviations (`Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `No.`, `vs.`, `e.g.`, `i.e.`); English ordinals have no period |
-| `integrationen/claude-code/claude_sprechen.py:98-113` | headings and preambles quoted from `sprechen.md` | the English headings of `speak.md` |
-| `claude_sprechen.py:121-130` `HINWEISE`, `RUECKFRAGE`, `ERSATZ` | spoken notices | `Claude is waiting for your approval.`, `Claude is waiting for your input.`, `Claude has a question for you.`, `Done, the answer is in the text.` |
-| `claude_sprechen.py:157` `STOPPWORTE` | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
-| `claude_sprechen.py:513` `ansage()` | `Aus <Projekt>.` | `From <Project>.` |
-| `claude_sprechen.py:1038-1044`, `:1533` | replies of the mute switch and stop word | English sentences |
-| `claude_sprechen.py:1416` | `Hinweis`/`Hinweise` plural | `notice`/`notices` |
-| `claude_sprechen.py:979` `_seit()` | mute time as `%d.%m. %H:%M` (German date order, no year) | `%Y-%m-%d %H:%M` (ISO, unambiguous in English) |
-| `integrationen/claude-code/sprechen.md:57-116` | rules for spoken German (`Du-Ansprache`, numbers as spoken German, `Täg`) | rules for spoken English; the rule "write by ear where the voice reads German" is dropped |
+| `integrationen/claude-code/claude_sprechen.py:106-121` | headings and preambles quoted from `sprechen.md` | the English headings of `speak.md` |
+| `claude_sprechen.py:130-146` `HINWEISE`, `RUECKFRAGE`, `ERSATZ` | spoken notices | `Claude is waiting for your approval.`, `Claude is waiting for your input.`, `Claude has a question for you.`, `Done, the answer is in the text.` |
+| `claude_sprechen.py:173` `STOPPWORTE` | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
+| `claude_sprechen.py:544` `ansage()` | `Aus <Projekt>.` | `From <Project>.` |
+| `claude_sprechen.py:1227-1233`, `:1829` | replies of the mute switch and stop word | English sentences |
+| `claude_sprechen.py:1706` | `Hinweis`/`Hinweise` plural | `notice`/`notices` |
+| `claude_sprechen.py:1168` `_seit()` | mute time as `%d.%m. %H:%M` (German date order, no year) | `%Y-%m-%d %H:%M` (ISO, unambiguous in English) |
+| `integrationen/claude-code/sprechen.md:60-123` | rules for spoken German (`Du-Ansprache`, numbers as spoken German, `Täg`) | rules for spoken English; the rule "write by ear where the voice reads German" is dropped |
 | `stimmen/*.txt` | German reference texts | English reference texts (Phase 4) |
 | `tests/beispiel_pdf.py` | German sample script | English sample script with the English cases |
 | `tests/erwartet/*.txt` | expected German output | regenerated from the English sample |
-| tests asserting German strings (`test_claude_code.py`, `test_sprechdienst.py`) | `Aus Notizen.`, `Fertig, …`, stop words, `Gesprächsmodus: stumm hier …`, check output | English strings from the replacements above |
+| tests asserting German strings (`test_claude_code.py`, `test_sprechdienst.py`) | `Aus Notizen.`, `Fertig, …`, stop words, `Gesprächsmodus: stumm hier …`, check output, markers before a question (`Version null Komma fünfzehn ist draußen.`), messages of `datei` (`Kein Mac zum Rechnen`, `Kein Ton vom Mac`) | English strings from the replacements above (`Version zero point fifteen is out.`, `No Mac to compute`, `No sound from the Mac`) |
 | all scripts and docs | German messages, help texts, comments | English |
 
 Language-neutral (ported by glossary only): `.github/workflows/*.yml`, `.gitignore`, `LICENSE`,
@@ -847,16 +907,16 @@ Language-neutral (ported by glossary only): `.github/workflows/*.yml`, `.gitigno
 | Gender forms (`Kund*innen`) | dropped | German only |
 | Case endings of ordinals and `sog.` | dropped | German only |
 | Dropping English quotes in German text | dropped | German only |
-| `sprechen.md` rule "Nach Gehör schreiben" (`Täg`, `Mätter-Most`) | dropped | the English voice reads English words as English |
+| `sprechen.md` rule "Nach Gehör schreiben" (`Täg`, `Mätter-Most`, since v0.17.1 also `Bak` and the words that sound right as written) | dropped | the English voice reads English words as English |
 | Sentence split after `digit.` | replaced by an abbreviation list | German ordinals end with a period, English ones do not; English abbreviations do |
 | OCR language of `readaloud.py` | `eng` | English text |
 | Character classes with `äöüß` and `ÄÖÜ„` in `pdf_to_text.py` (hyphenation in running text and URLs, Word sub-items after `o`) | kept | language-neutral layout code; they keep names such as `Gödel` intact and change nothing for English text |
 | Tool versions in the file headers | `readaloud.py` starts at 1.0.0 (based on `hoerfassung.py` 1.3.0); `pdf_to_text.py` keeps 1.3.0 | `readaloud.py` is rewritten, `pdf_to_text.py` is the same code |
 | Measurements in README and code comments | German measurements are marked as measured on German text until repeated in English | the numbers were taken with German voices and texts |
-| Former name note (`hoerbuch-generator`) | dropped | voicemill never had another name |
+| Former name note (`hoerbuch-generator`) and the move of the directories to `stimmwerk` (v0.19.0) | dropped | voicemill never had another name; its directories were always called `voicemill` |
+| Example directory in `test_project_dir_and_smoothed_name` | `voice-mill` | upstream replaced `hoerbuch-generator` with `cc-telegram-bot` in v0.19.0 only to drop the former name |
 | `/release` language rule | English artifacts | Stimmwerk's exception is German; voicemill follows the workbench default |
 | `.claude/commands/sync-upstream.md` | voicemill only | the sync procedure; it has no upstream counterpart |
-| README opening (first paragraph, "Why voicemill exists", first feature) | leads with conversation mode for Claude Code, audiobooks second; "Alternatives" also lists voice hooks for Claude Code | the main purpose of the port and how it is found on GitHub (operator, 2026-11-28); Stimmwerk leads with audiobooks |
 | Coexistence note in the README | voicemill only | both projects on one device would play over each other and each hold a model in memory |
 
 ## Voices
@@ -886,3 +946,4 @@ One line per run: date, Stimmwerk tag from and to, voicemill version.
 | Date | Stimmwerk from | Stimmwerk to | voicemill |
 |---|---|---|---|
 | 2026-11-28 | (none) | v0.16.2 | 0.1.0 |
+| 2026-11-29 | v0.16.2 | v0.19.0 | 0.2.0 |

@@ -17,6 +17,7 @@ Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this
     python3 integrations/claude-code/claude_speak.py key-stop  end what is playing here
     python3 integrations/claude-code/claude_speak.py replay    the last answer here once more
     python3 integrations/claude-code/claude_speak.py key-mute  mute or unmute all devices
+    python3 integrations/claude-code/claude_speak.py file TEXT file without MLX, sound from the Mac
 
 What the hooks do, when they stay silent and how remote mode and device choice work
 together is in README.md next to this file; here only what is needed to read the code:
@@ -26,6 +27,9 @@ together is in README.md next to this file; here only what is needed to read the
   the session, after a fork from the transcript. Without the file the transcript counts.
 - Stop in mode on without a speech marker speaks FALLBACK and writes a line to
   playback.log, unless the session only pauses (paused).
+- Notification speaks, before its sentence, the marker that Claude wrote before a question
+  (open_marker); what a hook has spoken is recorded per session under spoken/ until the
+  prompt hook sees a new input.
 - Stop and prompt hook pass the session_id as --source, a stop hits the own session. A
   stop word without own output hits what is playing right now (output_stop).
 - With SPEAK_REMOTE or SPEAK_DEVICES the playback runs in a background process (play), so
@@ -44,6 +48,10 @@ Settings via environment variables or per device in ~/.config/voicemill/speak.co
 (XDG_CONFIG_HOME, one line NAME=VALUE per variable, except SPEAK_OFF); the environment
 comes before the file (config_apply):
     SPEAK_VOICE      voice from voices/ (default: marketing, a calm conversational tone)
+    SPEAK_VOICES     a voice per project, pairs project=voice separated by spaces
+                     ("voicemill=lecturer notes=narrator"); project is the directory name as
+                     in the announcement, without a pair SPEAK_VOICE applies (project_voice)
+    SPEAK_ANNOUNCE   0: no "From <Project>." when the session changes (default: announcement on)
     SPEAK_TEMPO      speaking tempo 0.5 to 2.0 (default: 1.1)
     SPEAK_LOUDER     gain in dB, 0 to 15 (default: 8). The voices are at about
                      -21 LUFS; 8 dB with limiter bring them to about -14 LUFS, as loud as
@@ -115,7 +123,8 @@ PREAMBLE_FILE = ("The conversation mode of this session is set to file (/speak f
 SPEAK_INPUT = re.compile(r"\s*/speak(?:\s+(.*))?\Z", re.DOTALL)
 # /speak mute and unmute: mute switch for all sessions, the prompt hook handles them
 SWITCHES = ("mute", "unmute")
-MODE_KEEP = 30 * 24 * 3600  # seconds; the next write clears away older mode files
+# Seconds; the next write there clears away older files under mode/ and spoken/
+MODE_KEEP = 30 * 24 * 3600
 # Notification: one fixed sentence per type. idle_prompt is missing on purpose: it comes about
 # 60 s after every answer that the stop hook has just spoken
 NOTICES = {
@@ -126,6 +135,13 @@ NOTICES = {
 # A question from Claude arrives in interfaces based on the Agent SDK as permission_prompt with
 # "Claude needs your permission to use AskUserQuestion" (measured on 2026-11-27 in T3 Code)
 QUESTION = "Claude has a question for you."
+# Before a question or an approval the answer with its marker is often already in the text, but
+# the turn only ends afterwards. The notification hook therefore speaks it before its sentence
+# (open_marker) and records what it spoke, so that the stop hook does not repeat it. The end of
+# the transcript is read; an answer with its tool calls since the last input fits into it
+TURN_WINDOW = 2 * 1024 * 1024  # bytes
+SPOKEN_NOTICE = "notice"
+SPOKEN_STOP = "stop"
 # Stop in conversation mode without a speech marker; otherwise it would stay open whether
 # Claude is still working
 FALLBACK = "Done, the answer is in the text."
@@ -185,7 +201,10 @@ IDLE = (
     "--object-path /org/gnome/Mutter/IdleMonitor/Core "
     "--method org.gnome.Mutter.IdleMonitor.GetIdletime | awk '{print int($2/1000)}'; fi")
 # Player on another device; over ssh Homebrew is missing from PATH
-REMOTE_PATH = 'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; '
+REMOTE_BIN = ":/opt/homebrew/bin:/usr/local/bin"
+REMOTE_PATH = f'PATH="$PATH{REMOTE_BIN}"; '
+# File mode without MLX (file): age limit of the files as FILE_AGE in the service
+FILE_AGE = 7 * 24 * 3600  # seconds
 PLAYER_CHOICE = (
     "if command -v paplay >/dev/null 2>&1; then "
     "exec paplay --raw --rate=24000 --channels=1 --format=s16le; "
@@ -348,7 +367,8 @@ HOOKS = {"Stop": "stop", "UserPromptSubmit": "prompt", "SessionStart": "start",
 HOOKS_REQUIRED = ("Stop", "UserPromptSubmit")
 # What may stand in the settings file per device (config_path); SPEAK_OFF not, it applies
 # to a service, not to the device
-CONFIG_NAMES = ("SPEAK_VOICE", "SPEAK_TEMPO", "SPEAK_LOUDER", "SPEAK_INTERRUPT",
+CONFIG_NAMES = ("SPEAK_VOICE", "SPEAK_VOICES", "SPEAK_ANNOUNCE", "SPEAK_TEMPO",
+                "SPEAK_LOUDER", "SPEAK_INTERRUPT",
                 "SPEAK_REMOTE", "SPEAK_REMOTE_REPO", "SPEAK_PLAYER",
                 "SPEAK_DEVICES", "SPEAK_IDLE", "SPEECH_SERVICE_IDLE")
 # Applies to the speech service, not to the hooks: it reads the file itself (speech_service.py,
@@ -360,7 +380,8 @@ COMPARISON = (
     (("SPEAK_REMOTE", "SPEAK_REMOTE_REPO"), ("Stop", "UserPromptSubmit", "Notification"),
      True),
     (("SPEAK_DEVICES", "SPEAK_IDLE"), ("Stop", "Notification"), True),
-    (("SPEAK_VOICE", "SPEAK_TEMPO", "SPEAK_LOUDER"), ("Stop", "Notification"), False),
+    (("SPEAK_VOICE", "SPEAK_VOICES", "SPEAK_ANNOUNCE", "SPEAK_TEMPO",
+      "SPEAK_LOUDER"), ("Stop", "Notification"), False),
 )
 
 log = logging.getLogger("claude_speak")
@@ -416,18 +437,24 @@ def _mode_path(session: str) -> Path:
     return state_dir() / "mode" / _ident(session)
 
 
-def mode_write(session: str, value: str) -> None:
-    """Records the mode of the session in a file; compaction keeps the session_id, and the
-    SessionStart hook finds it again afterwards."""
-    target = _mode_path(session)
-    target.parent.mkdir(parents=True, exist_ok=True)
+def _clear_old(dir: Path) -> None:
+    """Files per session that are older than MODE_KEEP; otherwise one file per session would
+    pile up under ~/.cache."""
     limit = time.time() - MODE_KEEP
-    for old in target.parent.iterdir():
+    for old in dir.iterdir():
         try:
             if old.stat().st_mtime < limit:
                 old.unlink()
         except OSError:
             pass  # a second session is clearing away the same file right now
+
+
+def mode_write(session: str, value: str) -> None:
+    """Records the mode of the session in a file; compaction keeps the session_id, and the
+    SessionStart hook finds it again afterwards."""
+    target = _mode_path(session)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _clear_old(target.parent)
     new = target.with_name(f"{target.name}.{os.getpid()}")
     new.write_text(value + "\n", encoding="utf-8")
     os.replace(new, target)
@@ -507,13 +534,58 @@ def log_line(message: str) -> None:
         log.error("playback.log not writable: %s", e)
 
 
-def announcement(payload: dict) -> str:
-    """"From <Project>." for the speech service, which speaks it only when the session changes.
-    Project is the last part of CLAUDE_PROJECT_DIR, which Claude Code sets for the hooks;
-    the cwd of the input can be a subdirectory after a cd."""
+def project(payload: dict) -> str:
+    """Directory name of the project: the last part of CLAUDE_PROJECT_DIR, which Claude Code
+    sets for the hooks; the cwd of the input can be a subdirectory after a cd."""
     dir = os.environ.get("CLAUDE_PROJECT_DIR") or str(payload.get("cwd") or "")
-    name = re.sub(r"[-_.]+", " ", Path(dir).name).strip() if dir else ""
+    return Path(dir).name if dir else ""
+
+
+def announcement(payload: dict) -> str:
+    """"From <Project>." for the speech service, which speaks it only when the session changes."""
+    name = re.sub(r"[-_.]+", " ", project(payload)).strip()
     return f"From {name[:1].upper()}{name[1:]}." if name else ""
+
+
+def voice_pairs(value: str) -> tuple[dict[str, str], list[str]]:
+    """SPEAK_VOICES as project (lower case) to voice, plus the parts that are not a pair
+    project=voice."""
+    pairs: dict[str, str] = {}
+    invalid = []
+    for part in value.split():
+        name, equals, voice = part.partition("=")
+        if name and equals and voice:
+            pairs[name.casefold()] = voice
+        else:
+            invalid.append(part)
+    return pairs, invalid
+
+
+def available_voices() -> set[str]:
+    """Names of the voices in voices/ of this clone; empty if the directory is missing. Empty
+    in remote mode as well: then the Mac from SPEAK_REMOTE computes with its own voices/, and
+    a voice that lies only there would otherwise fall back to SPEAK_VOICE here."""
+    if os.environ.get("SPEAK_REMOTE"):
+        return set()
+    dir = speak_sh().parent / "voices"
+    try:
+        return {p.stem for p in dir.glob("*.wav")}
+    except OSError:
+        return set()
+
+
+def project_voice(payload: dict) -> str:
+    """Voice for the project of the session from SPEAK_VOICES, otherwise SPEAK_VOICE. The
+    service would reject a voice that does not exist in voices/, and the answer would stay
+    silent; then SPEAK_VOICE applies as well."""
+    default = os.environ.get("SPEAK_VOICE", VOICE)
+    pairs, _ = voice_pairs(os.environ.get("SPEAK_VOICES", ""))
+    voice = pairs.get(project(payload).casefold(), default)
+    available = available_voices()
+    if voice != default and available and voice not in available:
+        log.error("SPEAK_VOICES: there is no voice %s, %s speaks", voice, default)
+        return default
+    return voice
 
 
 def speak_sh() -> Path:
@@ -963,6 +1035,123 @@ def replay() -> int:
     return 0
 
 
+# --- File mode on a device without MLX ----------------------------------------------------
+
+def file_dir() -> Path:
+    """Location as FILE_DIR in the service (speech_service.py); on Linux in the cache following XDG."""
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "voicemill" / "files"
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "voicemill" / "files"
+
+
+def _from_settings() -> None:
+    """Variables from settings.json into the environment: env, then the prefix before the stop
+    hook. Claude calls file via Bash, and the prefix is missing there. As in the hook it comes
+    before the settings file, but not before a real environment variable. Claude Code also
+    sets env from settings.json in the shell; a value equal to env therefore does not count
+    as real, and the prefix comes before it as in the hook."""
+    try:
+        data = json.loads(settings_path().read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        environment, _, prefixes = hooks_read(data)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return
+    for name, value in {**environment, **prefixes.get("Stop", {})}.items():
+        if (name not in os.environ or name in FROM_FILE
+                or os.environ[name] == environment.get(name)):
+            try:
+                os.environ[name] = value
+            except ValueError:
+                log.error("settings.json: %s contains a null character", name)
+
+
+def _file_store(pcm: bytes) -> Path:
+    """PCM as MP3 in file_dir(), without ffmpeg as WAV; files older than FILE_AGE disappear
+    in the process, as in the service."""
+    dir = file_dir()
+    dir.mkdir(parents=True, exist_ok=True)
+    limit = time.time() - FILE_AGE
+    for old in dir.glob("speak-*"):
+        try:
+            if old.stat().st_mtime < limit:
+                old.unlink(missing_ok=True)
+        except OSError:
+            pass  # a second call was faster; an old file does not hold up the new one
+    target = dir / f"speak-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.mp3"
+    ffmpeg = shutil.which("ffmpeg", path=os.environ.get("PATH", "") + REMOTE_BIN)
+    if ffmpeg:
+        try:
+            subprocess.run([ffmpeg, "-v", "error", "-f", "s16le", "-ar", "24000", "-ac", "1",
+                            "-i", "pipe:0", "-b:a", "64k", "-y", str(target)],
+                           input=pcm, capture_output=True, check=True, timeout=60)
+            return target
+        except (OSError, subprocess.SubprocessError) as e:
+            log.warning("No MP3 (%s), storing WAV", e)
+            target.unlink(missing_ok=True)  # an aborted ffmpeg leaves half an MP3 behind
+    target = target.with_suffix(".wav")
+    import wave
+    with wave.open(str(target), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(24000)
+        w.writeframes(pcm)
+    return target
+
+
+def file_command(arguments: list[str]) -> int:
+    """For /speak file on a device without MLX: fetch the sound from the Mac in SPEAK_REMOTE
+    (speak.sh --deliver, as in remote mode), store it here as a file and print the path. Not a
+    hook but a command that Claude reads: errors as one sentence on stderr, exit 1. speak.sh
+    calls it with --file when there is no environment there."""
+    _from_settings()
+    parser = argparse.ArgumentParser(prog="claude_speak.py file",
+                                     description="Store the spoken version as a file")
+    parser.add_argument("-v", "--voice", default=os.environ.get("SPEAK_VOICE", VOICE))
+    parser.add_argument("-t", "--tempo", default=os.environ.get("SPEAK_TEMPO", TEMPO))
+    parser.add_argument("--louder", default=os.environ.get("SPEAK_LOUDER", LOUDER))
+    parser.add_argument("--file", action="store_true", help=argparse.SUPPRESS)  # speak.sh
+    parser.add_argument("text", nargs="?", help="text, - or empty for stdin")
+    try:
+        args = parser.parse_args(arguments)
+    except SystemExit as e:
+        return 0 if e.code == 0 else 1
+    text = sys.stdin.read() if args.text in (None, "-") else args.text
+    if not text.strip():
+        log.error("No text")
+        return 1
+    target = os.environ.get("SPEAK_REMOTE", "")
+    if not target:
+        log.error("No Mac to compute: SPEAK_REMOTE is missing in the environment, in %s and "
+                  "in %s; on a Mac with Apple Silicon run ./setup.sh first",
+                  config_path(), settings_path())
+        return 1
+    deadline = LIMIT_BASE + LIMIT_PER_CHAR * len(text)
+    try:
+        run = subprocess.run(compute_command(["-v", args.voice, "-t", args.tempo,
+                                              "--louder", args.louder, "--deliver", "-"]),
+                             input=text.encode(), capture_output=True, timeout=deadline)
+    except subprocess.TimeoutExpired:
+        log.error("The Mac %s delivered no complete sound after %d s", target, deadline)
+        return 1
+    except OSError as e:
+        log.error("ssh to the Mac %s cannot be started: %s", target, e)
+        return 1
+    error = run.stderr.decode("utf-8", "replace").strip().splitlines()
+    if run.returncode != 0 or not run.stdout:
+        reason = error[-1] if error else f"exit {run.returncode}, no sound"
+        log.error("No sound from the Mac %s: %s", target, reason)
+        return 1
+    try:
+        path = _file_store(run.stdout)
+    except OSError as e:
+        log.error("File not written: %s", e)
+        return 1
+    print(path)
+    return 0
+
+
 # --- Mute switch for all sessions ----------------------------------------------------------
 
 def muted_since() -> float | None:
@@ -1060,8 +1249,8 @@ def speak_out(payload: dict, text: str) -> None:
     mode in a background process, otherwise directly."""
     session = str(payload.get("session_id") or "")
     source = ["--source", session] if session else []
-    name = announcement(payload) if source else ""
-    speak = ["-v", os.environ.get("SPEAK_VOICE", VOICE),
+    name = announcement(payload) if source and os.environ.get("SPEAK_ANNOUNCE") != "0" else ""
+    speak = ["-v", project_voice(payload),
              "-t", os.environ.get("SPEAK_TEMPO", TEMPO),
              "--louder", os.environ.get("SPEAK_LOUDER", LOUDER), *source,
              *(["--announce", name] if name else [])]
@@ -1090,6 +1279,99 @@ def notice(payload: dict) -> str:
     if "AskUserQuestion" in str(payload.get("message") or ""):
         return QUESTION
     return sentence
+
+
+def marker_in_turn(transcript: str) -> str:
+    """Content of the last speech marker in Claude's texts since the last input; empty without
+    a marker. Only the end of the transcript is read (TURN_WINDOW): before a question the
+    marker stands in the text right before it. An input is an entry of the user that is not a
+    tool result; the answer to AskUserQuestion comes as a tool result."""
+    with open(transcript, "rb") as file:
+        file.seek(0, os.SEEK_END)
+        file.seek(max(0, file.tell() - TURN_WINDOW))
+        # Split only at \n: JSON leaves U+2028 and U+0085 unescaped, and splitlines would split
+        # an entry there into two unreadable halves
+        lines = file.read().split(b"\n")
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue  # also the cut first line of the window
+        if not isinstance(entry, dict):
+            continue
+        msg = entry.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if entry.get("type") == "user" and not entry.get("isMeta"):
+            if isinstance(content, str) or (isinstance(content, list) and not any(
+                    isinstance(b, dict) and b.get("type") == "tool_result" for b in content)):
+                return ""
+        elif entry.get("type") == "assistant" and isinstance(content, list):
+            texts = [b.get("text", "") for b in content
+                     if isinstance(b, dict) and b.get("type") == "text"]
+            text = spoken_text("\n".join(str(t) for t in texts))
+            if text:
+                return text
+    return ""
+
+
+def _spoken_path(session: str) -> Path:
+    return state_dir() / "spoken" / _ident(session)
+
+
+def spoken_record(session: str, text: str, source: str) -> None:
+    """Records which marker was spoken last and by which hook (SPOKEN_*); this way neither of
+    the two hooks speaks the same marker a second time."""
+    if not session:
+        return
+    target = _spoken_path(session)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _clear_old(target.parent)
+        target.write_text(f"{source} {hashlib.sha256(text.encode()).hexdigest()}\n",
+                          encoding="utf-8")
+    except OSError as e:
+        log.error("Spoken marker not recorded: %s", e)
+
+
+def spoken_forget(session: str) -> None:
+    """For the prompt hook: a new input begins a new turn. An identical marker in it is a new
+    answer and sounds again, also in the notification hook."""
+    if not session:
+        return
+    try:
+        _spoken_path(session).unlink(missing_ok=True)
+    except OSError as e:
+        log.error("Spoken marker not forgotten: %s", e)
+
+
+def spoken_by(session: str, text: str) -> str:
+    """Which hook spoke this marker last (SPOKEN_*), otherwise empty."""
+    if not session:
+        return ""
+    try:
+        source, value = _spoken_path(session).read_text(encoding="utf-8").split()[:2]
+    except (OSError, ValueError):
+        return ""
+    return source if value == hashlib.sha256(text.encode()).hexdigest() else ""
+
+
+def open_marker(payload: dict) -> str:
+    """For the notification hook: the marker in the running turn that no hook has spoken yet.
+    If Claude writes the answer with its marker before a question, the turn ends only after the
+    user's answer, and the stop hook would come too late or never see the marker."""
+    transcript = str(payload.get("transcript_path") or "")
+    session = str(payload.get("session_id") or "")
+    if not transcript:
+        return ""
+    try:
+        text = marker_in_turn(transcript)
+    except (OSError, ValueError) as e:  # ValueError: null byte in the path
+        log.error("Transcript not readable: %s", e)
+        return ""
+    if not text or spoken_by(session, text):
+        return ""
+    spoken_record(session, text, SPOKEN_NOTICE)
+    return text
 
 
 # --- Settings per device ------------------------------------------------------------------
@@ -1341,6 +1623,14 @@ def check() -> int:
     if off:
         report("Variable", "SPEAK_OFF=1: all hooks do nothing, meant for services without a user",
                notice=True)
+    pairs, invalid = voice_pairs(os.environ.get("SPEAK_VOICES", ""))
+    available = available_voices()
+    for part in invalid:
+        report("Voice", f"SPEAK_VOICES: {part} is not a pair project=voice", True)
+    for name, voice in pairs.items():
+        if available and voice not in available:
+            report("Voice", f"SPEAK_VOICES: there is no {voice} for {name} "
+                   f"({', '.join(sorted(available))}), SPEAK_VOICE speaks there", True)
 
     here = _version_here()
     report("Version", f"{here} (this clone)")
@@ -1421,6 +1711,11 @@ def check() -> int:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["file"]:
+        # A command with its own options and text, not a hook
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        config_apply()
+        return file_command(sys.argv[2:])
     parser = argparse.ArgumentParser(description="Claude Code hooks for the speech service")
     # play is internal: the background process of remote mode
     parser.add_argument("event", choices=["stop", "prompt", "start", "notification",
@@ -1520,6 +1815,7 @@ def main() -> int:
             print(json.dumps({"decision": "block", "reason": mute_set(switch == "mute")},
                              ensure_ascii=False))
             return 0
+        spoken_forget(session)
         new = mode_from_input(prompt)
         if new and session:
             try:
@@ -1539,11 +1835,23 @@ def main() -> int:
 
     if args.event == "notification":
         text = notice(payload)
+        # First the answer, then the sentence why Claude is waiting; notice checks the mode
+        marker = open_marker(payload) if text else ""
+        if marker:
+            text = f"{marker} {text}"
     elif mode_read(session) in ("off", "file"):
         # A marker despite /speak off, say quoted; in file mode it would come twice
         text = ""
     else:
         text = spoken_text(str(payload.get("last_assistant_message", "")))
+        if text and spoken_by(session, text) == SPOKEN_NOTICE:
+            # The marker stood before a question and has already sounded; no new text came
+            # afterwards. No fallback: it would say "Done" although the answer is already spoken
+            log.info("Marker already spoken before the question")
+            spoken_record(session, text, SPOKEN_STOP)
+            return 0
+        if text:
+            spoken_record(session, text, SPOKEN_STOP)
         if not text and not paused(payload) and conversation_mode(payload) == "on":
             # The line counts how often Claude forgets the marker
             log_line(f"Answer without speech marker, fallback ({_ident(session)})")
