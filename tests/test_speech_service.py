@@ -1,7 +1,7 @@
 """
 test_speech_service.py - sentence splitting and protocol of the speech service, without a model
 
-Speech itself stays out: it needs MLX, a GPU and about 2 GB of models. What is checked is
+Speech itself stays out: it needs MLX, a GPU and about 3 GB of models. What is checked is
 how the text falls into chunks and how the service replies over the socket. For that the
 test replaces the speaker thread by one that loads nothing. Without numpy and soundfile
 (CI run with PyMuPDF only) the test is skipped.
@@ -26,6 +26,16 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 
 DEPENDENCIES = all(importlib.util.find_spec(m) for m in ("numpy", "soundfile"))
+
+
+def _mp3() -> bool:
+    if not DEPENDENCIES:
+        return False
+    import soundfile
+    return "MPEG_LAYER_III" in soundfile.available_subtypes("MP3")
+
+
+MP3 = _mp3()
 
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
@@ -78,23 +88,45 @@ class Postprocessing(unittest.TestCase):
         self.s = speech_service
 
     def test_neutral_without_filter(self):
-        self.assertEqual(self.s.filter_chain(1.0, 0.0), "")
+        self.assertEqual(self.s.filter_chain(1.0), "")
 
     def test_filter_chain(self):
-        self.assertEqual(self.s.filter_chain(1.1, 0.0), "atempo=1.1")
-        self.assertEqual(self.s.filter_chain(1.0, 8.0),
-                         f"volume=8.0dB,alimiter=limit={self.s.LIMIT_DB}dB:level=false")
+        self.assertEqual(self.s.filter_chain(1.1), "atempo=1.1")
 
-    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg missing")
+    def test_without_gain_unchanged(self):
+        import numpy as np
+        sound = np.linspace(-1, 1, 1000, dtype=np.float32)
+        self.assertIs(self.s.amplify(sound, 0.0), sound)
+
     def test_louder_raises_and_limits_peaks(self):
+        # Without ffmpeg: the app speaks as loud as the clone without Homebrew
         import numpy as np
         rate = self.s.qwen.SAMPLE_RATE
         t = np.arange(rate) / rate
         quiet = (0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
-        loud = self.s.postprocess(quiet, 1.0, 12.0)
+        with unittest.mock.patch.dict(os.environ, {"PATH": ""}):
+            loud = self.s.postprocess(quiet, 1.0, 12.0)
         limit = 10 ** (self.s.LIMIT_DB / 20)
+        self.assertEqual(len(loud), len(quiet))
         self.assertGreater(np.sqrt(np.mean(loud ** 2)), 2 * np.sqrt(np.mean(quiet ** 2)))
-        self.assertLessEqual(np.max(np.abs(loud)), limit + 0.01)
+        self.assertLessEqual(np.max(np.abs(loud)), limit + 1e-6)
+
+    def test_quiet_spot_gets_the_full_gain(self):
+        # The limiter lowers only around a peak: one second later +6 dB applies again
+        import numpy as np
+        rate = self.s.qwen.SAMPLE_RATE
+        sound = np.full(2 * rate, 0.1, dtype=np.float32)
+        sound[100] = 0.99
+        loud = self.s.amplify(sound, 6.0)
+        self.assertLessEqual(np.max(np.abs(loud)), 10 ** (self.s.LIMIT_DB / 20) + 1e-6)
+        self.assertAlmostEqual(float(loud[rate]), 0.1 * 10 ** (6 / 20), places=4)
+
+    def test_tempo_without_ffmpeg_stays_and_reports_it(self):
+        import numpy as np
+        sound = np.zeros(2400, dtype=np.float32)
+        with unittest.mock.patch.dict(os.environ, {"PATH": ""}), \
+                self.assertLogs("speech_service", "WARNING"):
+            self.assertEqual(len(self.s.postprocess(sound, 1.2, 0.0)), len(sound))
 
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
@@ -706,8 +738,8 @@ class SpeakerSurvives(unittest.TestCase):
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
 class File(unittest.TestCase):
-    """--file: the delivered sound lands as MP3 (without ffmpeg as WAV) in the fixed
-    directory, old files disappear. receive is replaced, no service runs."""
+    """--file: the delivered sound lands as MP3 (via soundfile, without MP3 there as WAV) in the
+    fixed directory, old files disappear. receive is replaced, no service runs."""
 
     def setUp(self):
         import speech_service
@@ -727,16 +759,20 @@ class File(unittest.TestCase):
             p.stop()
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg missing")
+    @unittest.skipUnless(MP3, "libsndfile without MP3")
     def test_mp3_in_the_fixed_dir(self):
+        # Without ffmpeg: soundfile writes the MP3 itself
         path = self.s.file_write({"cmd": "speak", "text": "Hello."})
         self.assertEqual(path.parent, self.dir)
         self.assertEqual(path.suffix, ".mp3")
         self.assertGreater(path.stat().st_size, 1000)
 
-    def test_without_ffmpeg_wav(self):
+    def test_without_mp3_wav(self):
         import wave
-        with unittest.mock.patch.object(self.s.subprocess, "run", side_effect=OSError("missing")):
+
+        import soundfile
+        with unittest.mock.patch.object(soundfile, "write", side_effect=RuntimeError("no MP3")), \
+                self.assertLogs("speech_service", "WARNING"):
             path = self.s.file_write({"cmd": "speak", "text": "Hello."})
         self.assertEqual(path.suffix, ".wav")
         with wave.open(str(path)) as w:
@@ -994,6 +1030,64 @@ class Protocol(unittest.TestCase):
         self.assertTrue(self.s.await_end(self.path, deadline=5))
         self.assertFalse(self.path.exists())
         self.thread.join(timeout=5)
+
+
+@unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
+class Bundle(unittest.TestCase):
+    """What the core can do for the bundle of the Mac app: limiter without ffmpeg also with
+    broken sound, status fields, breath without breath.py, restart after a replaced core.
+    Without a model."""
+
+    def setUp(self):
+        import speech_service
+        self.s = speech_service
+        self.service = speech_service.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+
+    def test_amplify_keeps_nan_and_inf_out_of_the_rest(self):
+        import numpy as np
+        sound = np.full(self.s.qwen.SAMPLE_RATE, 0.1, dtype=np.float32)
+        sound[5000], sound[6000] = np.nan, np.inf
+        loud = self.s.amplify(sound, 8.0)
+        self.assertTrue(np.isfinite(loud).all())
+        self.assertLessEqual(np.max(np.abs(loud)), 10 ** (self.s.LIMIT_DB / 20) + 1e-6)
+        # Far behind the disturbance the full gain again
+        self.assertAlmostEqual(float(loud[-1]), 0.1 * 10 ** (8 / 20), places=4)
+
+    def test_amplify_with_one_sample(self):
+        import numpy as np
+        loud = self.s.amplify(np.array([0.9], dtype=np.float32), 12.0)
+        self.assertEqual(len(loud), 1)
+        self.assertLessEqual(abs(float(loud[0])), 10 ** (self.s.LIMIT_DB / 20) + 1e-6)
+
+    def test_status_names_version_core_and_breath(self):
+        reply = self.service._handle({"cmd": "status"})
+        self.assertEqual(reply["core"], str(self.s.SCRIPT))
+        self.assertEqual(reply["breath"], "loading")
+        self.assertIn("version", reply)
+
+    def test_without_breath_py_the_service_speaks_with_breath(self):
+        # None in sys.modules makes the import fail, like a missing torch in the bundle
+        with unittest.mock.patch.dict(sys.modules, {"breath": None}), \
+                self.assertLogs("speech_service", "WARNING"):
+            self.assertIsNone(self.service._breath_load())
+        self.assertEqual(self.service.breath, "missing")
+
+    def test_in_the_clone_no_restart_because_of_the_core(self):
+        # Without VERSION (clone) version stays empty, and the service never ends because of it
+        self.service.version = ""
+        self.service.active = time.monotonic() - 3600
+        with unittest.mock.patch.object(self.s, "core_version", return_value="v9.9.9"):
+            self.assertFalse(self.service._core_replaced())
+
+    def test_in_the_bundle_restart_only_after_rest(self):
+        self.service.version = "v1.0.0"
+        with unittest.mock.patch.object(self.s, "core_version", return_value="v1.1.0"):
+            self.service.active = time.monotonic()
+            self.assertFalse(self.service._core_replaced())  # a job just came
+            self.service.active = time.monotonic() - self.s.CORE_REST - 1
+            self.assertTrue(self.service._core_replaced())
+        with unittest.mock.patch.object(self.s, "core_version", return_value="v1.0.0"):
+            self.assertFalse(self.service._core_replaced())  # the same state
 
 
 if __name__ == "__main__":

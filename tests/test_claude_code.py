@@ -56,6 +56,11 @@ class Marker(unittest.TestCase):
         reply = "Table …\n\n<!-- speak:\n  First sentence.\n  Second sentence.\n-->"
         self.assertEqual(spoken_text(reply), "First sentence. Second sentence.")
 
+    def test_marker_of_stimmwerk_counts_too(self):
+        self.assertEqual(spoken_text("Text\n<!-- sprechen: The tests are green. -->"),
+                         "The tests are green.")
+        self.assertEqual(spoken_text("<!-- speak: old -->\n<!-- Sprechen : new -->"), "new")
+
     def test_last_marker_wins(self):
         self.assertEqual(spoken_text("<!-- speak: old -->\nText\n<!-- Speak : new -->"),
                          "new")
@@ -687,7 +692,8 @@ class FileWithoutMlx(unittest.TestCase):
         settings.parent.mkdir()
         settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{
             "type": "command",
-            "command": "SPEAK_REMOTE=computer python3 x/claude_speak.py stop"}]}]}}),
+            "command": "SPEAK_REMOTE=computer python3 "
+                       "x/integrations/claude-code/claude_speak.py stop"}]}]}}),
             encoding="utf-8")
         env = {k: v for k, v in self.env.items() if k != "SPEAK_REMOTE"}
         run = subprocess.run([sys.executable, str(SCRIPT), "file", "Hello."], text=True,
@@ -702,7 +708,8 @@ class FileWithoutMlx(unittest.TestCase):
         settings.parent.mkdir()
         settings.write_text(json.dumps({"env": {"SPEAK_REMOTE": "fromenv"}, "hooks": {
             "Stop": [{"hooks": [{"type": "command", "command":
-                                 "SPEAK_REMOTE=prefix python3 x/claude_speak.py stop"}]}]}}),
+                                 "SPEAK_REMOTE=prefix python3 "
+                                 "x/integrations/claude-code/claude_speak.py stop"}]}]}}),
             encoding="utf-8")
         self.assertEqual(self._run("Hello.", env={"SPEAK_REMOTE": "fromenv"}).returncode, 0)
         self.assertIn("prefix", self.log_file.read_text(encoding="utf-8"))
@@ -925,6 +932,56 @@ class RemoteMode(unittest.TestCase):
             for platform, expected in (("darwin", "ffmpeg"), ("linux", "ffplay")):
                 with mock.patch.object(claude_speak.sys, "platform", platform):
                     self.assertEqual(claude_speak.player_command()[0], expected, platform)
+
+    def _core(self, dir: Path) -> Path:
+        """Core as in the bundle of the app: speak.sh and VERSION, next to it python/bin/python3."""
+        core = dir / "voicemill"
+        core.mkdir(parents=True)
+        (core / "speak.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (core / "VERSION").write_text("v1.2.3\n", encoding="utf-8")
+        py = dir / "python" / "bin" / "python3"
+        py.parent.mkdir(parents=True)
+        py.write_text("#!/bin/sh\n", encoding="utf-8")
+        py.chmod(0o755)
+        return core
+
+    def test_without_ffmpeg_on_macos_sounddevice_from_the_bundle(self):
+        # A Mac with the app only has neither ffmpeg nor ffplay
+        import claude_speak
+        core = self._core(self.tmp / "voicemill.app" / "Contents" / "Resources")
+        with mock.patch.dict(os.environ, {"PATH": str(self.bin), "VOICEMILL_DIR": str(core)}), \
+                mock.patch.object(claude_speak.sys, "platform", "darwin"):
+            os.environ.pop("SPEAK_PLAYER", None)
+            player = claude_speak.player_command()
+        self.assertEqual(player[0], str(core.parent / "python" / "bin" / "python3"))
+        self.assertEqual(player[-1], claude_speak.SD_PLAYER_PY)
+
+    def test_python_next_to_a_clone_does_not_count(self):
+        # Without .app in the path a directory python/ next to the core is no bundle
+        import claude_speak
+        core = self._core(self.tmp / "somewhere")
+        with mock.patch.dict(os.environ, {"PATH": str(self.bin), "VOICEMILL_DIR": str(core)}), \
+                mock.patch.object(claude_speak.sys, "platform", "darwin"):
+            os.environ.pop("SPEAK_PLAYER", None)
+            self.assertIsNone(claude_speak.core_python())
+            self.assertIsNone(claude_speak.player_command())
+
+    def test_sounddevice_player_fits_into_single_quotes(self):
+        # PLAYER_CHOICE passes it in '...' to sh, REMOTE_PLAYER_NAME reads up to the next ;
+        import claude_speak
+        self.assertNotIn("'", claude_speak.SD_PLAYER_PY)
+        self.assertNotIn(";", claude_speak.SD_PLAYER_PY)
+        compile(claude_speak.SD_PLAYER_PY, "<player>", "exec")
+        self.assertIn(claude_speak.APP_PYTHON, claude_speak.REMOTE_PLAYER_NAME)
+
+    def test_version_from_the_bundle_without_git(self):
+        # Without Command Line Tools git opened a dialog; in the bundle VERSION is there
+        import claude_speak
+        core = self._core(self.tmp / "voicemill.app" / "Contents" / "Resources")
+        with mock.patch.object(claude_speak, "REPO", core), \
+                mock.patch.object(claude_speak, "_run") as run:
+            self.assertEqual(claude_speak._version_here(), "v1.2.3")
+        run.assert_not_called()
 
     def test_ssh_gives_up_a_dead_connection(self):
         import claude_speak
@@ -1414,7 +1471,7 @@ class SettingsFile(unittest.TestCase):
         self.file.write_text("SPEAK_DEVICES='from-file'\n", encoding="utf-8")
         (self.tmp / ".claude").mkdir()
         settings = self.tmp / ".claude" / "settings.json"
-        script = "python3 x/claude_speak.py"
+        script = "python3 x/integrations/claude-code/claude_speak.py"
         settings.write_text(json.dumps({"hooks": {
             "Stop": [{"hooks": [{"type": "command",
                                  "command": f"SPEAK_DEVICES='notebook mac' {script} stop"}]}],
@@ -1825,6 +1882,10 @@ class Check(unittest.TestCase):
             'esac\n', encoding="utf-8")
         ssh.chmod(0o755)
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.tmp)}
+        # check reports hooks whose script does not exist; the entries below point here
+        script = self.tmp / "vm" / "integrations" / "claude-code" / "claude_speak.py"
+        script.parent.mkdir(parents=True)
+        script.write_text("", encoding="utf-8")
 
     def tearDown(self):
         import shutil
@@ -1968,7 +2029,8 @@ class Check(unittest.TestCase):
         self.assertNotIn("Line 2", run.stderr)
 
     def test_missing_stop_hook_and_missing_settings(self):
-        self._settings({"UserPromptSubmit": self._hook("python3 x/claude_speak.py prompt")})
+        self._settings({"UserPromptSubmit": self._hook(
+            "python3 x/integrations/claude-code/claude_speak.py prompt")})
         rc, out = self._check()
         self.assertEqual(rc, 1, out)
         self.assertIn("ERROR: Stop missing", out)
@@ -2000,10 +2062,11 @@ class Check(unittest.TestCase):
         import claude_speak
         environment, registered, prefixes = claude_speak.hooks_read({
             "env": {"SPEAK_LOUDER": 12, "SPEECH_SERVICE_IDLE": 3600, "OTHER": "x"},
-            "hooks": {"Stop": self._hook("SPEAK_REMOTE_REPO='~/R/vm' "
-                                         "python3 a/claude_speak.py stop"),
+            "hooks": {"Stop": self._hook("SPEAK_REMOTE_REPO='~/R/vm' python3 "
+                                         "a/integrations/claude-code/claude_speak.py stop"),
                       "Notification": [{"matcher": "permission_prompt", "hooks": [
-                          {"type": "command", "command": "py claude_speak.py notification"}]}],
+                          {"type": "command", "command": "python3 b/integrations/claude-code/"
+                                                         "claude_speak.py notification"}]}],
                       "PreToolUse": self._hook("other.sh")}})
         self.assertEqual(environment, {"SPEAK_LOUDER": "12", "SPEECH_SERVICE_IDLE": "3600"})
         self.assertEqual(registered, {"Stop": ["stop"], "Notification": ["notification"]})
@@ -2023,6 +2086,437 @@ class Check(unittest.TestCase):
         for player in ("printf %s paplay;", "printf %s ffmpeg;", "printf %s ffplay;"):
             self.assertIn(player, name)
         self.assertNotIn("exec", claude_speak.REMOTE_STOP)
+
+
+class CoreInBundle(unittest.TestCase):
+    """speak.sh and the hook script in the bundle of the Mac app. Instead of Python a script
+    lies there that prints environment and arguments; no service starts, nothing sounds."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="bundle"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _core(self, dir: Path) -> Path:
+        core = dir / "voicemill"
+        (core / "tools").mkdir(parents=True)
+        shutil.copy(SCRIPT.parents[2] / "speak.sh", core / "speak.sh")
+        (core / "VERSION").write_text("v1.2.3\n", encoding="utf-8")
+        py = dir / "python" / "bin" / "python3"
+        py.parent.mkdir(parents=True)
+        py.write_text('#!/bin/sh\necho "py=$0"\necho "args=$*"\n'
+                      'echo "pythonpath=${PYTHONPATH-gone}"\n'
+                      'echo "bytecode=${PYTHONDONTWRITEBYTECODE-}"\n', encoding="utf-8")
+        py.chmod(0o755)
+        return core
+
+    def _run(self, core: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(["/bin/bash", str(core / "speak.sh"), "--status"],
+                              capture_output=True, text=True, timeout=30,
+                              env={**os.environ, "PYTHONPATH": "/foreign"})
+
+    def test_speak_sh_takes_the_python_in_the_bundle_shielded(self):
+        core = self._core(self.tmp / "My voicemill.app" / "Contents" / "Resources")
+        run = self._run(core)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn(f"py={core.parent / 'python' / 'bin' / 'python3'}", run.stdout)
+        self.assertIn("args=" + str(core / "tools" / "speech_service.py") + " --status",
+                      run.stdout)
+        self.assertIn("pythonpath=gone", run.stdout)
+        self.assertIn("bytecode=1", run.stdout)
+
+    def test_python_next_to_a_clone_does_not_count(self):
+        core = self._core(self.tmp / "no-bundle")
+        run = self._run(core)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("Environment missing", run.stderr)
+
+    def test_hook_script_shields_itself_in_the_bundle(self):
+        import claude_speak
+        core = self._core(self.tmp / "voicemill.app" / "Contents" / "Resources")
+        previous = sys.dont_write_bytecode
+        self.addCleanup(setattr, sys, "dont_write_bytecode", previous)
+        with mock.patch.object(claude_speak, "REPO", core), \
+                mock.patch.dict(os.environ, {"PYTHONPATH": "/foreign", "PYTHONHOME": "/foreign"}):
+            claude_speak.bundle_shield()
+            self.assertNotIn("PYTHONPATH", os.environ)
+            self.assertNotIn("PYTHONHOME", os.environ)
+            self.assertEqual(os.environ["PYTHONDONTWRITEBYTECODE"], "1")
+            self.assertEqual(os.environ["PYTHONNOUSERSITE"], "1")
+
+    def test_in_the_clone_the_environment_stays(self):
+        import claude_speak
+        with mock.patch.dict(os.environ, {"PYTHONPATH": "/own"}):
+            claude_speak.bundle_shield()  # REPO is this clone, without VERSION
+            self.assertEqual(os.environ["PYTHONPATH"], "/own")
+
+    def test_check_reports_missing_breath_attenuation(self):
+        import claude_speak
+        status = {"ok": True, "state": "ready", "version": "v1.2.3",
+                  "core": "/Applications/voicemill.app/x/speech_service.py", "breath": "missing"}
+        text, problem = claude_speak._service(0, json.dumps(status), "")
+        self.assertTrue(problem)
+        self.assertIn("v1.2.3", text)
+        self.assertIn("voicemill.app", text)
+        self.assertIn("breath is not attenuated", text)
+        status["breath"] = "on"
+        self.assertFalse(claude_speak._service(0, json.dumps(status), "")[1])
+        # A service before Stimmwerk v0.20.0 does not know the fields
+        self.assertEqual(claude_speak._service(0, '{"ok": true, "state": "ready"}', ""),
+                         ("Service ready", False))
+
+
+class Setup(unittest.TestCase):
+    """register, unregister and set against settings.json in a CLAUDE_CONFIG_DIR of its own;
+    the real setup stays untouched."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="setup"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.config = self.tmp / "claude"
+        self.config.mkdir()
+        self.settings = self.config / "settings.json"
+        self.env = {**os.environ, "CLAUDE_CONFIG_DIR": str(self.config), "HOME": str(self.tmp),
+                    "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
+
+    def _run(self, *arguments: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPT), *arguments], capture_output=True,
+                              text=True, timeout=30, env=self.env, stdin=subprocess.DEVNULL)
+
+    def _json(self, *arguments: str) -> tuple[int, dict]:
+        run = self._run(*arguments, "--json")
+        return run.returncode, json.loads(run.stdout)
+
+    def _write(self, data) -> str:
+        text = json.dumps(data) if not isinstance(data, str) else data
+        self.settings.write_text(text, encoding="utf-8")
+        return text
+
+    def test_empty_setup_and_back(self):
+        rc, plan = self._json("register")
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.settings.exists())  # without --apply only shown
+        rc, result = self._json("register", "--apply", plan["check_value"])
+        self.assertEqual(rc, 0, result)
+        self.assertTrue(result["applied"])
+        data = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(data["hooks"]), ["Stop", "UserPromptSubmit"])
+        self.assertTrue((self.config / "commands" / "speak.md").is_symlink())
+        rc, second = self._json("register", "--apply")
+        self.assertEqual(rc, 0)
+        self.assertFalse(second["change"])  # no second entry
+        rc, _ = self._json("unregister", "--apply")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), {})
+        self.assertFalse((self.config / "commands" / "speak.md").exists())
+
+    def test_foreign_stays_and_unregister_restores_the_content(self):
+        previous = {"env": {"FOO": "1"}, "model": "x", "hooks": {
+            "Stop": [{"hooks": [{"type": "command", "command": "echo foreign"}]}],
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "w"}]}]}}
+        self._write(previous)
+        rc, _ = self._json("register", "--always-on", "--announce-waiting", "--apply")
+        self.assertEqual(rc, 0)
+        data = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(data["env"], {"FOO": "1"})
+        self.assertEqual(data["hooks"]["Stop"][0]["hooks"][0]["command"], "echo foreign")
+        self.assertEqual(data["hooks"]["Notification"][0]["matcher"],
+                         "permission_prompt|elicitation_dialog|elicitation_url_dialog")
+        self.assertTrue(data["hooks"]["Stop"][1]["hooks"][0]["async"])
+        rc, _ = self._json("unregister", "--apply")
+        self.assertEqual(rc, 0)
+        # Equal in content, not byte for byte: json.dump writes with its own indentation
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), previous)
+
+    def test_other_installation_is_a_conflict_and_switch_keeps_the_prefix(self):
+        foreign = ("SPEAK_DEVICES='here macbook' /old/.venv/bin/python "
+                   "/old/integrations/claude-code/claude_speak.py stop")
+        text = self._write({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "async": True, "command": foreign}]}]}})
+        rc, plan = self._json("register", "--apply")
+        self.assertEqual(rc, 1)
+        self.assertTrue(plan["conflicts"])
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), text)  # nothing written
+        rc, _ = self._json("register", "--switch", "--apply")
+        self.assertEqual(rc, 0)
+        import claude_speak
+        data = json.loads(self.settings.read_text(encoding="utf-8"))
+        command = data["hooks"]["Stop"][0]["hooks"][0]["command"]
+        self.assertIn("SPEAK_DEVICES='here macbook' ", command)
+        self.assertIn(str(SCRIPT), command)
+        self.assertTrue(data["hooks"]["Stop"][0]["hooks"][0]["async"])
+        # check still reads the prefix as a variable, not as a command name
+        _, _, prefixes = claude_speak.hooks_read(data)
+        self.assertEqual(prefixes["Stop"], {"SPEAK_DEVICES": "here macbook"})
+
+    def test_invalid_json_stays_untouched(self):
+        text = self._write('{"hooks": ')
+        run = self._run("register", "--apply")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("not readable", run.stdout)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), text)
+
+    def test_changed_check_value_writes_nothing(self):
+        self._write({"env": {}})
+        _, plan = self._json("register")
+        text = self._write({"env": {"NEW": "1"}})  # Claude Code wrote in the meantime
+        rc, result = self._json("register", "--apply", plan["check_value"])
+        self.assertEqual(rc, 1)
+        self.assertIn("differ from the plan", result["error"])
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), text)
+
+    def test_file_instead_of_link_stays(self):
+        (self.config / "commands").mkdir()
+        own = self.config / "commands" / "speak.md"
+        own.write_text("my version", encoding="utf-8")
+        rc, plan = self._json("register", "--apply")
+        self.assertEqual(rc, 1)
+        self.assertEqual(plan["link"]["action"], "kept")
+        self.assertEqual(own.read_text(encoding="utf-8"), "my version")
+
+    def test_backup_is_never_overwritten(self):
+        self._write({"env": {"A": "1"}})
+        self.assertEqual(self._json("register", "--apply")[0], 0)
+        self.assertEqual(self._json("unregister", "--apply")[0], 0)
+        backups = sorted(self.config.glob("settings.json.voicemill-*"))
+        self.assertEqual(len(backups), 2)
+        contents = {s.read_text(encoding="utf-8") for s in backups}
+        self.assertIn('{"env": {"A": "1"}}', contents)  # the original file
+
+    def test_command_with_spaces_in_the_path_can_be_parsed_again(self):
+        import claude_speak
+        python = Path("/Programs with spaces/voicemill.app/python/bin/python3")
+        with mock.patch.object(claude_speak, "core_python", return_value=python):
+            command = claude_speak.hook_command("stop", "SPEAK_LOUDER=12")
+        entry = claude_speak.entry_parse("Stop", 0, 0, command)
+        self.assertEqual(entry.python, str(python))
+        self.assertEqual(entry.prefix, "SPEAK_LOUDER=12")
+        self.assertEqual(entry.subcommand, "stop")
+        self.assertTrue(entry.own)
+
+    def test_guard_lets_the_hook_end_quietly(self):
+        # The Python is missing, say after deleting the app: exit 0 instead of an error with
+        # every input in Claude Code
+        import claude_speak
+        with mock.patch.object(claude_speak, "core_python",
+                               return_value=Path("/does/not/exist/python3")):
+            command = claude_speak.hook_command("prompt")
+        run = subprocess.run(["/bin/sh", "-c", command], capture_output=True, timeout=10)
+        self.assertEqual(run.returncode, 0)
+        self.assertEqual(run.stderr, b"")
+
+    def test_set_writes_a_line_and_reports_overriding(self):
+        conf = self.tmp / "xdg" / "voicemill" / "speak.conf"
+        conf.parent.mkdir(parents=True)
+        conf.write_text("# my note\nSPEAK_TEMPO=1.1\nSPEAK_VOICE=lecturer\n",
+                        encoding="utf-8")
+        self._write({"env": {"SPEAK_VOICE": "devotional"}})
+        rc, result = self._json("set", "SPEAK_VOICE=marketing")
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(conf.read_text(encoding="utf-8"),
+                         "# my note\nSPEAK_TEMPO=1.1\nSPEAK_VOICE=marketing\n")
+        self.assertEqual(result["overridden"], ["env in settings.json"])
+        self.assertEqual(self._json("set", "SPEAK_TEMPO=")[0], 0)  # removed
+        self.assertNotIn("SPEAK_TEMPO", conf.read_text(encoding="utf-8"))
+
+    def test_set_rejects_wrong_input(self):
+        self.assertEqual(self._run("set", "DOES_NOT_EXIST=1").returncode, 2)
+        self.assertEqual(self._run("set", "SPEAK_VOICE=nobody").returncode, 1)
+        self.assertEqual(self._run("set").returncode, 2)
+
+    def test_check_reports_double_installation_and_missing_script(self):
+        own = f"{sys.executable} {SCRIPT} stop"
+        foreign = "python3 /gone/integrations/claude-code/claude_speak.py stop"
+        self._write({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": own},
+                                                   {"type": "command", "command": foreign}]}]}})
+        run = self._run("check", "--json")
+        result = json.loads(run.stdout)
+        texts = " | ".join(z["text"] for z in result["lines"] if z["level"] == "error")
+        self.assertIn("which does not exist", texts)
+        self.assertIn("twice", texts)
+        self.assertEqual(len(result["hooks_core"]), 2)
+
+    def test_symlink_stays_and_permissions_stay(self):
+        # settings.json from a repo with dotfiles: the target is written, the link stays
+        dotfiles = self.tmp / "dotfiles"
+        dotfiles.mkdir()
+        real = dotfiles / "settings.json"
+        real.write_text('{"env": {"TOKEN": "secret"}}', encoding="utf-8")
+        real.chmod(0o600)
+        self.settings.symlink_to(real)
+        self.assertEqual(self._json("register", "--apply")[0], 0)
+        self.assertTrue(self.settings.is_symlink())
+        self.assertIn("Stop", json.loads(real.read_text(encoding="utf-8"))["hooks"])
+        self.assertEqual(real.stat().st_mode & 0o777, 0o600)
+        for backup in self.config.glob("settings.json.voicemill-*"):
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(dotfiles.iterdir()), [real])  # no intermediate file, no backup
+
+    def test_backups_have_a_limit(self):
+        import claude_speak
+        self._write({"env": {}})
+        for _ in range(claude_speak.BACKUPS + 2):
+            self.assertEqual(self._json("register", "--apply")[0], 0)
+            self.assertEqual(self._json("unregister", "--apply")[0], 0)
+        self.assertEqual(len(list(self.config.glob("settings.json.voicemill-*"))),
+                         claude_speak.BACKUPS)
+
+    def test_guard_also_ends_quietly_without_script(self):
+        # Python stays, the clone is moved: without the guard exit 2, and Claude Code would
+        # discard every input
+        import claude_speak
+        with mock.patch.object(claude_speak, "SCRIPT", Path("/gone/claude_speak.py")):
+            command = claude_speak.hook_command("prompt")
+        run = subprocess.run(["/bin/sh", "-c", command], capture_output=True, timeout=10)
+        self.assertEqual((run.returncode, run.stderr), (0, b""))
+
+    def test_switch_keeps_env_cd_and_subcommand(self):
+        import claude_speak
+        old = "/old/integrations/claude-code/claude_speak.py"
+        for command, stays in (
+                (f"env SPEAK_LOUDER=4 /old/.venv/bin/python {old} stop",
+                 "env SPEAK_LOUDER=4 "),
+                (f'export SPEAK_DEVICES="here mb"; /old/.venv/bin/python {old} stop',
+                 'export SPEAK_DEVICES="here mb"; '),
+                (f"cd /tmp && nice -n 5 /old/.venv/bin/python {old} stop", "cd /tmp && nice -n 5 "),
+                (f"(cd /tmp; /old/.venv/bin/python {old} stop)", "(cd /tmp; ")):
+            e = claude_speak.entry_parse("Stop", 0, 0, command)
+            new = claude_speak.switched(e)
+            self.assertIn(stays, new)
+            self.assertNotIn("/old/", new)
+            self.assertEqual(claude_speak.entry_parse("Stop", 0, 0, new).subcommand,
+                             "stop")
+            self.assertTrue(claude_speak.entry_parse("Stop", 0, 0, new).own)
+            self.assertEqual(subprocess.run(["/bin/sh", "-n", "-c", new]).returncode, 0, new)
+
+    def test_two_foreign_give_one_entry(self):
+        commands = [f"python3 /{n}/integrations/claude-code/claude_speak.py stop"
+                    for n in ("a", "b")]
+        self._write({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": b}]}
+                                        for b in commands]}})
+        rc, result = self._json("register", "--switch", "--apply")
+        self.assertEqual(rc, 0, result)
+        data = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(len(data["hooks"]["Stop"]), 1)  # otherwise every answer would speak twice
+
+    def test_compound_command_stays_on_unregister(self):
+        import claude_speak
+        own = f"{sys.executable} {SCRIPT} stop"
+        self._write({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": f"afplay /x.aiff && {own}"}]}]}})
+        text = self.settings.read_text(encoding="utf-8")
+        rc, result = self._json("unregister", "--apply")
+        self.assertEqual(rc, 1)
+        self.assertTrue(result["conflicts"])
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), text)
+        # With text after it, it still counts as own: register creates no second one
+        e = claude_speak.entry_parse("Stop", 0, 0, f"{own}; echo ok")
+        self.assertTrue(e.own)
+        self.assertFalse(e.simple)
+
+    def test_exec_form_is_recognized(self):
+        self._write({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": sys.executable, "args": [str(SCRIPT), "stop"]}]}]}})
+        _, plan = self._json("register")
+        self.assertEqual([s["action"] for s in plan["steps"] if s["event"] == "Stop"],
+                         ["present"])
+
+    def test_foreign_project_with_the_same_file_name_does_not_count(self):
+        import claude_speak
+        for command in ("python3 /other/project/claude_speak.py stop",
+                        f"echo {SCRIPT} stop",
+                        "python3 integrations/claude-code/claude_speak.py stop"):
+            e = claude_speak.entry_parse("Stop", 0, 0, command)
+            self.assertFalse(e is not None and e.own, command)
+        self.assertIsNone(claude_speak.entry_parse("Stop", 0, 0, f"echo {SCRIPT} stop"))
+
+    def test_empty_of_the_user_stays(self):
+        previous = {"hooks": {"PreToolUse": [], "Stop": [{"matcher": "", "hooks": []}]}}
+        self._write(previous)
+        self.assertEqual(self._json("register", "--apply")[0], 0)
+        self.assertEqual(self._json("unregister", "--apply")[0], 0)
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), previous)
+        self._write({"hooks": {}})
+        _, plan = self._json("unregister")
+        self.assertFalse(plan["change"])
+
+    def test_check_value_covers_the_options(self):
+        _, plan = self._json("register", "--always-on")
+        rc, result = self._json("register", "--apply", plan["check_value"])
+        self.assertEqual(rc, 1)
+        self.assertIn("differ from the plan", result["error"])
+        self.assertFalse(self.settings.exists())
+
+    def test_set_rejects_every_line_break_and_follows_the_link(self):
+        conf = self.tmp / "xdg" / "voicemill" / "speak.conf"
+        conf.parent.mkdir(parents=True)
+        real = self.tmp / "dotfiles.conf"
+        real.write_text("SPEAK_TEMPO=1.1\n", encoding="utf-8")
+        real.chmod(0o600)
+        conf.symlink_to(real)
+        for value in ("a\rb", "a\x85b", "a\u2028b"):
+            self.assertEqual(self._run("set", f"SPEAK_DEVICES={value}").returncode, 1)
+        self.assertEqual(self._run("set", "SPEAK_LOUDER=6").returncode, 0)
+        self.assertTrue(conf.is_symlink())
+        self.assertEqual(real.read_text(encoding="utf-8"),
+                         "SPEAK_TEMPO=1.1\nSPEAK_LOUDER=6\n")
+        self.assertEqual(real.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(p.name for p in conf.parent.iterdir()), ["speak.conf"])
+
+    def test_from_the_dmg_nothing_is_registered(self):
+        import claude_speak
+        app = Path("/Volumes/voicemill/voicemill.app/Contents/Resources/voicemill")
+        with mock.patch.object(claude_speak, "SCRIPT",
+                               app / "integrations" / "claude-code" / "claude_speak.py"), \
+                mock.patch.object(claude_speak, "REPO", app), \
+                mock.patch.object(claude_speak, "in_bundle", return_value=True), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config)}), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = claude_speak.setup("register", ["--apply", "--json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Applications", out.getvalue())
+        self.assertFalse(self.settings.exists())
+
+
+class Prestart(unittest.TestCase):
+    """The prompt hook prestarts the service in conversation mode if it runs here and is
+    off."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="prestart"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / ".venv" / "bin").mkdir(parents=True)
+        (self.tmp / ".venv" / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+        (self.tmp / ".venv" / "bin" / "python").chmod(0o755)
+        self.log_file = self.tmp / "calls"
+        (self.tmp / "speak.sh").write_text(f'#!/bin/sh\necho "$*" >> {self.log_file}\n',
+                                           encoding="utf-8")
+
+    def _prestart(self, wait: float = 5.0, **env: str) -> str:
+        import claude_speak
+        environment = {"VOICEMILL_DIR": str(self.tmp), "HOME": str(self.tmp),
+                       "SPEECH_SERVICE_SOCKET": str(self.tmp / "none.sock"), **env}
+        with mock.patch.dict(os.environ, environment):
+            if "SPEAK_REMOTE" not in env:
+                os.environ.pop("SPEAK_REMOTE", None)
+            claude_speak.prestart()
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline and not self.log_file.exists():
+            time.sleep(0.05)
+        return self.log_file.read_text(encoding="utf-8") if self.log_file.exists() else ""
+
+    def test_starts_the_service_without_waiting(self):
+        self.assertEqual(self._prestart().strip(), "--prestart")
+
+    # Without prestart: wait one second whether a call comes after all; the real one came in
+    # the test above after less than 0.2 s
+    def test_not_in_remote_mode(self):
+        self.assertEqual(self._prestart(1.0, SPEAK_REMOTE="mac"), "")
+
+    def test_not_when_muted(self):
+        mute = self.tmp / ".cache" / "voicemill" / "mute"
+        mute.parent.mkdir(parents=True)
+        mute.write_text("0\n", encoding="utf-8")
+        self.assertEqual(self._prestart(1.0), "")
 
 
 if __name__ == "__main__":

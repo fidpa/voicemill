@@ -5,6 +5,77 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-29: Conversation mode set up with one command
+
+Ported from Stimmwerk v0.19.0 to v0.21.0.
+
+### Added
+
+- **Register and unregister the hooks with one command.** `claude_speak.py register` shows what
+  would be added to `~/.claude/settings.json` and where `speak.md` would be linked, and names a
+  check value; it writes only with `--apply <check value>`, and only if file, link and options
+  are still as they were when shown. `--always-on` and `--announce-waiting` add the SessionStart
+  and the Notification hook. Other hooks and fields stay, a backup with permissions 600 is made
+  before writing (the last five stay), and a `settings.json` that is a symlink stays a symlink.
+  Entries of another installation the command reports as a conflict; `--switch` replaces only
+  Python and script in them, a prefix, `env` or `cd x &&` in front stay. Duplicate entries
+  become one. `unregister` takes the entries and the link of this installation out again; a
+  command that calls something besides the hook script neither command touches. With `--json`
+  both answer as JSON for the Mac app.
+- **Guard against dead hooks.** Every registered command starts with
+  `[ -x PYTHON ] && [ -f SCRIPT ] || exit 0;`. If one of the two is missing, say after deleting
+  the app or moving the clone, the hook ends quietly instead of blocking every input in Claude
+  Code.
+- **Settings with one command.** `claude_speak.py set NAME=VALUE` sets a line in
+  `~/.config/voicemill/speak.conf`, leaves comments and other lines alone and reports when
+  `settings.json` overrides the value; `NAME=` removes the line.
+- **`check --json`** prints the check as one JSON line, with the script the hooks point to
+  (`hooks_core`). `check` now reports hooks on a Python or script that does not exist, several
+  installations and duplicate entries.
+- **Load the models beforehand.** `tools/models.py check` tells without network whether the
+  models are complete in the cache; `load` fetches what is missing, with progress (as JSON lines
+  with `--json`), checks the free space first and gives one sentence instead of a traceback
+  without a connection. Started files of an aborted run it clears away, those of a running
+  download not.
+- **Prestart of the service.** `speak.sh --prestart` starts the service and returns at once.
+  SessionStart and prompt hook call it in mode on or file when the service is off; the model
+  then loads while Claude writes. In remote mode and on a muted device nothing is prestarted.
+- **Player via sounddevice.** If ffmpeg and ffplay are missing on a Mac, the hook script plays
+  via sounddevice with the Python of the core, say for "Replay" and the device choice `here`.
+- **Build of the Mac app under `app/`.** `app/build.sh` builds a bundle with its own Python and
+  the core, `app/sign.sh` signs it, packs it as a DMG and notarizes it; minimum macOS 15, Apple
+  Silicon only. The app is not published yet, and the voicemill build has not been run yet. In
+  the bundle `speak.sh` and the hook script recognize the Python next to the core, keep
+  `PYTHONPATH` and bytecode out of the signed bundle and read the version from the file
+  `VERSION` instead of from git.
+- **The marker of Stimmwerk counts too.** The stop hook also reads `<!-- sprechen: … -->`, the
+  marker of Stimmwerk. Whoever works on the code of Stimmwerk with these hooks reads that marker
+  there everywhere, and Claude then often adopts it; before, the hook spoke only the fallback
+  sentence "Done, the answer is in the text."
+
+### Changed
+
+- **Volume without ffmpeg.** `--louder` now raises the voice in the speech service itself, with
+  a limiter in numpy that keeps the peaks at −1.5 dBFS. Before, ffmpeg computed it, and without
+  ffmpeg the service spoke unchanged and quiet. For the tempo the service still needs ffmpeg;
+  without it it speaks at tempo 1.0 and notes that once in the log.
+- **MP3 without ffmpeg.** `speak.sh --file` writes the MP3 via soundfile (64 kbit/s), WAV stays
+  the fallback.
+- **Breath attenuation optional.** If the breath detection is missing, say without PyTorch, the
+  service speaks with breath instead of not starting. If it fails during a job, say because its
+  model cannot be loaded without network, the sentence sounds with breath, and the attenuation
+  stays off until the service restarts.
+- **Status with origin.** `speak.sh --status` also names `version`, `core` (location of the
+  service) and `breath`. `claude_speak.py check` shows both and reports a problem when breath
+  is not attenuated.
+- **Models about 3 GB instead of 2 GB.** README, `setup.sh` and `qwen.py` name the measured size
+  (2.9 GiB for Qwen3-TTS, measured in Stimmwerk).
+- **Guide for Claude** sets up conversation mode with `register`; the JSON version by hand stays
+  as a second way in `integrations/claude-code/README.md`.
+- **Recognizing the own hooks** via the path `integrations/claude-code/claude_speak.py` with a
+  Python in front instead of the file name only. Another project with a file of the same name no
+  longer counts as an installation.
+
 ## [0.2.0] - 2026-11-29: Voice per project and file mode without MLX
 
 Ported from Stimmwerk v0.16.2 to v0.19.0.
@@ -83,6 +154,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.3.0]: https://github.com/fidpa/voicemill/releases/tag/v0.3.0
 [0.2.0]: https://github.com/fidpa/voicemill/releases/tag/v0.2.0
 [0.1.1]: https://github.com/fidpa/voicemill/releases/tag/v0.1.1
 [0.1.0]: https://github.com/fidpa/voicemill/releases/tag/v0.1.0

@@ -56,7 +56,7 @@ voicemill combines a natural voice that runs entirely on the Mac with a read-alo
 ## Requirements
 
 - **A Mac with Apple Silicon** (M1 or newer)
-- **Space:** about 1.5 GB for the programs and 2 GB for the speech models
+- **Space:** about 1.5 GB for the programs and 3 GB for the speech models
 - **Internet only on the first run,** for downloading the models; after that everything runs offline
 - [Homebrew](https://brew.sh) with `ffmpeg` (`brew install ffmpeg`), for Word and Markdown files also `pandoc`
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`, recommended, fetches Python itself) or Python 3.10 to 3.12 (`brew install python@3.12`)
@@ -138,12 +138,13 @@ echo "Text" | ./speak.sh -v lecturer -t 1.1      # text from stdin, another voic
 ./speak.sh --wait "This is a test."              # wait and show timings as JSON
 ./speak.sh --stop                                # abort the output, empty the queue
 ./speak.sh --status                              # state, load time, last job
+./speak.sh --prestart                            # start the service, return at once
 ./speak.sh --quit
 ```
 
-The first call starts a service in the background (`tools/speech_service.py`) that keeps the model loaded and takes jobs over a Unix socket. It splits the text into sentences and produces the next one while the previous one plays. After 20 minutes without a job it ends itself and frees the memory; `SPEECH_SERVICE_IDLE` (seconds, in the environment or in `~/.config/voicemill/speak.conf`) sets another time. Voices, tempo and breath attenuation are the same as in `narrate.sh`, as is the check per chunk; a chunk that fails twice is skipped instead of aborting the job. The log of the service is in `~/Library/Logs/voicemill/speech_service.log`.
+The first call starts a service in the background (`tools/speech_service.py`) that keeps the model loaded and takes jobs over a Unix socket. It splits the text into sentences and produces the next one while the previous one plays. After 20 minutes without a job it ends itself and frees the memory; `SPEECH_SERVICE_IDLE` (seconds, in the environment or in `~/.config/voicemill/speak.conf`) sets another time. Voices, tempo and breath attenuation are the same as in `narrate.sh`, as is the check per chunk; a chunk that fails twice is skipped instead of aborting the job. For the tempo the service needs ffmpeg, without it it speaks at tempo 1.0. If the breath detection is missing, say without PyTorch, it speaks with breath; `--status` then names `"breath": "missing"`, plus `version` and `core`, the location of the service. The log of the service is in `~/Library/Logs/voicemill/speech_service.log`.
 
-**Volume:** The German voices of Stimmwerk were at about −21 LUFS (loudness after EBU R 128), music on streaming services is at about −14 LUFS. Next to music the voice therefore gets lost. `--louder DB` raises it by 0 to 15 dB, a limiter keeps the peaks at −1.5 dBFS. The English voices have not been measured yet. Without the option the level stays as produced. There is no short form, because `-l` lists the voices in `narrate.sh`.
+**Volume:** The German voices of Stimmwerk were at about −21 LUFS (loudness after EBU R 128), music on streaming services is at about −14 LUFS. Next to music the voice therefore gets lost. `--louder DB` raises it by 0 to 15 dB, a limiter keeps the peaks at −1.5 dBFS. The service computes both itself, without ffmpeg. The English voices have not been measured yet. Without the option the level stays as produced. There is no short form, because `-l` lists the voices in `narrate.sh`.
 
 **Several callers:** If several sessions of an assistant use the same service, each passes an ID with `--source ID`, when speaking as when stopping. `--stop --source ID` then aborts only the jobs of that session, the answers of the others keep running. `--stop` without `--source` aborts everything. With `--else-current` added, a stop that finds nothing for the source hits the job of another source that the service is playing itself (not one with `--deliver`), and the call prints what it hit (`own`, `current`, `none`). With `--announce "From project X."` the service puts this sentence in front when another source spoke last; that way you hear where the answer comes from.
 
@@ -153,7 +154,7 @@ The first call starts a service in the background (`tools/speech_service.py`) th
 echo "This is a sentence from the Mac." | ssh mac '~/voicemill/speak.sh --deliver -' | aplay -q -t raw -f S16_LE -r 24000 -c 1
 ```
 
-**As a file:** With `--file` the service stores the speech as MP3 under `~/Library/Caches/voicemill/files/` and prints the path, say for embedding in a chat interface. The next call deletes files older than seven days. On a device without MLX, `speak.sh --file` fetches the sound from a Mac over ssh (`integrations/claude-code/README.md`, "Without MLX").
+**As a file:** With `--file` the service stores the speech as MP3 (64 kbit/s, via soundfile, without ffmpeg) under `~/Library/Caches/voicemill/files/` and prints the path, say for embedding in a chat interface. The next call deletes files older than seven days. On a device without MLX, `speak.sh --file` fetches the sound from a Mac over ssh (`integrations/claude-code/README.md`, "Without MLX").
 
 **Claude Code:** The service comes ready-made for Claude Code. With `/speak` Claude adds a short version written for the ear to every answer, and two hooks pass it to `speak.sh`. Two more are optional: one turns the mode on in every session from the start, one announces when Claude waits for an approval. `claude_speak.py check` reports whether everything is in place on a device. Hook script, command and setup: [integrations/claude-code/](integrations/claude-code/README.md).
 
@@ -209,12 +210,14 @@ requirements.txt            tested package versions
 voices/<name>.wav, .txt     voices: recording and spoken text
 tools/qwen.py               narration in chunks, with a check and a second attempt per chunk
 tools/speech_service.py     service with a loaded model: sentence by sentence into the speaker
+tools/models.py             check and load the speech models beforehand, with progress
 tools/breath.py             detect and lower breaths; also on its own for finished files
 tools/readaloud.py          PDF or text -> text for reading aloud
 tools/pdf_to_text.py        running text from a PDF (PyMuPDF, for scans Tesseract)
 tools/check.py              find problem spots, estimate length and compute time
 integrations/claude-code/   conversation mode for Claude Code: hook script, /speak, guide
-tests/                      test PDF and expected read-aloud text; speech service and hook script without a model
+app/                        Mac app for the menu bar, not published yet: build, signature, shell in Swift
+tests/                      test PDF and expected read-aloud text; speech service, hook script and models.py without a model
 PORTING.md                  upstream version, glossary and differences to Stimmwerk
 ```
 
@@ -228,7 +231,7 @@ The code comes from Stimmwerk, which was tested with four longer German non-fict
 
 A speech recognizer often writes back the right spelling, even when a word only sounds roughly right. Only someone listening finds a wrongly stressed word.
 
-For the speech service the tests check everything except speech itself: how the text falls into chunks, how the service replies over the socket and rejects wrong requests, that a stop hits only its own source, and that the hook script for Claude Code never ends with an error code that would block an input. They run without a model and, except for two that need ffmpeg or mlx-audio, also in the CI.
+For the speech service the tests check everything except speech itself: how the text falls into chunks, how the service replies over the socket and rejects wrong requests, that a stop hits only its own source, and that the hook script for Claude Code never ends with an error code that would block an input. They run without a model and, except for one that needs mlx-audio, also in the CI.
 
 ## Alternatives
 
@@ -289,7 +292,7 @@ Then ask in one round, each with a recommendation:
 
 1. **Set up:** `<folder>/setup.sh`. Takes a few minutes.
 2. **Prepare the text:** For PDFs first produce only the read-aloud text: `<folder>/.venv/bin/python <folder>/tools/readaloud.py <file>.pdf` writes `<file>_readaloud.txt`. Then `<folder>/.venv/bin/python <folder>/tools/check.py <file>_readaloud.txt`, show the findings to the user and correct them in the read-aloud text with their consent (table in [Checking the read-aloud text](#checking-the-read-aloud-text)). For text files apply `check.py` to the file directly.
-3. **Listening test:** copy a typical paragraph of about 1,000 characters into a file of its own in the user's working folder and narrate it with the narrator and a second voice that fits the purpose (such as `-v narrator -o sample_narrator.mp3`, `-v lecturer -o sample_lecturer.mp3`). The very first call downloads about 2 GB of models; announce that beforehand. Open the files with `open <file>` and ask what the user likes. For tempo variants narrate the sample once with `-t 1.0` and derive from it without narrating again: `ffmpeg -i sample.mp3 -af atempo=1.1 sample_1.1.mp3`. The chosen value goes into the call as `-t`; without `-t` 1.20 applies.
+3. **Listening test:** copy a typical paragraph of about 1,000 characters into a file of its own in the user's working folder and narrate it with the narrator and a second voice that fits the purpose (such as `-v narrator -o sample_narrator.mp3`, `-v lecturer -o sample_lecturer.mp3`). The very first call downloads about 3 GB of models; announce that beforehand. They can be loaded beforehand with `<folder>/.venv/bin/python <folder>/tools/models.py load`. Open the files with `open <file>` and ask what the user likes. For tempo variants narrate the sample once with `-t 1.0` and derive from it without narrating again: `ffmpeg -i sample.mp3 -af atempo=1.1 sample_1.1.mp3`. The chosen value goes into the call as `-t`; without `-t` 1.20 applies.
 4. **Whole text:** Name the duration beforehand, from the output of `check.py`. For a PDF with a finished read-aloud text call `narrate.sh <file>.pdf`; it uses the corrected read-aloud text and writes `<file>.mp3`.
    - **Start runs over two minutes in the background,** otherwise the time limit of your tool aborts them. In Claude Code with the option for background commands: `caffeinate -i <folder>/narrate.sh <file> > <file>.log 2>&1`. Progress: `grep Chunk <file>.log | tail -1`.
    - **If the run should start later** (say at night), first check whether the Mac goes to sleep (`pmset -g | grep sleep`), and suggest a solution that does not depend on your session. In the night of the change to or from daylight saving time an hour is missing or comes twice.
@@ -300,7 +303,7 @@ Then ask in one round, each with a recommendation:
 
 If the user wants to hear answers spoken instead of producing an audiobook, the guide in [integrations/claude-code/README.md](integrations/claude-code/README.md) applies. While doing so:
 
-- **The hooks in `~/.claude/settings.json` are outside this folder.** Show the entry first and enter it only with the user's consent; existing hooks stay. Paths absolute, with the folder of this repo.
+- **The hooks in `~/.claude/settings.json` are outside this folder.** Register them with `<folder>/.venv/bin/python <folder>/integrations/claude-code/claude_speak.py register`: without `--apply` the command only shows what would change and names a check value. Show that to the user and only with their consent call the same command with `--apply <check value>`; if the file has changed in the meantime, it writes nothing. Existing hooks stay, a backup is made before writing. Ask with a recommendation whether every session should speak from the start (`--always-on`, about 1,000 tokens per session) and whether Claude should announce when it waits for an approval (`--announce-waiting`). If the command reports a conflict with another installation, do not take `--switch` on your own, ask. If `--apply` ends with "Writing failed", the sandbox of your shell tool probably locks `~/.claude`; then give the user the command for the terminal.
 - **Do not start `speak.sh` from your own shell tool** if it runs in a sandbox: Metal and Unix sockets are missing there, and a service started that way reports only errors. The first start is done by the hook or by the user in the terminal (`<folder>/speak.sh --wait "This is a test."`). If the service already ran from the sandbox, `<folder>/speak.sh --quit` in the terminal ends it.
 - **After an update** `<folder>/speak.sh --quit`; the next job then loads the new code.
 

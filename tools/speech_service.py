@@ -1,14 +1,16 @@
 """
 speech_service.py - Qwen3-TTS as a speech service: text in, speech right out of the speaker
 
-Called by speak.sh and runs in the venv .venv of this directory. Meant for short texts
-that should be audible at once, such as the answers of an AI assistant. For long texts
-narrate.sh remains the way (MP3, resume after an abort).
+Called by speak.sh and runs in the venv .venv of this directory, in the Mac app in the
+Python of its bundle. Meant for short texts that should be audible at once, such as the
+answers of an AI assistant. For long texts narrate.sh remains the way (MP3, resume after
+an abort).
 
 Usage:
     .venv/bin/python tools/speech_service.py [-v VOICE] [-t TEMPO] [--louder DB] [--keep-breath]
         [--wait | --deliver | --file] [--source ID [--announce TEXT]] [TEXT | -]
-    .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]] | --status | --quit
+    .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]] | --status
+    .venv/bin/python tools/speech_service.py --quit | --prestart
 
 Design:
     - A service keeps the model loaded and listens on a Unix socket
@@ -25,15 +27,22 @@ Design:
       previous one is already playing. Short sentences are merged with the next one,
       otherwise the output sounds choppy. Synthesis, check per chunk and voice clone
       come from qwen.py, so that there is only one Qwen path.
-    - Tempo as in narrate.sh via ffmpeg atempo (pitch stays the same), breath
-      attenuated as there via breath.py; --keep-breath leaves it unchanged.
-    - --louder DB raises the voice, say against music in the background; a limiter
-      keeps the peaks below LIMIT_DB. Without the option the level stays as produced.
+    - Tempo as in narrate.sh via ffmpeg atempo (pitch stays the same); without ffmpeg
+      it stays at tempo 1. Breath attenuated as there via breath.py; --keep-breath leaves
+      it unchanged. If breath.py or its model is missing (say without PyTorch in the
+      bundle of the app), the service speaks with breath, and the status reports
+      "breath": "missing" or "error".
+    - --louder DB raises the voice, say against music in the background; a limiter in
+      numpy keeps the peaks below LIMIT_DB (amplify, without ffmpeg). Without the option
+      the level stays as produced.
+    - In the bundle of the app, VERSION lies next to the core. If it changes because an
+      update replaced the bundle, the service ends as soon as it had nothing to do for
+      CORE_REST seconds; the next job starts the new state.
     - Playback via the AudioPlayer of mlx-audio (sounddevice, buffered). With --deliver
       the service plays nothing but writes the audio sentence by sentence as 16-bit PCM
       (24 kHz, mono) to stdout. Called over ssh, a Mac computes this way for another
       device that plays the audio itself; queue and stop per source still apply.
-      With --file the call stores the audio as MP3 (without ffmpeg as WAV) in FILE_DIR
+      With --file the call stores the audio as MP3 (via soundfile, else as WAV) in FILE_DIR
       and prints the path, for interfaces that play an audio file inside the answer
       (such as T3 Code on a phone). What the service plays itself it stores as PCM in
       LAST_PCM, also when aborted; the "Replay" shortcut of the hook script plays it again.
@@ -50,9 +59,13 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     {"cmd": "speak", "text": "...", "voice": "narrator", "tempo": 1.2, "louder": 0,
      "source": "", "announce": "", "keep_breath": false, "wait": false}
     {"cmd": "stop", "source": "", "else_current": false} | {"cmd": "status"} | {"cmd": "quit"}
+    The reply to status names state, error, load_time_s, speaking, queue, last_job, plus
+    version (VERSION in the bundle, empty in a clone), core (path of this file) and breath
+    ("loading", "on", "missing", "error").
     A stop with source aborts only the jobs with the same source, without source all.
     With else_current it hits, if the source has nothing, the job of another source that
-    the service is playing itself right now. The reply names in "hit" what it hit: own, current, none, all.
+    the service is playing itself right now. The reply names in "hit" what it hit: own,
+    current, none, all.
     The announce text is put in front when another source spoke audibly last.
     With "deliver": true (not together with wait) the service replies with the header
     line {"ok": true, "format": "s16le", "rate": 24000, "channels": 1}, then raw audio
@@ -96,6 +109,7 @@ IDLE_NAME = "SPEECH_SERVICE_IDLE"
 IDLE_MIN = 60.0
 START_WAIT = 15.0  # seconds a call waits for the freshly started service
 QUIT_WAIT = 10.0  # seconds --quit waits for the end of the service
+CORE_REST = 5.0  # seconds without a job before the service ends because of a replaced core
 MIN_SENTENCE = 40  # shorter sentences are merged with the next one
 PAUSE_SENTENCE = 0.25
 PAUSE_PARAGRAPH = 0.6
@@ -104,6 +118,8 @@ MAX_REQUEST = 1_000_000  # bytes per request
 # -14 LUFS; +8 dB with limiter brought the German marketing.wav to -14 LUFS (2026-11-26)
 MAX_LOUDER = 15.0
 LIMIT_DB = -1.5  # ceiling of the limiter, headroom to 0 dBFS for peaks between the samples
+LIMIT_LOOKAHEAD = 0.005  # seconds the limiter lowers before a peak (attack of alimiter)
+LIMIT_RELEASE = 120.0  # dB per second by which the attenuation goes back afterwards
 DELIVER_TIMEOUT = 120.0  # seconds sendall waits for a reading caller with --deliver
 # --file: fixed directory, so that a call as a sandbox exception writes nowhere else
 FILE_DIR = Path.home() / "Library" / "Caches" / "voicemill" / "files"
@@ -130,7 +146,16 @@ log = logging.getLogger("speech_service")
 
 
 def socket_path() -> Path:
-    return Path(os.environ.get("SPEECH_SERVICE_SOCKET", DEFAULT_SOCKET))
+    return Path(os.environ.get("SPEECH_SERVICE_SOCKET") or DEFAULT_SOCKET)
+
+
+def core_version() -> str:
+    """Content of VERSION next to the core, which app/build.sh writes into the bundle (vX.Y.Z);
+    empty in a clone. No git: without Command Line Tools /usr/bin/git opened an install dialog."""
+    try:
+        return (SCRIPT.parent.parent / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 def config_path() -> Path:
@@ -258,33 +283,64 @@ def voices() -> list[str]:
     return sorted(f.stem for f in qwen.VOICES_DIR.glob("*.wav"))
 
 
-def filter_chain(tempo: float, louder: float) -> str:
-    """ffmpeg filter for tempo and gain; empty if both are neutral."""
-    filter_: list[str] = []
-    if abs(tempo - 1.0) >= 0.01:
-        filter_.append(f"atempo={tempo}")
-    if louder > 0:
-        # The limiter catches the peaks that the gain lifts above 0 dBFS;
-        # level=false, otherwise it evens out the loudness again by itself
-        filter_.append(f"volume={louder}dB,alimiter=limit={LIMIT_DB}dB:level=false")
-    return ",".join(filter_)
+def filter_chain(tempo: float) -> str:
+    """ffmpeg filter for the tempo; empty at tempo 1. The gain is computed by amplify()."""
+    return f"atempo={tempo}" if abs(tempo - 1.0) >= 0.01 else ""
 
 
-def postprocess(audio: np.ndarray, tempo: float, louder: float) -> np.ndarray:
-    """Tempo via ffmpeg atempo (as narrate.sh) and gain by LOUDER dB with a limiter;
-    unchanged without ffmpeg."""
-    chain = filter_chain(tempo, louder)
-    if not chain:
+def amplify(audio: np.ndarray, db: float) -> np.ndarray:
+    """Raise by DB, a limiter with lookahead keeps the peaks at LIMIT_DB.
+
+    Without ffmpeg, so that the app speaks as loud as the clone even without Homebrew. For
+    each sample the needed attenuation in dB is determined; the maximum over a window of
+    twice LIMIT_LOOKAHEAD, averaged over LIMIT_LOOKAHEAD, starts the attenuation before the
+    peak and is never below the needed value. Afterwards it goes back by LIMIT_RELEASE dB
+    per second, like the release of alimiter. Without gain the audio stays unchanged."""
+    if db <= 0 or not len(audio):
         return audio
-    try:
-        out = subprocess.run(
-            ["ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(qwen.SAMPLE_RATE), "-ac", "1",
-             "-i", "pipe:0", "-af", chain, "-f", "f32le", "pipe:1"],
-            input=audio.astype(np.float32).tobytes(), capture_output=True, check=True)
-    except (OSError, subprocess.CalledProcessError) as e:
-        log.warning("Tempo and volume not applicable (%s), speaking unchanged", e)
-        return audio
-    return np.frombuffer(out.stdout, dtype=np.float32)
+    # A NaN or Inf would otherwise run through cummax and cumsum into the whole rest of the chunk
+    x = np.nan_to_num(audio.astype(np.float32), nan=0.0, posinf=1.0, neginf=-1.0)
+    x *= np.float32(10 ** (db / 20))
+    needed = np.maximum(0.0, 20 * np.log10(np.maximum(np.abs(x), 1e-9)) - LIMIT_DB)
+    if not needed.any():
+        return x
+    lookahead = max(1, int(LIMIT_LOOKAHEAD * qwen.SAMPLE_RATE))
+    # window[j] is the maximum of needed[j-lookahead+1 .. j+lookahead-1]; padded on the right
+    # so far that the mean below finds lookahead values even for the last sample
+    padded = np.pad(needed, (lookahead - 1, 2 * lookahead - 2))
+    window = np.lib.stride_tricks.sliding_window_view(padded, 2 * lookahead - 1).max(axis=1)
+    # Release: e[n] = max over k <= n of (f[k] - r * (n - k)), that is cummax(f + r*k) - r*n
+    r = LIMIT_RELEASE / qwen.SAMPLE_RATE
+    k = np.arange(len(window), dtype=np.float64)
+    envelope = np.maximum.accumulate(window + r * k) - r * k
+    # Moving mean over the next lookahead values of envelope, per sample of the audio
+    total = np.concatenate([[0.0], np.cumsum(envelope)])
+    n = np.arange(len(x))
+    mean = (total[n + lookahead] - total[n]) / lookahead
+    return (x * (10 ** (-mean / 20))).astype(np.float32)
+
+
+def postprocess(audio: np.ndarray, tempo: float, db: float) -> np.ndarray:
+    """Tempo via ffmpeg atempo (as narrate.sh), then gain by DB with a limiter (amplify).
+    Without ffmpeg the tempo stays as produced; that goes into the log once per service,
+    not with every sentence."""
+    global _tempo_reported
+    chain = filter_chain(tempo)
+    if chain:
+        try:
+            out = subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(qwen.SAMPLE_RATE), "-ac", "1",
+                 "-i", "pipe:0", "-af", chain, "-f", "f32le", "pipe:1"],
+                input=audio.astype(np.float32).tobytes(), capture_output=True, check=True)
+            audio = np.frombuffer(out.stdout, dtype=np.float32)
+        except (OSError, subprocess.CalledProcessError) as e:
+            if not _tempo_reported:
+                log.warning("Tempo not applicable (%s), speaking at tempo 1", e)
+                _tempo_reported = True
+    return amplify(audio, db)
+
+
+_tempo_reported = False  # postprocess: if ffmpeg is missing, that goes into the log only once
 
 
 # --- Service ---------------------------------------------------------------------------
@@ -357,6 +413,10 @@ class Service:
         # without a lock both close the same stream (AttributeError in stop_stream).
         # Every access that starts or closes the stream therefore runs under it.
         self._player_lock = threading.Lock()
+        # State of the core at the start; if it changes (the app was replaced), the service ends
+        self.version = core_version()
+        self.breath = "loading"  # "on", "missing" or after an error "error"
+        self.attenuate = None  # from breath.py, set after the model is loaded
 
     # Network
     def run(self) -> int:
@@ -400,6 +460,10 @@ class Service:
                     if self._idle_over():
                         log.info("%d s without a job, service ends", self.idle)
                         break
+                    if self._core_replaced():
+                        log.info("Core replaced from %s to %s, service ends; the next job "
+                                 "starts the new one", self.version, core_version() or "?")
+                        break
                     continue
                 threading.Thread(target=self._connection, args=(conn,), daemon=True).start()
         finally:
@@ -416,6 +480,16 @@ class Service:
     def _idle_over(self) -> bool:
         return (not self.speaking and self.jobs.empty()
                 and time.monotonic() - self.active > self.idle)
+
+    def _core_replaced(self) -> bool:
+        """Only with VERSION (bundle of the app): if an update replaced the bundle, a delayed
+        import would otherwise load modules of the new state into the old process. A clone has
+        no VERSION; there it stays with --quit after git pull. Only CORE_REST seconds after the
+        last job: between taking a job out of the queue and speaking = True the queue is
+        empty without the service being free."""
+        return (bool(self.version) and not self.speaking and self.jobs.empty()
+                and time.monotonic() - self.active > CORE_REST
+                and core_version() != self.version)
 
     def _connection(self, conn: socket.socket) -> None:
         with conn:
@@ -442,7 +516,8 @@ class Service:
         if cmd == "status":
             return {"ok": True, "state": self.state, "error": self.error,
                     "load_time_s": round(self.load_time, 1), "speaking": self.speaking,
-                    "queue": self.jobs.qsize(), "last_job": self.last}
+                    "queue": self.jobs.qsize(), "last_job": self.last,
+                    "version": self.version, "core": str(SCRIPT), "breath": self.breath}
         if cmd == "stop":
             try:
                 source = _field(request, "source", str, "")
@@ -598,12 +673,13 @@ class Service:
             from mlx_audio.utils import load_audio
 
             model = load_model(qwen.MODEL)
-            from breath import attenuate
         except Exception as e:  # every loading error should reach the caller
             self.state, self.error = "error", f"Model cannot be loaded: {e}"
+            self.breath = "missing"
             log.error("%s", self.error)
             self._stop()
             return
+        self.attenuate = self._breath_load()
         self.load_time = time.monotonic() - start
         self.player = AudioPlayer(sample_rate=qwen.SAMPLE_RATE)
         self.state = "ready"
@@ -627,7 +703,7 @@ class Service:
                             encoding="utf-8").strip())
                 job.text = text_with_announcement(job, self.last_source)
                 self._speak(model, job, *refs[job.voice],
-                            None if job.keep_breath else attenuate)
+                            None if job.keep_breath else self.attenuate)
                 if job.result.get("audio_s"):
                     self.last_source = job.source
             except Exception as e:
@@ -645,6 +721,21 @@ class Service:
                 self.speaking = False
                 self.active = time.monotonic()
                 job.done.set()
+
+    def _breath_load(self):
+        """attenuate from breath.py, or None if the detection is missing (say without PyTorch in
+        the bundle of the app). The service then speaks without attenuation; the status names it."""
+        try:
+            from breath import attenuate
+        # Broad, because behind breath.py stand torch, torchaudio and librosa, which fail on import
+        # in many ways; each of these errors should cost only the attenuation, not the service.
+        # The status and check in the hook script name it
+        except Exception as e:
+            log.warning("Breath attenuation not available, speaking with breath: %s", e)
+            self.breath = "missing"
+            return None
+        self.breath = "on" if attenuate is not None else "missing"
+        return attenuate
 
     def _speak(self, model, job: Job, ref_audio, ref_text: str, attenuate) -> None:
         # The lock is taken before the first chunk: if the job waits, the computing after it
@@ -723,7 +814,17 @@ class Service:
                 continue
             if attenuate is not None:
                 t = time.monotonic()
-                audio, _ = attenuate(audio, qwen.SAMPLE_RATE)
+                try:
+                    audio, _ = attenuate(audio, qwen.SAMPLE_RATE)
+                except Exception:
+                    # Say the model of the detection cannot be loaded because the network is
+                    # missing: the sentence then sounds with breath instead of the whole job
+                    # failing. Afterwards the attenuation stays off until the service restarts,
+                    # otherwise every sentence would retry the download and write the same error
+                    # into the log
+                    log.exception("Breath not attenuated, off until the service restarts")
+                    self.breath = "error"
+                    self.attenuate = attenuate = None
                 breath += time.monotonic() - t
             audio = postprocess(audio, job.tempo, job.louder)
             pause = PAUSE_PARAGRAPH if paragraph_end else PAUSE_SENTENCE
@@ -902,8 +1003,9 @@ def receive(request: dict, output) -> int:
 
 
 def file_write(request: dict) -> Path | None:
-    """Fetch the audio as with --deliver and store it as MP3 in FILE_DIR, without ffmpeg as
-    WAV. Meant for interfaces that play an audio file inside the answer, say on a phone.
+    """Fetch the audio as with --deliver and store it as MP3 (via soundfile) in FILE_DIR, if
+    libsndfile cannot write MP3, as WAV.
+    Meant for interfaces that play an audio file inside the answer, say on a phone.
     This call deletes files older than FILE_AGE; None if no audio came."""
     buffer = io.BytesIO()
     if receive(request, buffer) != 0:
@@ -923,13 +1025,17 @@ def file_write(request: dict) -> Path | None:
     name = f"speak-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     target = FILE_DIR / f"{name}.mp3"
     try:
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "s16le", "-ar", str(qwen.SAMPLE_RATE),
-                        "-ac", "1", "-i", "pipe:0", "-b:a", "64k", "-y", str(target)],
-                       input=pcm, capture_output=True, check=True)
+        # libsndfile in the wheel of soundfile writes MP3 (LAME), ffmpeg is not needed for it.
+        # Level 0.6 gives 64 kbit/s at 24 kHz mono (measured 2026-11-29)
+        import soundfile as sf
+        sf.write(str(target), np.frombuffer(pcm, dtype="<i2"), qwen.SAMPLE_RATE, format="MP3",
+                 subtype="MPEG_LAYER_III", bitrate_mode="CONSTANT", compression_level=0.6)
         return target
-    except (OSError, subprocess.CalledProcessError) as e:
+    # LibsndfileError is a RuntimeError (libsndfile without MP3), TypeError reports an older
+    # soundfile without bitrate_mode, ValueError an unknown format, OSError the disk
+    except (OSError, RuntimeError, TypeError, ValueError) as e:
         log.warning("No MP3 (%s), storing WAV", e)
-        target.unlink(missing_ok=True)  # an aborted ffmpeg would otherwise leave half an MP3
+        target.unlink(missing_ok=True)  # otherwise half an MP3 would stay behind
     target = target.with_suffix(".wav")
     with wave.open(str(target), "wb") as w:
         w.setnchannels(1)
@@ -939,9 +1045,9 @@ def file_write(request: dict) -> Path | None:
     return target
 
 
-def service_start() -> bool:
+def service_start(wait: bool = True) -> bool:
     """Start the service in the background if it is not running; True as soon as it is
-    reachable."""
+    reachable. Without wait the call returns right after the start (--prestart)."""
     path = socket_path()
     if _reachable(path):
         return True
@@ -950,6 +1056,8 @@ def service_start() -> bool:
         subprocess.Popen([sys.executable, str(SCRIPT), "--serve"], stdin=subprocess.DEVNULL,
                          stdout=log_file, stderr=log_file, start_new_session=True,
                          env={**os.environ, "HF_HUB_VERBOSITY": "error"})
+    if not wait:
+        return True
     deadline = time.monotonic() + START_WAIT
     while time.monotonic() < deadline:
         if _reachable(path):
@@ -977,12 +1085,15 @@ def main() -> int:
                         help="do not play the audio but write it as 16-bit PCM (24 kHz, mono) "
                              "to stdout, say for a player on another device")
     parser.add_argument("--file", action="store_true",
-                        help="do not play the audio but store it as MP3 (without ffmpeg as "
-                             f"WAV) under {FILE_DIR} and print the path")
+                        help="do not play the audio but store it as MP3 (else as WAV) under "
+                             f"{FILE_DIR} and print the path")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--stop", action="store_true", help="abort the output, empty the queue")
     group.add_argument("--status", action="store_true", help="show the state of the service")
     group.add_argument("--quit", action="store_true", help="end the service")
+    group.add_argument("--prestart", action="store_true",
+                       help="start the service if it is not running and return at once; "
+                            "the model loads while the caller keeps working")
     group.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--source", default="",
                         help="ID of the caller, such as a session; --stop with --source "
@@ -1004,6 +1115,16 @@ def main() -> int:
     if args.serve:
         idle = args.idle if args.idle is not None else idle_default()
         return Service(socket_path(), idle).run()
+
+    if args.prestart:
+        # For the hook that starts the service while Claude is still writing: a job only comes
+        # with the answer, and without a job the service ends after the idle time
+        try:
+            service_start(wait=False)
+        except OSError as e:
+            log.error("Service cannot be started: %s", e)
+            return 1
+        return 0
 
     if args.stop or args.status or args.quit:
         else_current = args.stop and args.else_current

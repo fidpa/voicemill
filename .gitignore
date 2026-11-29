@@ -12,6 +12,12 @@ __pycache__/
 # Linter cache
 .ruff_cache/
 
+# Mac app: app/build.sh builds outside the repo, these patterns catch a build that lands here
+# after all
+*.app
+*.dmg
+*.dmg.sha256
+
 # Private working notes and drafts, not for the public repo
 CLAUDE.md
 LINKEDIN_POST.md

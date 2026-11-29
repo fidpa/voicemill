@@ -3,7 +3,7 @@ test_readaloud.py - read-aloud text and check against expected output
 
 Produces the test PDF (sample_pdf.py), sends it through readaloud.py like narrate.sh
 does, then through check.py, and compares both outputs character by character with
-tests/expected/. Narration stays out: it needs MLX and about 2 GB of models, the
+tests/expected/. Narration stays out: it needs MLX and about 3 GB of models, the
 read-aloud text only PyMuPDF.
 
 Usage:

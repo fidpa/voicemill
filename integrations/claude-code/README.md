@@ -40,9 +40,45 @@ of only one of them per device.
 ./speak.sh --wait -v marketing -t 1.1 --louder 8 "The speech service is working."
 ```
 
-The first call loads the model and therefore takes longer.
+The first call loads the model and therefore takes longer. Beforehand, with progress:
+`.venv/bin/python tools/models.py load` (about 3 GB; `check` instead of `load` shows whether
+everything is there, without asking the network). If you abort, the next call loads the started
+file again; Hugging Face does not resume a file.
 
-**2. Register the hooks** in `~/.claude/settings.json` under `hooks`; existing entries stay.
+**2. Register the hooks and link the command, with one command**, in the repo directory:
+
+```bash
+.venv/bin/python integrations/claude-code/claude_speak.py register
+```
+
+The command shows what it would enter in `~/.claude/settings.json` and where it would link
+`speak.md`, and names a check value. It changes nothing. It writes only with
+`--apply <check value>` and the same options, and only if file and link are still as they were
+when shown; Claude Code writes the file itself in between. Before writing it puts a backup
+`settings.json.voicemill-<date>-<time>` next to it (permissions 600, the last five stay). If
+`settings.json` is a symlink, say from a repo with dotfiles, it writes its target, and the link
+stays. Running sessions usually take over changed hooks at once
+([hook docs](https://code.claude.com/docs/en/hooks.md)), otherwise start a new one.
+
+| Option | Effect |
+|---|---|
+| `--always-on` | also the SessionStart hook (see "Optional: always on" below) |
+| `--announce-waiting` | also the Notification hook (see "Optional: notice when Claude waits") |
+| `--switch` | switch entries of another installation (a second clone, the Mac app) to this one; without the option the command reports them as a conflict and changes nothing |
+| `--apply [CHECK_VALUE]` | write; without a check value with the state at the call |
+| `--json` | result as JSON, for the Mac app |
+
+Registered are the Python and the script of this installation, with a guard in front: if one of
+the two is missing, say after deleting or moving the directory, the hook ends quietly instead of
+reporting an error with every input. Other hooks and fields such as `async` stay as they are.
+`--switch` replaces only Python and script in a foreign entry; a prefix such as
+`SPEAK_DEVICES='here macbook'`, an `env` or `cd x &&` in front and the subcommand stay. If two
+entries stand there for the same event, one stays, otherwise every answer would speak twice.
+`unregister` (also only with `--apply`) takes the entries and the link of this installation out
+again. An entry that calls something besides this script (`afplay x && … stop`) neither command
+removes; they report it as a conflict.
+
+By hand it goes like this, in `~/.claude/settings.json` under `hooks`; existing entries stay.
 Replace `<REPO>` by the absolute path of this repo:
 
 ```json
@@ -134,7 +170,8 @@ twice. The rule for it is in `speak.md` ("Before a question"). The entry with th
 transcript before the notice arrives: in Stimmwerk on 2026-11-28 it was there six seconds
 earlier.
 
-**3. Link the command**, for all projects or for one only:
+**3. Link the command** (`register` already does this for all projects), by hand for all
+projects or for one only:
 
 ```bash
 ln -s <REPO>/integrations/claude-code/speak.md ~/.claude/commands/speak.md
@@ -158,6 +195,11 @@ takes over the next start.
 | End the service | `./speak.sh --quit`; otherwise it ends 20 minutes after the last job (inputs without a spoken answer do not count; adjustable with `SPEECH_SERVICE_IDLE`) |
 
 The mode applies per session.
+
+**Marker of Stimmwerk:** The stop hook also reads `<!-- sprechen: … -->`, the marker of
+[Stimmwerk](https://github.com/fidpa/stimmwerk), the German original. Whoever works on the code
+of Stimmwerk with these hooks reads it there in docs, command and tests, and Claude then often
+adopts it. It is still spoken with the voices of voicemill.
 
 **Answer without a speech marker:** If Claude forgets the marker in conversation mode, say after
 a long chain of tool calls, the stop hook says "Done, the answer is in the text." and writes a
@@ -252,6 +294,12 @@ of the Mac on which the service runs: the service reads it itself, also when ano
 starts it over ssh. It counts from the next start, `./speak.sh --quit` ends the running one. A
 number below 60, not a number or `inf` does not count; that is then in the log of the service.
 
+Without a longer idle time the **prestart** helps: if a session is in mode on or file, the
+SessionStart and the prompt hook start the service when it is off on this Mac
+(`./speak.sh --prestart`, returns at once). The model then loads while Claude writes, instead of
+only with the answer. Without a job the service ends after the idle time as usual. In remote
+mode and on a muted device the hook prestarts nothing.
+
 **Volume:** The German voices of Stimmwerk were at about −21 LUFS, music on streaming services
 is at about −14 LUFS. With 8 dB the German `marketing.wav` was at −14.0 LUFS (measured on
 2026-11-26). The English voices are not measured yet. If the voice still gets lost next to loud
@@ -287,7 +335,10 @@ ssh <MAC> '<REPO>/.venv/bin/python -c "import mlx.core as mx; print(mx.default_d
    or newer (option `-ch_layout`) and under macOS drops the first seconds of a stream that
    arrives only bit by bit; therefore `ffmpeg` first there. Checked in Stimmwerk are `paplay`
    under Linux and `ffmpeg` 9.1 under macOS; `pw-play` and `aplay` are unchecked (as of
-   2026-11-27).
+   2026-11-27). If `ffmpeg` and `ffplay` are missing on a Mac, the Python of the core plays via
+   sounddevice, in the clone from `.venv`; checked in Stimmwerk on 2026-11-29 directly on the
+   Mac. On a device from `SPEAK_DEVICES` the player takes the Python of the Mac app if it lies
+   there under `/Applications`; this way over ssh is unchecked.
 3. Register the hooks as above, with `python3` instead of `.venv/bin/python` and the variables
    in front:
 
@@ -454,9 +505,9 @@ under `env`, over that those before the command of the stop hook. Per line it re
 
 | Area | Content |
 |---|---|
-| `Hooks` | which events call this script, Stop and UserPromptSubmit are required; plus variables that differ between the hooks (see below) |
+| `Hooks` | which events call this script, Stop and UserPromptSubmit are required; plus variables that differ between the hooks (see below), hooks whose Python or script does not exist, and several registered installations (then every answer would speak twice) |
 | `Variable` | the settings the stop hook runs with |
-| `Version` | state of this clone (`git describe`) |
+| `Version` | state of this clone (`git describe`), in the Mac app from the file `VERSION` |
 | `Compute` | with `SPEAK_REMOTE`: whether ssh answers, state of the clone there and state of the service; otherwise the service here. `off` is not an error, the first job starts it |
 | `Player` | in remote mode the player here |
 | `Device` | per device from `SPEAK_DEVICES`: idle time and player, or that ssh does not answer. A sleeping device is only a notice as long as another one answers |
@@ -468,9 +519,16 @@ they differ, that is an error. If voice, tempo or volume differ between Stop and
 that is only a notice.
 
 If something is missing, the line contains `ERROR:`, and the command ends with exit 1;
-`Notice:` does not change the exit code. Limit: the command does not read hooks in the settings
-of a project (`.claude/settings.json`) or in `settings.local.json`; if they are registered only
-there, it reports them as missing.
+`Notice:` does not change the exit code. `check --json` prints the same as one JSON line, with
+`lines` (area, level, text), `core` (this script) and `hooks_core` (the scripts that
+`settings.json` calls). Limit: `check` does not read hooks in the settings of a project
+(`.claude/settings.json`) or in `settings.local.json`; if they are registered only there, it
+reports them as missing.
+
+**Setting values:** `claude_speak.py set NAME=VALUE` writes a line into the settings file (see
+"Settings"), leaves comments and other lines alone and reports when `env` or a prefix in
+`settings.json` overrides the value; `NAME=` without a value removes the line. If the file is a
+symlink, the command writes its target.
 
 ## Symptoms
 

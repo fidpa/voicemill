@@ -29,9 +29,9 @@ For the rest of this session, until `/speak` or `/speak off`, the following appl
    Find `<REPO>` once per session. This file lies in the repo under
    `integrations/claude-code/speak.md` and is usually linked in:
    `readlink -f .claude/commands/speak.md || readlink -f ~/.claude/commands/speak.md`
-   gives the target, `<REPO>` is the part before it. The command prints the path of an MP3,
-   or of a WAV if ffmpeg is missing. On a device without MLX it fetches the sound from the Mac
-   that computes.
+   gives the target, `<REPO>` is the part before it. The command prints the path of an MP3. On
+   a device without MLX it fetches the sound from the Mac that computes; if ffmpeg is missing
+   there, it is a WAV.
 3. Write the answer and, as the last line and alone on that line, embed the file:
    `![Spoken version](<path>)`.
 

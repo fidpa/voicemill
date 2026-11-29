@@ -13,7 +13,12 @@ Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this
     .venv/bin/python integrations/claude-code/claude_speak.py prompt   detect the stop word
     .venv/bin/python integrations/claude-code/claude_speak.py start    mode from the start
     .venv/bin/python integrations/claude-code/claude_speak.py notification  notice while waiting
-    .venv/bin/python integrations/claude-code/claude_speak.py check    check the setup
+    .venv/bin/python integrations/claude-code/claude_speak.py check [--json]  check
+    .venv/bin/python integrations/claude-code/claude_speak.py register [--always-on]
+        [--announce-waiting] [--switch] [--apply [CHECK_VALUE]] [--json]   register the hooks
+    .venv/bin/python integrations/claude-code/claude_speak.py unregister
+        [--apply [CHECK_VALUE]] [--json]                                   unregister the hooks
+    .venv/bin/python integrations/claude-code/claude_speak.py set NAME=VALUE [--json]
     python3 integrations/claude-code/claude_speak.py key-stop  end what is playing here
     python3 integrations/claude-code/claude_speak.py replay    the last answer here once more
     python3 integrations/claude-code/claude_speak.py key-mute  mute or unmute all devices
@@ -37,6 +42,20 @@ together is in README.md next to this file; here only what is needed to read the
   device, player.lock on the device that plays (REMOTE_PLAYER).
 - check is not a hook but a command for the terminal: it reads the hook entries from
   ~/.claude/settings.json and reports per device what is missing (exit 1).
+- register and unregister change settings.json (under CLAUDE_CONFIG_DIR, else ~/.claude) and the
+  link commands/speak.md next to it. Without --apply they only show what would change, with a
+  check value over file, options and link; --apply with this check value writes only if
+  everything is still as it was. Registered are the Python and the script this command runs
+  with, behind a guard that lets the hook end quietly if Python or script are missing (say after
+  deleting the app). Entries of other installations only --switch changes, and in them only
+  Python and script; other hooks, prefixes and fields stay. A command that calls more than
+  this script stays untouched and is a conflict. Before writing a backup is made; a symlink
+  settings.json stays a symlink.
+- set writes a line into the settings file and reports when settings.json overrides the
+  value.
+- The SessionStart and the prompt hook prestart the service in mode on or file
+  (speak.sh --prestart) if it runs here and is not started yet: the model loads while
+  Claude writes.
 - key-stop and replay are for keyboard shortcuts on the device that plays: they act on
   player.lock and LAST_PCM next to it, where the service runs also on its own playback.
 - /speak mute and /speak unmute (or key-mute) create or delete the file MUTE next to
@@ -93,13 +112,18 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+SCRIPT = Path(__file__).resolve()
+# Socket of the speech service, as DEFAULT_SOCKET in speech_service.py (for the prestart)
+SERVICE_SOCKET = Path.home() / "Library" / "Caches" / "voicemill" / "speech_service.sock"
 # SessionStart: the section of speak.md that /speak without an argument loads, without the
 # confirmation; this way speak.md stays the only source of the rules
 COMMAND = Path(__file__).resolve().parent / "speak.md"
@@ -151,7 +175,10 @@ COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.DOTALL)
 # Time in every line: playback.log collects messages of several background processes
 LOG_FORMAT = "%(asctime)s claude_speak: %(message)s"
 LOG_TIME = "%Y-%m-%d %H:%M:%S"
-MARKER = re.compile(r"<!--\s*speak\s*:(.*?)-->", re.DOTALL | re.IGNORECASE)
+# "sprechen" is the marker of Stimmwerk, the German original. Whoever works on its code with
+# these hooks reads it there everywhere, and Claude then often adopts it (measured in the
+# opposite direction on 2026-11-29: 20 of 52).
+MARKER = re.compile(r"<!--\s*(?:speak|sprechen)\s*:(.*?)-->", re.DOTALL | re.IGNORECASE)
 VOICE = "marketing"
 TEMPO = "1.1"
 LOUDER = "8"
@@ -187,6 +214,22 @@ PLAYER = [
      "-f", "s16le", "-ar", "24000", "-ch_layout", "mono", "-"],
 ]
 MACOS_ONLY = "audiotoolbox"
+# Player via sounddevice with the Python of the core, after the others: on a Mac without
+# Homebrew, say with the app only, there is neither ffmpeg nor ffplay. Blocking write, no
+# callback. Without a semicolon and without a single quote, because PLAYER_CHOICE passes it in
+# single quotes to sh and REMOTE_PLAYER_NAME reads up to the next semicolon
+SD_PLAYER_PY = (
+    "import sys\n"
+    "import sounddevice as sd\n"
+    "rest = b\"\"\n"
+    "with sd.RawOutputStream(samplerate=24000, channels=1, dtype=\"int16\") as stream:\n"
+    "    while part := sys.stdin.buffer.read(4800):\n"
+    "        part = rest + part\n"
+    "        whole = len(part) // 2 * 2\n"
+    "        rest = part[whole:]\n"
+    "        stream.write(part[:whole])\n")
+# Python of the app at its default location, for a device that plays over ssh
+APP_PYTHON = "/Applications/voicemill.app/Contents/Resources/python/bin/python3"
 # Device choice: "here" is this device, everything else an ssh target
 HERE = "here"
 IDLE_MAX = 1800
@@ -212,7 +255,9 @@ PLAYER_CHOICE = (
     "exec ffmpeg -v error -f s16le -ar 24000 -ac 1 -i - -f audiotoolbox -; "
     "elif command -v ffplay >/dev/null 2>&1; then "
     "exec ffplay -nodisp -nostats -autoexit -loglevel error -f s16le -ar 24000 -ch_layout mono -; "
-    "else echo 'no player (paplay, ffmpeg, ffplay)' >&2; exit 127; fi")
+    f"elif [ -x {shlex.quote(APP_PYTHON)} ]; then "
+    f"exec {shlex.quote(APP_PYTHON)} -I -B -c '{SD_PLAYER_PY}'; "
+    "else echo 'no player (paplay, ffmpeg, ffplay, voicemill.app)' >&2; exit 127; fi")
 # Lock on the device that plays: answers of several computers that land there would otherwise
 # sound over each other. Several computers compute on the same Mac, one after another; the
 # buffers of ssh, however, hold up to two MB, about 40 seconds of sound. macOS has no
@@ -358,7 +403,7 @@ REMOTE_MUTE_ON = (f'mkdir -p "$HOME/.cache/voicemill" && date +%s > {REMOTE_MUTE
 REMOTE_MUTE_OFF = f"rm -f {REMOTE_MUTE}"
 REMOTE_MUTE_READ = f'if [ -e {REMOTE_MUTE} ]; then echo "mute $(head -c 20 {REMOTE_MUTE})"; fi'
 # For check: the same search, only printing the name instead of playing, plus the lock
-REMOTE_PLAYER_NAME = (REMOTE_PATH + re.sub(r"exec (\w+)[^;]*;", r"printf %s \1;", PLAYER_CHOICE)
+REMOTE_PLAYER_NAME = (REMOTE_PATH + re.sub(r"exec (\S+)[^;]*;", r"printf %s \1;", PLAYER_CHOICE)
                       + f"; if {LOCK_AVAILABLE}; then echo ' with lock'; "
                       "else echo ' without lock (no python3)'; fi")
 # Entries in settings.json and the subcommand each event calls
@@ -593,6 +638,37 @@ def speak_sh() -> Path:
     return Path(os.environ.get("VOICEMILL_DIR", REPO)) / "speak.sh"
 
 
+def in_bundle(dir: Path) -> bool:
+    """Does the core lie in the bundle of the app (app/build.sh)? Recognized as in speak.sh by
+    VERSION and by the path, so that a directory python/ next to a clone never counts."""
+    return (dir / "VERSION").is_file() and ".app/Contents/Resources/" in f"{dir}/"
+
+
+def core_python() -> Path | None:
+    """Python with which speak.sh starts the service: .venv in the clone, in the bundle the
+    Python next to the core. None if no service can run on this device (say Linux)."""
+    dir = speak_sh().parent
+    venv = dir / ".venv" / "bin" / "python"
+    if venv.exists():
+        return venv
+    bundled = dir.parent / "python" / "bin" / "python3"
+    if in_bundle(dir) and bundled.exists():
+        return bundled
+    return None
+
+
+def bundle_shield() -> None:
+    """In the bundle: the user's environment stays out, and no Python of this script, not
+    even one of its children with sys.executable, writes bytecode into the signed bundle."""
+    if not in_bundle(REPO):
+        return
+    for name in ("PYTHONPATH", "PYTHONHOME"):
+        os.environ.pop(name, None)
+    os.environ["PYTHONNOUSERSITE"] = "1"
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    sys.dont_write_bytecode = True
+
+
 def invoke(args: list[str], text: str | None = None) -> int:
     script = speak_sh()
     if not script.is_file():
@@ -638,8 +714,14 @@ def player_command() -> list[str] | None:
     own = os.environ.get("SPEAK_PLAYER")
     if own:
         return shlex.split(own)
-    return next((p for p in PLAYER if shutil.which(p[0])
-                 and (MACOS_ONLY not in p or sys.platform == "darwin")), None)
+    found = next((p for p in PLAYER if shutil.which(p[0])
+                  and (MACOS_ONLY not in p or sys.platform == "darwin")), None)
+    if found is None and sys.platform == "darwin" and (py := core_python()) is not None:
+        # Mac without ffmpeg, say with the app only: sounddevice from the Python of the core
+        # -I: with -c the working directory would otherwise stand first in sys.path, and a file
+        # sounddevice.py in the project of Claude Code would be imported instead of the real one
+        return [str(py), "-I", "-B", "-c", SD_PLAYER_PY]
+    return found
 
 
 def compute_command(args: list[str]) -> list[str]:
@@ -751,7 +833,8 @@ def play(job: dict) -> int:
         player = player_command() if device in (None, HERE) else ["ssh", *SSH_OPTIONS, device,
                                                                    REMOTE_PLAYER]
         if not player:
-            log.error("no player (paplay, pw-play, aplay, ffmpeg, ffplay, SPEAK_PLAYER)")
+            log.error("no player (paplay, pw-play, aplay, ffmpeg, ffplay, sounddevice, "
+                      "SPEAK_PLAYER)")
             return 1
         name = player[0]
         if device in (None, HERE):
@@ -984,10 +1067,11 @@ def key_stop() -> int:
     Waiting answers stay, as with the stop word without own output."""
     # The service first, as with the stop word: if its answer waits for the lock, an ended
     # holder frees it, and a stop after that would hit the waiting answer. A source without
-    # jobs: this way --else-current hits only what the service plays itself. Without .venv
-    # no service runs here (say a device that only plays)
+    # jobs: this way --else-current hits only what the service plays itself. Without a
+    # Python for the service (.venv in the clone, Python in the bundle of the app) none runs
+    # here, say on a device that only plays
     hit = ""
-    if (speak_sh().parent / ".venv" / "bin" / "python").exists():
+    if core_python() is not None:
         hit = _stop_here(["--source", KEY_SOURCE, "--else-current"], STOP_TIMEOUT)
     lock = player_lock()
     # If the service played, it held the lock; the next holder in it only waited. Without
@@ -1012,7 +1096,8 @@ def replay() -> int:
         log.error("No answer played on this device yet (%s missing)", sound)
         return 1
     if not player:
-        log.error("no player (paplay, pw-play, aplay, ffmpeg, ffplay, SPEAK_PLAYER)")
+        log.error("no player (paplay, pw-play, aplay, ffmpeg, ffplay, sounddevice, "
+                  "SPEAK_PLAYER)")
         return 1
     if muted_since() is not None:
         # The holder would not play anyway; this way the shortcut says so
@@ -1203,7 +1288,7 @@ def mute_set(mute: bool) -> str:
         commands.append((target, ["ssh", *SSH_OPTIONS, target, command]))
     if mute and player_lock().exists():
         commands.append(("", [sys.executable, "-c", STOP_PY, str(player_lock())]))
-    if mute and (speak_sh().parent / ".venv" / "bin" / "python").exists():
+    if mute and core_python() is not None:
         # Without a source --stop hits all jobs, also the waiting ones
         commands.append(("", ["/bin/bash", str(speak_sh()), "--stop"]))
     reached, missing = [], []
@@ -1492,30 +1577,19 @@ def hooks_read(data: dict) -> tuple[dict[str, str], dict[str, list[str]],
                    if _ours(k)}
     registered: dict[str, list[str]] = {}
     prefixes: dict[str, dict[str, str]] = {}
-    hooks = data.get("hooks") or {}
-    for event, groups in hooks.items() if isinstance(hooks, dict) else ():
-        for group in groups if isinstance(groups, list) else ():
-            for hook in (group.get("hooks") or []) if isinstance(group, dict) else ():
-                command = str(hook.get("command") or "") if isinstance(hook, dict) else ""
-                if "claude_speak.py" not in command:
-                    continue
-                try:
-                    parts = shlex.split(command)
-                except ValueError:
-                    parts = command.split()
-                script = next((i for i, t in enumerate(parts)
-                               if t.endswith("claude_speak.py")), -1)
-                subcommand = parts[script + 1] if 0 <= script < len(parts) - 1 else ""
-                registered.setdefault(event, []).append(subcommand)
-                if subcommand != HOOKS.get(event) or event in prefixes:
-                    continue
-                prefix = prefixes[event] = {}
-                for part in parts:
-                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", part):
-                        break
-                    name, value = part.split("=", 1)
-                    if _ours(name):
-                        prefix[name] = value
+    for e in entries(data):
+        registered.setdefault(e.event, []).append(e.subcommand)
+        if e.subcommand != HOOKS.get(e.event) or e.event in prefixes:
+            continue
+        prefix = prefixes[e.event] = {}
+        try:
+            parts = shlex.split(e.prefix)
+        except ValueError:
+            parts = e.prefix.split()
+        for part in parts:
+            name, _, value = part.partition("=")
+            if _ours(name):
+                prefix[name] = value
     return environment, registered, prefixes
 
 
@@ -1550,6 +1624,13 @@ def _run(command: list[str], deadline: float) -> tuple[int, str, str]:
 
 
 def _version_here() -> str:
+    # VERSION first (bundle of the app): without Command Line Tools git opened a dialog
+    try:
+        version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        version = ""
+    if version:
+        return version
     rc, out, _ = _run(["git", "-C", str(REPO), "describe", "--tags", "--always", "--dirty"],
                       STOP_TIMEOUT)
     return out.strip() if rc == 0 and out.strip() else "unknown"
@@ -1568,21 +1649,36 @@ def _service(rc: int, out: str, error: str) -> tuple[str, bool]:
         return "Service off, starts with the first job", False
     if state == "error" or not status.get("ok"):
         return f"Service with error: {status.get('error') or state}", True
-    return f"Service {state}", False
+    text = f"Service {state}"
+    if status.get("version"):
+        text += f", {status['version']}"
+    if status.get("core"):
+        # Clone and app share the service; which one started it decides what sounds
+        text += f", from {status['core']}"
+    # Without attenuation every breath sounds; a service before v0.3.0 (Stimmwerk v0.20.0)
+    # does not know the field
+    if status.get("breath") in ("missing", "error"):
+        return f"{text}; breath is not attenuated ({status['breath']}, see the log)", True
+    return text, False
 
 
-def check() -> int:
+def check(as_json: bool = False) -> int:
     """Check the setup of this device and report line by line; exit 1 if something is missing.
-    Reads no stdin and belongs to no hook event."""
+    Reads no stdin and belongs to no hook event. With as_json one JSON line at the end
+    instead of the lines (for the Mac app)."""
     problems = 0
     notices = 0
+    lines: list[dict] = []
 
     def report(area: str, text: str, problem: bool = False, notice: bool = False) -> None:
         nonlocal problems, notices
         problems += problem
         notices += notice and not problem
-        level = "ERROR: " if problem else "Notice: " if notice else ""
-        print(f"{area:<9} {level}{text}")
+        level = "error" if problem else "notice" if notice else "ok"
+        lines.append({"area": area, "level": level, "text": text})
+        if not as_json:
+            lead = {"error": "ERROR: ", "notice": "Notice: ", "ok": ""}[level]
+            print(f"{area:<9} {lead}{text}")
 
     path = settings_path()
     try:
@@ -1612,6 +1708,27 @@ def check() -> int:
                        event in HOOKS_REQUIRED)
         for text, problem in _mismatches(environment, prefixes, file):
             report("Hooks", text, problem, notice=True)
+        all_entries = entries(data)
+        for e in all_entries:
+            # A hook on a deleted Python or script fails with every input; with the guard of
+            # register it ends quietly, but then it does not speak either
+            missing = [p for p in (e.python, e.script)
+                       if p and "/" in p and not path_in_hook(p).exists()]
+            if missing:
+                report("Hooks", f"{e.event} calls {', '.join(missing)}, which does not exist",
+                       True)
+        installations = sorted({str(path_in_hook(e.script)) for e in all_entries})
+        if len(installations) > 1:
+            report("Hooks", "several installations registered, every answer would speak twice: "
+                   + ", ".join(installations) + " (register --switch cleans up)", True)
+        else:
+            for event in sorted({e.event for e in all_entries}):
+                count = sum(1 for e in all_entries if e.event == event)
+                if count > 1:
+                    report("Hooks", f"{event} is registered {count} times and would run twice "
+                           "(register cleans up)", True)
+    else:
+        installations = []
     # As with the stop hook: Claude Code gives it its environment including env from
     # settings.json, the prefix before the command comes before both. The environment here
     # stands for that of Claude Code; main has already entered the settings file as defaults
@@ -1633,7 +1750,7 @@ def check() -> int:
                    f"({', '.join(sorted(available))}), SPEAK_VOICE speaks there", True)
 
     here = _version_here()
-    report("Version", f"{here} (this clone)")
+    report("Version", f"{here} ({'this app' if in_bundle(REPO) else 'this clone'})")
     target = os.environ.get("SPEAK_REMOTE", "")
     if target:
         rc, out, error = _run(remote_command(target, ["--status"]), STOP_TIMEOUT)
@@ -1641,7 +1758,10 @@ def check() -> int:
             report("Compute", f"{target}: ssh does not answer ({error})", True)
         else:
             text, problem = _service(rc, out, error)
+            # On the Mac VERSION first, as _version_here: if SPEAK_REMOTE_REPO points into
+            # the bundle of the app, there is no git repo there
             rc_v, version, _ = _run(["ssh", *SSH_OPTIONS, target,
+                                     f"cat {_remote_path('VERSION')} 2>/dev/null || "
                                      f"git -C {_remote_path('')} describe --tags --always --dirty"],
                                     STOP_TIMEOUT)
             version = version.strip() if rc_v == 0 and version.strip() else "unknown"
@@ -1696,7 +1816,8 @@ def check() -> int:
             problem = True
         if device != HERE:
             name = values.get("player", "").strip()
-            parts.append(f"Player {name}" if name else "no player (paplay, ffmpeg, ffplay)")
+            parts.append(f"Player {name}" if name
+                         else "no player (paplay, ffmpeg, ffplay, voicemill.app)")
             problem = problem or not name
         findings.append((f"{device}: {', '.join(parts)}", problem, False))
     none_reached = all(silent_one for _, _, silent_one in findings)
@@ -1705,17 +1826,653 @@ def check() -> int:
     for device, since in silent:
         report("Mute", f"{device}{_since(since)}, /speak unmute lifts it", notice=True)
 
+    if as_json:
+        # hooks_core: the hook scripts that settings.json calls. For sample, mute and replay
+        # the app calls this installation, not necessarily its own
+        print(json.dumps({"ok": not problems, "problems": problems, "notices": notices,
+                          "core": str(SCRIPT), "version": here, "hooks_core": installations,
+                          "lines": lines}, ensure_ascii=False))
+        return 1 if problems else 0
     suffix = f" ({notices} notice{'s' if notices > 1 else ''})" if notices else ""
     print(f"Result: {'all present' if not problems else f'{problems} problem(s)'}{suffix}")
     return 1 if problems else 0
 
 
+# --- Setup: register, unregister, set ----------------------------------------------------
+
+# Fields per event, as in README.md next to this file: Stop and Notification asynchronous, so
+# that Claude Code does not wait; UserPromptSubmit with a short deadline, because it holds up
+# the input
+HOOK_FIELDS: dict[str, dict] = {
+    "Stop": {"async": True},
+    "UserPromptSubmit": {"timeout": 10},
+    "SessionStart": {},
+    "Notification": {"async": True},
+}
+NOTIFICATION_MATCHER = "permission_prompt|elicitation_dialog|elicitation_url_dialog"
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+# How a call of this script is recognized: the path in the repo, not only the file name,
+# which another project can carry too, and a Python before it
+SCRIPT_SUFFIX = "integrations/claude-code/claude_speak.py"
+PYTHON_NAME = re.compile(r"python[0-9.]*")
+OPERATORS = {"&&", "||", ";", "|", "&", "(", ")"}
+BACKUPS = 5  # this many backups of settings.json the setup keeps
+
+
+@dataclass
+class Entry:
+    """A hook entry of this script in settings.json, split into its parts."""
+    event: str
+    group: int
+    hook: int
+    command: str
+    prefix: str  # assignments directly before the call, as raw text as written
+    python: str  # empty if the script itself is the command
+    script: str
+    subcommand: str
+    begin: int = 0  # position in the command at which it begins after the guard
+    call: tuple[int, int] = (0, 0)  # Python with options and script: begin and end
+    # Only [guard;] [PREFIX] PYTHON SCRIPT SUBCOMMAND, nothing else. Another entry the setup
+    # does not remove, it contains foreign commands (afplay x && ...)
+    simple: bool = True
+    exec_form: bool = False  # command and args instead of one line for the shell
+
+    @property
+    def own(self) -> bool:
+        """Does the entry belong to this installation (this script)? A relative path never:
+        hooks run in the directory of the respective project."""
+        path = path_in_hook(self.script)
+        if not path.is_absolute():
+            return False
+        try:
+            return path.resolve() == SCRIPT
+        except OSError:
+            return False
+
+
+def path_in_hook(value: str) -> Path:
+    """Path from a hook command, as the shell resolves it: ~ and $HOME."""
+    return Path(os.path.expandvars(os.path.expanduser(value)))
+
+
+def _words(text: str) -> list[tuple[str, int, int]]:
+    """Words of a command as in the shell, each with begin and end in the text; ;, &&, ||, |, &
+    and parentheses are words of their own. shlex names no positions, and a prefix should stay
+    as raw text: put together anew, SPEAK_DEVICES='here macbook' would become a command
+    name."""
+    words = []
+    i, n = 0, len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if text[i:i + 2] in ("&&", "||"):
+            words.append((text[i:i + 2], i, i + 2))
+            i += 2
+            continue
+        if text[i] in ";|&()":
+            words.append((text[i], i, i + 1))
+            i += 1
+            continue
+        begin, open_quote = i, ""
+        while i < n:
+            char = text[i]
+            if open_quote:
+                if char == open_quote:
+                    open_quote = ""
+                elif char == "\\" and open_quote == '"':
+                    i += 1
+            elif char == "\\":
+                i += 1
+            elif char in "'\"":
+                open_quote = char
+            elif char.isspace() or char in ";|&()":
+                break
+            i += 1
+        words.append((text[begin:i], begin, i))
+    return words
+
+
+def _word(raw: str) -> str:
+    try:
+        parts = shlex.split(raw)
+    except ValueError:
+        return raw
+    return parts[0] if parts else ""
+
+
+def _guard(words: list[tuple[str, int, int]]) -> int:
+    """Number of words of the guard that hook_command puts in front, else 0:
+    [ -x PYTHON ] [&& [ -f SCRIPT ]] || exit 0 ;"""
+    w = [x[0] for x in words]
+    if w[:2] != ["[", "-x"] or w[3:4] != ["]"]:
+        return 0
+    k = 4
+    if w[k:k + 3] == ["&&", "[", "-f"] and w[k + 4:k + 5] == ["]"]:
+        k += 5
+    return k + 4 if w[k:k + 4] == ["||", "exit", "0", ";"] else 0
+
+
+def entry_parse(event: str, group: int, hook: int, command: str,
+                exec_form: bool = False) -> Entry | None:
+    """Split the command of a hook: [guard;] [PREFIX] PYTHON [-OPTIONS] SCRIPT SUBCOMMAND.
+    Before or after it more may stand (env, nice, cd x &&, ; echo), then the entry is not
+    simple. None if it does not call this script."""
+    words = _words(command)
+    rest = words[_guard(words):]
+
+    def operator(k: int) -> bool:
+        return rest[k][0] in OPERATORS
+
+    scripts = [k for k in range(len(rest))
+               if not operator(k) and _word(rest[k][0]).endswith(SCRIPT_SUFFIX)]
+    if not scripts:
+        return None
+    s = scripts[0]
+    p = s - 1
+    while p >= 0 and not operator(p) and _word(rest[p][0]).startswith("-"):
+        p -= 1
+    if p >= 0 and not operator(p) and PYTHON_NAME.fullmatch(Path(_word(rest[p][0])).name):
+        python, start = _word(rest[p][0]), p
+    else:
+        python, start = "", s
+    a = start
+    while a > 0 and not operator(a - 1) and ASSIGNMENT.fullmatch(_word(rest[a - 1][0])):
+        a -= 1
+    if not python and a > 0 and not operator(a - 1):
+        return None  # say echo SCRIPT: not a call
+    prefix = command[rest[a][1]:rest[start][1]].strip() if a < start else ""
+    follows = s + 1 < len(rest) and not operator(s + 1)
+    sub = _word(rest[s + 1][0]) if follows else ""
+    simple = a == 0 and len(scripts) == 1 and (s + 2 if follows else s + 1) == len(rest)
+    return Entry(event, group, hook, command, prefix, python, _word(rest[s][0]), sub,
+                 begin=rest[0][1], call=(rest[start][1], rest[s][2]), simple=simple,
+                 exec_form=exec_form)
+
+
+def entries(data: dict) -> list[Entry]:
+    """All hook entries of this script in settings.json, whatever the installation."""
+    found = []
+    hooks = data.get("hooks")
+    for event, groups in hooks.items() if isinstance(hooks, dict) else ():
+        for g, group in enumerate(groups) if isinstance(groups, list) else ():
+            items = group.get("hooks") if isinstance(group, dict) else None
+            for h, hook in enumerate(items) if isinstance(items, list) else ():
+                command = hook.get("command") if isinstance(hook, dict) else None
+                if not isinstance(command, str):
+                    continue
+                arguments = hook.get("args")
+                exec_form = isinstance(arguments, list)
+                if exec_form:  # without a shell: command is the program, args its arguments
+                    command = shlex.join([command, *(str(a) for a in arguments)])
+                if "claude_speak.py" in command:
+                    entry = entry_parse(event, g, h, command, exec_form)
+                    if entry is not None:
+                        found.append(entry)
+    return found
+
+
+def hook_python() -> Path:
+    """Python for the hooks: that of the core (.venv in the clone, in the bundle the one next to
+    the core), else the one this command runs with (say python3 on a device without MLX)."""
+    return core_python() or Path(sys.executable)
+
+
+def _call() -> str:
+    """Python, options and script of this installation, quoted for the shell."""
+    options = " -s -B" if in_bundle(REPO) else ""
+    return f"{shlex.quote(str(hook_python()))}{options} {shlex.quote(str(SCRIPT))}"
+
+
+def _guard_text() -> str:
+    """The guard before every hook command: if Python or script are missing, say after deleting
+    the app or moving the clone, the hook ends quietly. Otherwise Python would end with exit 2,
+    and Claude Code would discard every input at UserPromptSubmit."""
+    return (f"[ -x {shlex.quote(str(hook_python()))} ] && [ -f {shlex.quote(str(SCRIPT))} ] "
+            "|| exit 0; ")
+
+
+def hook_command(subcommand: str, prefix: str = "") -> str:
+    """Hook command of this installation, with the guard in front."""
+    lead = f"{prefix} " if prefix else ""
+    return f"{_guard_text()}{lead}{_call()} {subcommand}"
+
+
+def switched(e: Entry) -> str:
+    """Command of an entry switched to this installation: guard, Python and script are
+    replaced, everything else stays text as it was (env, cd x &&, the prefix, the subcommand)."""
+    return _guard_text() + e.command[e.begin:e.call[0]] + _call() + e.command[e.call[1]:]
+
+
+def command_link() -> Path:
+    """Location of the command /speak, next to settings.json."""
+    return settings_path().parent / "commands" / "speak.md"
+
+
+def settings_read() -> tuple[dict, bytes | None]:
+    """settings.json and its content as bytes (None without a file). ValueError with invalid
+    content: the setup does not touch it."""
+    try:
+        raw = settings_path().read_bytes()
+    except FileNotFoundError:
+        return {}, None
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    return data, raw
+
+
+def check_value(raw: bytes | None, *plan: str) -> str:
+    """Short check value over the content read and everything that decides the plan (command,
+    options, state of the link). Between plan and apply it must not change: otherwise someone
+    (say Claude Code itself) has written the file in the meantime, or something other than
+    shown would be applied."""
+    value = hashlib.sha256(b"empty" if raw is None else b"file\0" + raw)
+    for part in plan:
+        value.update(b"\0" + part.encode("utf-8"))
+    return value.hexdigest()[:16]
+
+
+def _replace(path: Path, content: bytes) -> None:
+    """Replace path atomically by content. A symlink stays a symlink: its target is written,
+    say the file in a repo with dotfiles. The permissions stay, a new file gets 600; the
+    intermediate file is never readable for others either."""
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = target.stat().st_mode & 0o7777
+    except FileNotFoundError:
+        mode = 0o600
+    new = target.with_name(f".{target.name}.voicemill-{os.getpid()}")
+    try:
+        new.unlink(missing_ok=True)
+        with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(content)
+        os.chmod(new, mode)
+        os.replace(new, target)
+    finally:
+        new.unlink(missing_ok=True)
+
+
+def settings_write(data: dict, raw_old: bytes | None) -> Path | None:
+    """Replace settings.json atomically, before that a backup of the old version; its path. Of
+    the backups the last BACKUPS stay."""
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    backup = None
+    if raw_old is not None:
+        # Never overwrite an earlier backup: register and unregister in the same second would
+        # otherwise take the same name, and the backup of the original file would be gone.
+        # Permissions 600, because env often holds tokens
+        stamp = f"{path.name}.voicemill-{time.strftime('%Y%m%d-%H%M%S')}"
+        backup, number = path.with_name(stamp), 1
+        while backup.exists():
+            number += 1
+            backup = path.with_name(f"{stamp}-{number}")
+        with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                       "wb") as f:
+            f.write(raw_old)
+        old = sorted(path.parent.glob(f"{path.name}.voicemill-*"),
+                     key=lambda p: (p.stat().st_mtime_ns, p.name))
+        for gone in old[:-BACKUPS]:
+            gone.unlink(missing_ok=True)
+    _replace(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    return backup
+
+
+def link_state() -> tuple[str, str]:
+    """State of the link commands/speak.md: (present | missing | foreign | file, target)."""
+    link = command_link()
+    if link.is_symlink():
+        target = Path(os.readlink(link))
+        target = target if target.is_absolute() else link.parent / target
+        try:
+            own = target.resolve() == COMMAND.resolve()
+        except OSError:
+            own = False
+        return ("present" if own else "foreign"), str(target)
+    if link.exists():
+        return "file", str(link)
+    return "missing", ""
+
+
+def plan_register(data: dict, events: list[str],
+                  switch: bool) -> tuple[dict, list[dict], list[str]]:
+    """New settings.json, the steps per event and conflicts, without writing anything."""
+    new = json.loads(json.dumps(data))
+    had_hooks = "hooks" in new
+    hooks = new.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        return new, [], ["hooks in settings.json is not an object"]
+    steps: list[dict] = []
+    conflicts: list[str] = []
+    touched: set[tuple[str, int]] = set()
+    available = entries(new)
+    for event in events:
+        here = [e for e in available if e.event == event]
+        own = [e for e in here if e.own]
+        foreign = [e for e in here if not e.own]
+        if foreign and not switch:
+            conflicts.append(f"{event} already calls {foreign[0].script} (other "
+                             "installation); --switch switches it to this one")
+            continue
+        # Two entries would mean: every answer twice. One stays or is switched, the others
+        # are dropped
+        if own:
+            steps.append({"event": event, "action": "present",
+                          "command": own[0].command})
+            surplus = own[1:] + foreign
+        elif foreign:
+            first = foreign[0]
+            if first.exec_form:
+                conflicts.append(f"{event}: {first.command} stands there as command with args; "
+                                 "switch it by hand")
+            else:
+                hook = hooks[event][first.group]["hooks"][first.hook]
+                hook["command"] = switched(first)
+                steps.append({"event": event, "action": "switched",
+                              "command": hook["command"]})
+            surplus = foreign[1:]
+        else:
+            surplus = []
+        for e in surplus:
+            _remove(new, e, steps, conflicts, touched)
+        if not here:
+            hook = {"type": "command", **HOOK_FIELDS[event],
+                    "command": hook_command(HOOKS[event])}
+            group = {"hooks": [hook]}
+            if event == "Notification":
+                group = {"matcher": NOTIFICATION_MATCHER, **group}
+            items = hooks.setdefault(event, [])
+            if not isinstance(items, list):
+                conflicts.append(f"hooks.{event} in settings.json is not a list")
+                continue
+            items.append(group)
+            steps.append({"event": event, "action": "new", "command": hook["command"]})
+    _empty_remove(new, touched)
+    if not had_hooks and new.get("hooks") == {}:
+        del new["hooks"]
+    return new, steps, conflicts
+
+
+def _remove(data: dict, e: Entry, steps: list[dict], conflicts: list[str],
+            touched: set[tuple[str, int]]) -> None:
+    """Mark an entry for removal (None); not a compound one, it contains foreign
+    commands."""
+    if not e.simple:
+        conflicts.append(f"{e.event}: {e.command} contains more than the call of this "
+                         "script; change it by hand")
+        return
+    data["hooks"][e.event][e.group]["hooks"][e.hook] = None
+    touched.add((e.event, e.group))
+    steps.append({"event": e.event, "action": "removed", "command": e.command})
+
+
+def plan_unregister(data: dict) -> tuple[dict, list[dict], list[str]]:
+    """settings.json without the entries of this installation, the steps and conflicts; other
+    entries stay."""
+    new = json.loads(json.dumps(data))
+    steps: list[dict] = []
+    conflicts: list[str] = []
+    touched: set[tuple[str, int]] = set()
+    for e in entries(new):
+        if e.own:
+            _remove(new, e, steps, conflicts, touched)
+    _empty_remove(new, touched)
+    return new, steps, conflicts
+
+
+def _empty_remove(data: dict, touched: set[tuple[str, int]]) -> None:
+    """Take out removed hooks (None); groups, events and hooks only if they became empty
+    through it. What the user already had empty stays."""
+    if not touched:
+        return
+    hooks = data["hooks"]
+    for event in sorted({e for e, _ in touched}):
+        groups = hooks[event]
+        empty = set()
+        for g in {g for e, g in touched if e == event}:
+            groups[g]["hooks"] = [h for h in groups[g]["hooks"] if h is not None]
+            if not groups[g]["hooks"]:
+                empty.add(g)
+        hooks[event] = [group for g, group in enumerate(groups) if g not in empty]
+        if not hooks[event]:
+            del hooks[event]
+    if not hooks:
+        del data["hooks"]
+
+
+def _output(result: dict, as_json: bool, command: str) -> None:
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    for step in result.get("steps", []):
+        print(f"{step['event']:<17} {step['action']}: {step['command']}")
+    link = result.get("link")
+    if link:
+        print(f"{'Command':<17} {link['action']}: {command_link()}"
+              + (f" -> {link['target']}" if link.get("target") else ""))
+    for conflict in result.get("conflicts", []):
+        print(f"CONFLICT: {conflict}")
+    written = result.get("written", [])
+    if written:
+        backup = result.get("backup")
+        print(f"Written: {', '.join(written)}"
+              + (f" (backup: {backup})" if backup else ""))
+    if result.get("error"):
+        print(f"ERROR: {result['error']}")
+    elif result.get("conflicts"):
+        print("Nothing written: resolve the conflicts first.")
+    elif result.get("applied"):
+        if result["settings"] in written:
+            print("Running sessions of Claude Code usually take over changed hooks at once; "
+                  "otherwise start a new session.")
+    elif result.get("change"):
+        print(f"Only shown. To apply: claude_speak.py {command} --apply "
+              f"{result['check_value']}")
+    elif not result.get("change"):
+        print("Nothing to do.")
+
+
+def setup(command: str, arguments: list[str]) -> int:
+    """register and unregister: show, with --apply write. Exit 0 shown or written, 1 conflict
+    or error, 2 wrong call."""
+    parser = argparse.ArgumentParser(prog=f"claude_speak.py {command}")
+    if command == "register":
+        parser.add_argument("--always-on", action="store_true",
+                            help="SessionStart hook: every session starts in conversation mode")
+        parser.add_argument("--announce-waiting", action="store_true",
+                            help="Notification hook: notice when Claude waits for an approval")
+        parser.add_argument("--switch", action="store_true",
+                            help="switch entries of another installation to this one")
+    parser.add_argument("--apply", nargs="?", const="", default=None, metavar="CHECK_VALUE",
+                        help="write; with a check value only if settings.json is still the same")
+    parser.add_argument("--json", action="store_true", help="result as JSON")
+    args = parser.parse_args(arguments)
+
+    result: dict = {"settings": str(settings_path()), "applied": False}
+    try:
+        data, raw = settings_read()
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        result["error"] = f"{settings_path()} not readable, nothing changed: {e}"
+        _output(result, args.json, command)
+        return 1
+    state, target = link_state()
+    options = sorted(k for k, v in vars(args).items() if v is True and k != "json")
+    result["check_value"] = check_value(raw, command, *options, state, target)
+    conflicts: list[str] = []
+    if command == "register":
+        events = list(HOOKS_REQUIRED)
+        if args.always_on:
+            events.append("SessionStart")
+        if args.announce_waiting:
+            events.append("Notification")
+        new, steps, conflicts = plan_register(data, events, args.switch)
+        if in_bundle(REPO) and ("/AppTranslocation/" in str(SCRIPT)
+                                or str(SCRIPT).startswith("/Volumes/")):
+            # From the DMG or the transit folder of Gatekeeper: the path disappears after
+            # ejecting or a restart, the hooks would then end quietly
+            conflicts.append(f"voicemill runs from {REPO.parents[2]}, which does not stay; "
+                             "first drag the app into the Applications folder")
+        if state == "missing":
+            link = {"action": "new", "target": str(COMMAND)}
+        elif state == "present":
+            link = {"action": "present", "target": target}
+        elif state == "foreign" and args.switch and Path(target).name == "speak.md":
+            link = {"action": "switched", "target": str(COMMAND)}
+        else:
+            link = {"action": "kept", "target": target}
+            conflicts.append(f"{command_link()} points to {target}" if state == "foreign" else
+                             f"{command_link()} is a file of its own, not a link to this "
+                             "installation")
+    else:
+        new, steps, conflicts = plan_unregister(data)
+        link = ({"action": "removed", "target": target} if state == "present"
+                else {"action": "kept", "target": target} if state != "missing" else None)
+    result.update(steps=steps, conflicts=conflicts)
+    if link:
+        result["link"] = link
+    settings_new = new != data
+    link_new = bool(link) and link["action"] in ("new", "switched", "removed")
+    result["change"] = settings_new or link_new
+
+    if args.apply is None or conflicts or not result["change"]:
+        _output(result, args.json, command)
+        return 1 if conflicts else 0
+    if args.apply and args.apply != result["check_value"]:
+        result["error"] = ("settings.json, the link or the options differ from the plan; "
+                           "get the plan again and then apply it")
+        _output(result, args.json, command)
+        return 1
+    result["written"] = []
+    try:
+        # The link first: if it fails, settings.json is still untouched
+        if link_new:
+            target_link = command_link()
+            if link["action"] in ("switched", "removed"):
+                target_link.unlink()
+            if link["action"] in ("new", "switched"):
+                target_link.parent.mkdir(parents=True, exist_ok=True)
+                target_link.symlink_to(COMMAND)
+            result["written"].append(str(target_link))
+        if settings_new:
+            backup = settings_write(new, raw)
+            result["backup"] = str(backup) if backup else None
+            result["written"].append(result["settings"])
+    except OSError as e:
+        result["error"] = f"Writing failed: {e}"
+        _output(result, args.json, command)
+        return 1
+    result["applied"] = True
+    _output(result, args.json, command)
+    return 0
+
+
+def config_set(arguments: list[str]) -> int:
+    """Set a line NAME=VALUE in the settings file, without VALUE remove it; other lines and
+    comments stay. Reports when settings.json overrides the value. Exit 0 written, 1 error,
+    2 wrong call."""
+    parser = argparse.ArgumentParser(prog="claude_speak.py set")
+    parser.add_argument("assignment", metavar="NAME=VALUE")
+    parser.add_argument("--json", action="store_true", help="result as JSON")
+    args = parser.parse_args(arguments)
+    name, equals, value = args.assignment.partition("=")
+    path = config_path()
+    result: dict = {"file": str(path), "name": name, "value": value}
+
+    def end(rc: int, error: str = "") -> int:
+        if error:
+            result["error"] = error
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        elif error:
+            print(f"ERROR: {error}", file=sys.stderr)
+        else:
+            print(f"{path}: {name}={value}" if value else f"{path}: {name} removed")
+            for source in result.get("overridden", []):
+                print(f"Notice: {source} overrides the file")
+        return rc
+
+    if not equals or name not in CONFIG_NAMES:
+        return end(2, f"{name or args.assignment} is not a setting "
+                      f"({', '.join(CONFIG_NAMES)})")
+    # splitlines also splits at \r, \x85 and U+2028; on reading the line would otherwise fall
+    # into two
+    if "\0" in value or (value and value.splitlines() != [value]):
+        return end(1, f"{name}: value with a line break or null character")
+    if name == "SPEAK_VOICE" and value and available_voices() \
+            and value not in available_voices():
+        return end(1, f"There is no voice {value} ({', '.join(sorted(available_voices()))})")
+    try:
+        old = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
+    except (OSError, UnicodeDecodeError) as e:
+        return end(1, f"{path} not readable: {e}")
+    lines, position = [], None
+    for line in old.splitlines():
+        if line.strip().partition("=")[0].strip() == name:
+            position = len(lines) if position is None else position
+            continue
+        lines.append(line)
+    if value:
+        new_line = f"{name}={shlex.quote(value)}"
+        lines.insert(len(lines) if position is None else position, new_line)
+    try:
+        _replace(path, ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8"))
+    except OSError as e:
+        return end(1, f"{path} not writable: {e}")
+    try:
+        data, _ = settings_read()
+    except (OSError, UnicodeDecodeError, ValueError):
+        data = {}
+    environment, _, prefixes = hooks_read(data)
+    overridden = (["env in settings.json"] if name in environment else []) + \
+        [f"the prefix before the {e} hook" for e, p in prefixes.items() if name in p]
+    result["overridden"] = overridden
+    return end(0)
+
+
+def prestart() -> None:
+    """Start the service in the background if it runs here and is still off: the model loads
+    while Claude writes, and the first answer comes sooner. Returns at once, the prompt hook
+    has only a few seconds. Not in remote mode, there another Mac computes, and not when the
+    device is muted: then the model would occupy memory without speaking."""
+    if os.environ.get("SPEAK_REMOTE") or core_python() is None or muted_since() is not None:
+        return
+    path = Path(os.environ.get("SPEECH_SERVICE_SOCKET") or SERVICE_SOCKET)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            s.connect(str(path))
+        return  # already running
+    except OSError:
+        pass
+    try:
+        subprocess.Popen(["/bin/bash", str(speak_sh()), "--prestart"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        log.error("Prestart of the service failed: %s", e)
+
+
 def main() -> int:
+    bundle_shield()
     if sys.argv[1:2] == ["file"]:
         # A command with its own options and text, not a hook
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         config_apply()
         return file_command(sys.argv[2:])
+    # Commands for the terminal and the Mac app, not hooks: a wrong call ends here with 2
+    if sys.argv[1:2] in (["register"], ["unregister"]):
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        return setup(sys.argv[1], sys.argv[2:])
+    if sys.argv[1:2] == ["set"]:
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        return config_set(sys.argv[2:])
+    if sys.argv[1:3] == ["check", "--json"]:
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        config_apply(report=False)
+        return check(as_json=True)
     parser = argparse.ArgumentParser(description="Claude Code hooks for the speech service")
     # play is internal: the background process of remote mode
     parser.add_argument("event", choices=["stop", "prompt", "start", "notification",
@@ -1778,6 +2535,7 @@ def main() -> int:
                     log.error("Mode not recorded: %s", e)
         if recorded == "off":
             return 0
+        prestart()
         try:
             if recorded == "file":
                 file, style = rules(FILE_SECTION, FILE_CONFIRM), rules(BRIEF, ALSO_APPLIES)
@@ -1825,6 +2583,10 @@ def main() -> int:
         # A new input lets the running answer finish speaking; the next one lines up behind
         # it. Only a stop word or SPEAK_INTERRUPT=1 aborts
         stop_word = is_stop_word(prompt)
+        if not stop_word and (new or mode_read(session)) in ("on", "file"):
+            # If the service ended after the idle time, it loads the model while Claude writes,
+            # instead of only with the answer
+            prestart()
         if stop_word or os.environ.get("SPEAK_INTERRUPT") == "1":
             output_stop(session, source, remote, foreign=stop_word)
         if stop_word:

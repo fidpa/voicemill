@@ -1,0 +1,156 @@
+"""
+test_models.py - models.py without network and without Hugging Face: sizes in the cache,
+leftovers of an aborted download, output as JSON, errors without connection and with too
+little space
+
+Usage:
+    .venv/bin/python -m unittest tests.test_models -v
+"""
+
+import importlib.util
+import io
+import json
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+import unittest.mock
+from contextlib import redirect_stdout
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "tools"))
+
+DEPENDENCIES = all(importlib.util.find_spec(m) for m in ("numpy", "soundfile"))
+
+
+@unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing (qwen.py needs them)")
+class Models(unittest.TestCase):
+    def setUp(self):
+        import models
+        self.m = models
+        self.tmp = Path(tempfile.mkdtemp(prefix="models"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.dir = self.tmp / "models--a--b"
+        (self.dir / "blobs").mkdir(parents=True)
+
+    def test_size_including_started_files(self):
+        (self.dir / "blobs" / "done").write_bytes(b"x" * 100)
+        (self.dir / "blobs" / "half.incomplete").write_bytes(b"x" * 30)
+        self.assertEqual(self.m.loaded(self.dir), 130)
+        self.assertEqual(self.m.loaded(self.tmp / "does-not-exist"), 0)
+
+    def test_leftovers_of_an_abort_removed(self):
+        (self.dir / "blobs" / "done").write_bytes(b"x")
+        (self.dir / "blobs" / "half.incomplete").write_bytes(b"x")
+        self.assertEqual(self.m.clear_leftovers(self.dir), 1)
+        self.assertEqual([p.name for p in (self.dir / "blobs").iterdir()], ["done"])
+
+    def test_running_download_stays(self):
+        # As huggingface_hub: blobs/ETAG.RANDOM.incomplete, locked via .locks/DIR/ETAG.lock
+        import fcntl
+        running = self.dir / "blobs" / "abc123.1f2e3d4c.incomplete"
+        running.write_bytes(b"x")
+        orphaned = self.dir / "blobs" / "def456.0a0b0c0d.incomplete"
+        orphaned.write_bytes(b"x")
+        locks = self.tmp / ".locks" / self.dir.name
+        locks.mkdir(parents=True)
+        (locks / "def456.lock").touch()
+        with open(locks / "abc123.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.m.clear_leftovers(self.dir), 1)
+        self.assertTrue(running.exists())
+        self.assertFalse(orphaned.exists())
+
+    def test_counter_separates_written_and_transferred(self):
+        # A rebuilt tqdm is enough: the counting happens in the subclass
+        class Bar:
+            def __init__(self, *args, **kwargs):
+                self.kwargs = kwargs
+
+            def update(self, n=1):
+                return None
+
+        counts: dict = {}
+        with unittest.mock.patch.dict(sys.modules, {"tqdm": type(sys)("tqdm")}):
+            sys.modules["tqdm"].tqdm = Bar
+            counter = self.m.counter_class(counts)
+        counter(total=100, unit="B", desc="Reconstructing (1 file)").update(30)
+        counter(total=100, unit="B", desc="Downloading bytes").update(20)
+        counter(total=3, desc="Fetching 3 files").update(1)  # files, not bytes
+        self.assertEqual(counts, {"written": 30, "transferred": 20})
+
+    def test_free_space_also_for_a_dir_that_does_not_exist_yet(self):
+        self.assertGreater(self.m.free(self.tmp / "not" / "there" / "yet"), 0)
+
+    def test_json_per_event(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.m.Output(True).report("progress", model="a/b", loaded=1, total=2)
+        self.assertEqual(json.loads(out.getvalue()),
+                         {"event": "progress", "model": "a/b", "loaded": 1, "total": 2})
+
+    def _load(self, **replacement) -> tuple[int, list[dict]]:
+        out = io.StringIO()
+        default = {"models": lambda: [("a/b", ["*.json"])],
+                   "cache_dir": lambda repo: self.dir,
+                   "complete": lambda repo, patterns: False}
+        with unittest.mock.patch.multiple(self.m, **{**default, **replacement}), \
+                redirect_stdout(out):
+            rc = self.m.load(True)
+        return rc, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_without_network_one_sentence_and_exit_1(self):
+        def no_network(repo, patterns):
+            raise OSError("getaddrinfo failed")
+        rc, events = self._load(total=no_network, hub_reachable=lambda deadline=5: False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(events[-1]["event"], "error")
+        self.assertIn("No connection", events[-1]["message"])
+
+    def test_too_little_space(self):
+        rc, events = self._load(total=lambda repo, patterns: (10 ** 15, 0))
+        self.assertEqual(rc, 1)
+        self.assertIn("Too little space", events[-1]["message"])
+
+    def _with_hub(self, snapshot_download, **replacement) -> tuple[int, list[dict]]:
+        hub = type(sys)("huggingface_hub")
+        hub.snapshot_download = snapshot_download
+        with unittest.mock.patch.dict(sys.modules, {"huggingface_hub": hub}):
+            return self._load(counter_class=lambda counts: None, **replacement)
+
+    def test_progress_starts_at_what_is_already_there(self):
+        # Wait briefly, so that the first message comes while the download is still running
+        rc, events = self._with_hub(lambda repo, allow_patterns, tqdm_class: time.sleep(0.2),
+                                    total=lambda repo, patterns: (100, 60))
+        self.assertEqual(rc, 0)
+        progress = [e["loaded"] for e in events if e["event"] == "progress"]
+        self.assertEqual(progress[0], 60)
+        self.assertEqual(progress[-1], 100)
+        self.assertEqual(events[-1], {"event": "done"})
+
+    def test_failed_download_one_sentence(self):
+        def fails(repo, allow_patterns, tqdm_class):
+            raise RuntimeError("checksum wrong")
+        rc, events = self._with_hub(fails, total=lambda repo, patterns: (100, 0),
+                                    hub_reachable=lambda deadline=5: True)
+        self.assertEqual(rc, 1)
+        self.assertIn("failed: checksum wrong", events[-1]["message"])
+
+    def test_complete_loads_nothing(self):
+        rc, events = self._load(complete=lambda repo, patterns: True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, [{"event": "done"}])
+
+    def test_second_run_at_the_same_time_is_rejected(self):
+        import fcntl
+        with open(self.dir / ".voicemill-load.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            rc, events = self._load()
+        self.assertEqual(rc, 1)
+        self.assertIn("already being loaded", events[-1]["message"])
+
+
+if __name__ == "__main__":
+    unittest.main()

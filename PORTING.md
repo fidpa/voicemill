@@ -15,9 +15,9 @@ language requires otherwise. Such places are listed below with a reason.
 | Field | Value |
 |---|---|
 | Repository | `fidpa/stimmwerk` |
-| Tag | `v0.19.0` |
-| Commit | `afdee525fa1690407d026d9db76821c50a71d6c7` |
-| Read from | the tag (`git show v0.19.0:<path>`), never the working tree |
+| Tag | `v0.21.0` |
+| Commit | `a0f360b30ca239643b21a4a90f24c47b91d39e4b` |
+| Read from | the tag (`git show v0.21.0:<path>`), never the working tree |
 
 ## Port status
 
@@ -34,13 +34,25 @@ Update this table at the end of each session; a new session continues from here.
 
 ## File map
 
-Every tracked file of Stimmwerk `v0.19.0` (35 files) and its counterpart.
+Every tracked file of Stimmwerk `v0.21.0` (49 files) and its counterpart.
 
 | Stimmwerk | voicemill | How |
 |---|---|---|
 | `.github/workflows/lint.yml` | `.github/workflows/lint.yml` | ported; job `hoerfassung` becomes `readaloud`, paths and messages English |
 | `.github/workflows/release.yml` | `.github/workflows/release.yml` | ported; messages English |
 | `.gitignore` | `.gitignore` | ported; `*_hoerfassung.txt` becomes `*_readaloud.txt`, `*.stuecke/` becomes `*.chunks/` |
+| `app/Info.plist` | `app/Info.plist` | ported; `@KENNUNG@` becomes `@IDENTIFIER@`, development region `en` |
+| `app/Quellen/Stimmwerk/Kennung.swift` | `app/Sources/voicemill/Identity.swift` | ported; names of voicemill |
+| `app/Quellen/Stimmwerk/Symbol.swift` | `app/Sources/voicemill/Symbol.swift` | ported; same drawing |
+| `app/Quellen/Stimmwerk/Texte.swift` | `app/Sources/voicemill/Texts.swift` | rewritten (visible texts English) |
+| `app/Quellen/Stimmwerk/main.swift` | `app/Sources/voicemill/main.swift` | ported; options after the glossary |
+| `app/README.md` | `app/README.md` | ported |
+| `app/bauen.sh` | `app/build.sh` | ported; core paths of voicemill |
+| `app/bundle_pruefen.py` | `app/check_bundle.py` | ported |
+| `app/kennung.sh` | `app/identity.sh` | ported; name, bundle ID, core, build directory of voicemill |
+| `app/pakete.lock` | `app/packages.lock` | copied; only the command in the header changes |
+| `app/pakete.txt` | `app/packages.txt` | ported |
+| `app/signieren.sh` | `app/sign.sh` | ported; notary profile `voicemill-notary` |
 | `CHANGELOG.md` | `CHANGELOG.md` | new: voicemill has its own history, starting with `[0.1.0]` |
 | `LICENSE` | `LICENSE` | copied unchanged (AGPL-3.0 text) |
 | `README.md` | `README.md` | rewritten in English, same sections; first paragraph names Stimmwerk as the original |
@@ -61,14 +73,18 @@ Every tracked file of Stimmwerk `v0.19.0` (35 files) and its counterpart.
 | `tests/erwartet/pruefen.txt` | `tests/expected/check.txt` | regenerated from the English sample PDF |
 | `tests/test_claude_code.py` | `tests/test_claude_code.py` | ported |
 | `tests/test_hoerfassung.py` | `tests/test_readaloud.py` | ported |
+| `tests/test_modelle.py` | `tests/test_models.py` | ported |
 | `tests/test_sprechdienst.py` | `tests/test_speech_service.py` | ported |
-| `vorlesen.sh` | `narrate.sh` | ported |
+| `tests/test_zeiten.py` | `tests/test_timings.py` | open (added in Stimmwerk on 2026-11-29) |
+| `vorlesen.sh` | `narrate.sh` | ported; option `-z, --zeiten` still open |
 | `werkzeuge/atem.py` | `tools/breath.py` | ported |
 | `werkzeuge/hoerfassung.py` | `tools/readaloud.py` | rewritten for English text (see below); structure kept |
+| `werkzeuge/modelle.py` | `tools/models.py` | ported |
 | `werkzeuge/pdf_zu_text.py` | `tools/pdf_to_text.py` | ported; page and margin-note markers English |
 | `werkzeuge/pruefen.py` | `tools/check.py` | ported |
 | `werkzeuge/qwen.py` | `tools/qwen.py` | ported; `lang_code="english"` |
 | `werkzeuge/sprechdienst.py` | `tools/speech_service.py` | ported; sentence split rewritten |
+| `werkzeuge/zeiten.py` | `tools/timings.py` | open (added in Stimmwerk on 2026-11-29) |
 
 Untracked upstream files with a local counterpart (gitignored on both sides):
 
@@ -101,8 +117,18 @@ voicemill and Stimmwerk share no file, directory, socket, lock or variable on on
 | Lock holder word of the service | `dienst` | `service` |
 | Command | `/sprechen [aus \| datei \| stumm \| laut]` | `/speak [off \| file \| mute \| unmute]` |
 | Speech marker | `<!-- sprechen: … -->` | `<!-- speak: … -->` |
+| Marker also read (since Stimmwerk v0.19.1) | `<!-- speak: … -->` | `<!-- sprechen: … -->` |
 | Stop words | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
 | Not a stop word (reaches Claude) | `Stopp` | `stop` |
+| Backups of `settings.json` (`eintragen`, `register`) | `settings.json.stimmwerk-<date>-<time>` | `settings.json.voicemill-<date>-<time>` |
+| Intermediate file when writing settings | `.<name>.stimmwerk-<pid>` | `.<name>.voicemill-<pid>` |
+| Lock of `models.py load` in the Hugging Face cache | `.stimmwerk-laden.lock` | `.voicemill-load.lock` |
+| Mac app (not published yet) | `/Applications/Stimmwerk.app`, `io.github.fidpa.stimmwerk` | `/Applications/voicemill.app`, `io.github.fidpa.voicemill` |
+| Build directory of the app | `~/Library/Caches/stimmwerk-bau` | `~/Library/Caches/voicemill-build` |
+| Notary profile in the keychain | `stimmwerk-notar` | `voicemill-notary` |
+
+The Hugging Face cache (`~/.cache/huggingface`) is shared on purpose: both load the same model
+files, and `models.py` only reads and adds to it.
 
 ## Glossary
 
@@ -129,6 +155,8 @@ uses them.
 | `SPRECHDIENST_SOCKET` | `SPEECH_SERVICE_SOCKET` |
 | `STIMMWERK_DIR` (repo override for tests; `HOERBUCH_GENERATOR` up to v0.18.1) | `VOICEMILL_DIR` |
 | `ERWARTUNG_NEU` (rewrite expected test output) | `UPDATE_EXPECTED` |
+| `STIMMWERK_BAU` (build directory of the app) | `VOICEMILL_BUILD` |
+| `SIGNATUR_ID`, `NOTAR_PROFIL`, `NOTAR_SCHLUESSEL`, `NOTAR_SCHLUESSEL_ID`, `NOTAR_AUSSTELLER`, `NOTAR_FRIST` (`app/signieren.sh`) | `SIGNING_ID`, `NOTARY_PROFILE`, `NOTARY_KEY`, `NOTARY_KEY_ID`, `NOTARY_ISSUER`, `NOTARY_DEADLINE` |
 | `HF_HUB_VERBOSITY`, `XDG_*`, `CLAUDE_*`, `TMPDIR` | unchanged |
 
 ### Scripts, options and subcommands
@@ -138,6 +166,7 @@ uses them.
 | `vorlesen.sh -v, --stimme NAME` | `narrate.sh -v, --voice NAME` |
 | `vorlesen.sh -t, --tempo FAKTOR` | `-t, --tempo FACTOR` |
 | `vorlesen.sh -o, --ausgabe DATEI` | `-o, --output FILE` |
+| `vorlesen.sh -z, --zeiten DATEI` | `-z, --timings FILE` |
 | `vorlesen.sh --mit-atem` | `--keep-breath` |
 | `vorlesen.sh -l, --liste` | `-l, --list` |
 | `vorlesen.sh -h, --hilfe` | `-h, --help` |
@@ -154,17 +183,26 @@ uses them.
 | `sprechen.sh --sonst-aktuell` | `--else-current` |
 | `sprechen.sh --status` | `--status` |
 | `sprechen.sh --beenden` | `--quit` |
+| `sprechen.sh --vorstart` (also `sprechdienst.py`) | `--prestart` |
 | `sprechdienst.py --dienst` (hidden) | `speech_service.py --serve` |
 | `sprechdienst.py --leerlauf` (hidden) | `--idle` |
 | `qwen.py --voice`, `--keep-breath` | unchanged |
 | `qwen.py --stuecke ORDNER` | `--chunks DIR` |
+| `qwen.py --zeiten DATEI` | `--timings FILE` |
+| `zeiten.py --stimme`, `--tempo` | `timings.py --voice`, `--tempo` |
+| JSON keys of the timings file: `abtastrate`, `gesamt`, `stuecke`, `text`, `absatzende`, `beginn`, `ende`, `stimme`, `tempo`, `dauer`, `pruefsumme` | `sample_rate`, `total`, `chunks`, `text`, `paragraph_end`, `start`, `end`, `voice`, `tempo`, `duration`, `checksum` |
 | `atem.py --db` | `breath.py --db` |
 | `hoerfassung.py -o, --output` | `readaloud.py -o, --output` |
 | `hoerfassung.py --engine piper\|qwen` | dropped (see "Deliberate differences") |
 | `hoerfassung.py --version` | `--version` |
 | `pdf_zu_text.py` options (`-o`, `--pages`, `--lang`, `--no-ocr`, `--clean`, `--page-markers`, `-q`, `--version`) | unchanged |
 | `claude_sprechen.py stop`, `prompt`, `start`, `notification` | `claude_speak.py stop`, `prompt`, `start`, `notification` |
-| `claude_sprechen.py pruefen` | `check` |
+| `claude_sprechen.py pruefen [--json]` | `check [--json]` |
+| `claude_sprechen.py eintragen`, `austragen`, `einstellen NAME=WERT` | `register`, `unregister`, `set NAME=VALUE` |
+| `eintragen --immer-an`, `--ansage-warten`, `--umstellen`, `--anwenden [PRUEFWERT]`, `--json` | `register --always-on`, `--announce-waiting`, `--switch`, `--apply [CHECK_VALUE]`, `--json` |
+| `modelle.py pruefen`, `laden`, `--json` | `models.py check`, `load`, `--json` |
+| `bauen.sh --lock`, `--version`; `signieren.sh --ohne-notar` | `build.sh --lock`, `--version`; `sign.sh --no-notary` |
+| `bundle_pruefen.py macho`, `pruefen` | `check_bundle.py macho`, `check` |
 | `claude_sprechen.py abspielen` (internal) | `play` |
 | `claude_sprechen.py taste-stopp` | `key-stop` |
 | `claude_sprechen.py nochmal` | `replay` |
@@ -187,6 +225,20 @@ uses them.
 | stop reply `getroffen`: `eigene`, `aktuell`, `nichts`, `alle` | `hit`: `own`, `current`, `none`, `all` |
 | deliver header `format`, `rate`, `kanaele` | `format`, `rate`, `channels` |
 | job result `stuecke`, `ausgelassen`, `erster_ton_s`, `rechenzeit_s`, `atem_s`, `audio_s`, `abgebrochen`, `geliefert` | `chunks`, `skipped`, `first_audio_s`, `compute_s`, `breath_s`, `audio_s`, `aborted`, `delivered` |
+| status `version`, `kern`, `atem` (values `lädt`, `an`, `fehlt`, `fehler`) | `version`, `core`, `breath` (values `loading`, `on`, `missing`, `error`) |
+
+### JSON output of the setup commands and of `models.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `pruefen --json`: `ok`, `probleme`, `hinweise`, `kern`, `version`, `hooks_kern`, `zeilen`; per line `bereich`, `stufe`, `text`; levels `fehler`, `hinweis`, `ok` | `check --json`: `ok`, `problems`, `notices`, `core`, `version`, `hooks_core`, `lines`; per line `area`, `level`, `text`; levels `error`, `notice`, `ok` |
+| `eintragen`/`austragen --json`: `settings`, `angewendet`, `pruefwert`, `schritte`, `konflikte`, `link`, `aenderung`, `geschrieben`, `sicherung`, `fehler` | `settings`, `applied`, `check_value`, `steps`, `conflicts`, `link`, `change`, `written`, `backup`, `error` |
+| step `ereignis`, `aktion`, `befehl`; link `aktion`, `ziel` | `event`, `action`, `command`; `action`, `target` |
+| actions `vorhanden`, `umgestellt`, `neu`, `entfernt`, `bleibt` | `present`, `switched`, `new`, `removed`, `kept` |
+| link states `vorhanden`, `fehlt`, `fremd`, `datei` | `present`, `missing`, `foreign`, `file` |
+| `einstellen --json`: `datei`, `name`, `wert`, `ueberstimmt`, `fehler` | `set --json`: `file`, `name`, `value`, `overridden`, `error` |
+| `modelle.py laden --json`: `ereignis` (`start`, `fortschritt`, `fertig`, `fehler`), `modell`, `gesamt`, `geladen`, `meldung` | `models.py load --json`: `event` (`start`, `progress`, `done`, `error`), `model`, `total`, `loaded`, `message` |
+| `modelle.py pruefen --json`: `vollstaendig`, `cache`, `modelle`; per model `modell`, `vollstaendig`, `geladen` | `models.py check --json`: `complete`, `cache`, `models`; per model `model`, `complete`, `loaded` |
 
 ### Files and directories inside the repo
 
@@ -199,6 +251,10 @@ uses them.
 | `<name>_hoerfassung.txt` | `<name>_readaloud.txt` |
 | `<name>.stuecke/` | `<name>.chunks/` |
 | voices `erzaehler`, `dozent`, `andacht`, `marketing` | `narrator`, `lecturer`, `devotional`, `marketing` |
+| `app/Quellen/Stimmwerk/` | `app/Sources/voicemill/` |
+| `bauen.sh`, `signieren.sh`, `bundle_pruefen.py`, `kennung.sh`, `pakete.txt`, `pakete.lock` | `build.sh`, `sign.sh`, `check_bundle.py`, `identity.sh`, `packages.txt`, `packages.lock` |
+| `Kennung.swift`, `Texte.swift` | `Identity.swift`, `Texts.swift` |
+| in the bundle: core `Contents/Resources/stimmwerk/`, `Lizenzen/` | `Contents/Resources/voicemill/`, `Licenses/` |
 
 ### Shell names
 
@@ -250,6 +306,15 @@ become `from breath import attenuate`, messages English.
 | `LEERLAUF_MIN` | `IDLE_MIN` |
 | `START_WARTEN` | `START_WAIT` |
 | `BEENDEN_WARTEN` | `QUIT_WAIT` |
+| `KERN_RUHE` | `CORE_REST` |
+| `LIMIT_VORAUS`, `LIMIT_RUECKGANG` | `LIMIT_LOOKAHEAD`, `LIMIT_RELEASE` |
+| `kern_version()` | `core_version()` |
+| `anheben()` | `amplify()` |
+| `_tempo_gemeldet` | `_tempo_reported` |
+| `Dienst.version`, `atem`, `attenuate`, `_kern_ersetzt()`, `_atem_laden()` | `Service.version`, `breath`, `attenuate`, `_core_replaced()`, `_breath_load()` |
+| `dienst_starten(warten=)` | `service_start(wait=)` |
+| locals of `anheben()`: `noetig`, `voraus`, `breit`, `fenster`, `huelle`, `summe`, `mittel` | `needed`, `lookahead`, `padded`, `window`, `envelope`, `total`, `mean` |
+| argparse dest `vorstart` | `prestart` |
 | `MIN_SATZ` | `MIN_SENTENCE` |
 | `PAUSE_SATZ` | `PAUSE_SENTENCE` |
 | `PAUSE_ABSATZ` | `PAUSE_PARAGRAPH` |
@@ -442,6 +507,62 @@ become `from breath import attenuate`, messages English.
 | `check` levels `FEHLER:`, `Hinweis:` | `ERROR:`, `Notice:` |
 | marker file prefix `laeuft-`, key without source `ohne` | `running-`, `none` |
 | inside `LOCK_PY`/`STOP_PY`: `eltern`, `seit`, `ende()`, `wache()`, `ton`, `neu`, `aus`, `kind` | `parent`, `since`, `end()`, `watch()`, `sound`, `new`, `out`, `child` |
+| `SKRIPT`, `DIENST_SOCKET` | `SCRIPT`, `SERVICE_SOCKET` |
+| `SD_PLAYER_PY` (inside: `rest`, `strom`, `teil`, `ganz`), `APP_PYTHON` | `SD_PLAYER_PY` (`rest`, `stream`, `part`, `whole`), `APP_PYTHON` |
+| `HOOK_FELDER`, `NOTIFICATION_MATCHER`, `ZUWEISUNG`, `SKRIPT_ENDUNG`, `PYTHON_NAME`, `OPERATOREN`, `SICHERUNGEN` | `HOOK_FIELDS`, `NOTIFICATION_MATCHER`, `ASSIGNMENT`, `SCRIPT_SUFFIX`, `PYTHON_NAME`, `OPERATORS`, `BACKUPS` |
+| class `Eintrag`: `ereignis`, `gruppe`, `hook`, `befehl`, `praefix`, `python`, `skript`, `unterbefehl`, `anfang`, `aufruf`, `einfach`, `exec_form`, property `eigen` | `Entry`: `event`, `group`, `hook`, `command`, `prefix`, `python`, `script`, `subcommand`, `begin`, `call`, `simple`, `exec_form`, property `own` |
+| `im_bundle()`, `kern_python()`, `bundle_abschirmen()` | `in_bundle()`, `core_python()`, `bundle_shield()` |
+| `pfad_im_hook()`, `_woerter()`, `_wort()`, `_schutz()`, `eintrag_zerlegen()`, `eintraege()` | `path_in_hook()`, `_words()`, `_word()`, `_guard()`, `entry_parse()`, `entries()` |
+| `hook_python()`, `_aufruf()`, `_schutz_text()`, `hook_befehl()`, `umgestellt()`, `command_link()` | `hook_python()`, `_call()`, `_guard_text()`, `hook_command()`, `switched()`, `command_link()` |
+| `settings_lesen()`, `pruefwert()`, `_ersetzen()`, `settings_schreiben()`, `link_lage()` | `settings_read()`, `check_value()`, `_replace()`, `settings_write()`, `link_state()` |
+| `plan_eintragen()`, `_entfernen()`, `plan_austragen()`, `_leere_entfernen()`, `_ausgeben()` | `plan_register()`, `_remove()`, `plan_unregister()`, `_empty_remove()`, `_output()` |
+| `einrichten()`, `einstellen()`, `vorstarten()` | `setup()`, `config_set()`, `prestart()` |
+| `pruefen(als_json=)`, inner `melden()` with `zeilen`, `vorsatz` | `check(as_json=)`, `report()` with `lines`, `lead` |
+| argparse dest `immer_an`, `ansage_warten`, `umstellen`, `anwenden`, positional `zuweisung` | `always_on`, `announce_waiting`, `switch`, `apply`, `assignment` |
+| locals of the setup: `gebuendelt`, `gefunden`, `alle`, `installationen`, `anzahl`, `woerter`, `skripte`, `folgt`, `unter`, `liste`, `optionen`, `roh`, `modus`, `stempel`, `weg`, `lage`, `hatte_hooks`, `beruehrt`, `ueberzaehlig`, `leer`, `settings_neu`, `link_neu`, `ziel_link`, `stelle`, `neue`, `ueberstimmt` | `bundled`, `found`, `all_entries`, `installations`, `count`, `words`, `scripts`, `follows`, `sub`, `items`, `options`, `raw`, `mode`, `stamp`, `gone`, `state`, `had_hooks`, `touched`, `surplus`, `empty`, `settings_new`, `link_new`, `target_link`, `position`, `new_line`, `overridden` |
+
+### `tools/models.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `ATEM_MODELL`, `RESERVE`, `TAKT`, `HUB` | `BREATH_MODEL`, `RESERVE`, `TICK`, `HUB` |
+| `modelle()`, `cache_ordner()`, `geladen()`, `reste_wegraeumen()`, `vollstaendig()`, `gesamt()`, `hub_erreichbar(frist=)`, `frei()` | `models()`, `cache_dir()`, `loaded()`, `clear_leftovers()`, `complete()`, `total()`, `hub_reachable(deadline=)`, `free()` |
+| class `Ausgabe` (`als_json`, `melden()`), `zaehler_klasse()`, class `Zaehler` (attribute `stimmwerk_art`, kinds `geschrieben`, `uebertragen`) | `Output` (`as_json`, `report()`), `counter_class()`, `Counter` (`voicemill_kind`, `written`, `transferred`) |
+| `laden_eines()`, `laden()`, `pruefen()`, positional `befehl` | `load_one()`, `load()`, `check()`, `command` |
+| locals `liste`, `summe`, `sperren`, `weg`, `muster`, `stand`, `fertig`, `noetig`, `holen()`, `faden`, `fortschritt`, `alle`, `stumm`, `beschreibung`, `art` | `entries`, `size`, `locks`, `removed`, `patterns`, `snapshot`/`counts`/`state`, `done`, `needed`, `fetch()`, `worker`, `progress`, `every`, `mute`, `description`, `kind` |
+
+### `tests/test_models.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `ABHAENGIG`, class `Modelle` | `DEPENDENCIES`, `Models` |
+| `test_groesse_samt_angefangener_dateien` | `test_size_including_started_files` |
+| `test_reste_eines_abbruchs_weg` | `test_leftovers_of_an_abort_removed` |
+| `test_laufender_download_bleibt` | `test_running_download_stays` |
+| `test_zaehler_trennt_geschrieben_und_uebertragen` | `test_counter_separates_written_and_transferred` |
+| `test_freier_platz_auch_fuer_einen_ordner_den_es_noch_nicht_gibt` | `test_free_space_also_for_a_dir_that_does_not_exist_yet` |
+| `test_json_je_ereignis` | `test_json_per_event` |
+| helpers `_laden()`, `_mit_hub()` | `_load()`, `_with_hub()` |
+| `test_ohne_netz_ein_satz_und_exit_1` | `test_without_network_one_sentence_and_exit_1` |
+| `test_zu_wenig_platz` | `test_too_little_space` |
+| `test_fortschritt_beginnt_bei_dem_was_schon_da_ist` | `test_progress_starts_at_what_is_already_there` |
+| `test_gescheiterter_download_ein_satz` | `test_failed_download_one_sentence` |
+| `test_vollstaendig_laedt_nichts` | `test_complete_loads_nothing` |
+| `test_zweiter_lauf_gleichzeitig_wird_abgewiesen` | `test_second_run_at_the_same_time_is_rejected` |
+
+### `app/`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `kennung.sh`: `NAME`, `KENNUNG`, `KERN`, `BAU`, `PY_VERSION`, `MACOS_MIN`, `BUNDLE` | `identity.sh`: `NAME` (`voicemill`), `IDENTIFIER` (`io.github.fidpa.voicemill`), `CORE` (`voicemill`), `BUILD_ROOT`, rest unchanged |
+| placeholder `@KENNUNG@` | `@IDENTIFIER@` |
+| shell `APP_ORDNER`, `fehler()`, `schritt()`, `lock_schreiben()`, `aufraeumen()` | `APP_DIR`, `error()`, `step()`, `lock_write()`, `cleanup()` |
+| `bauen.sh`: `KURZ`, `QUELLE`, `ZIEL`, `STIMMEN`, `KERN_DATEIEN`, locals `zeile`, `datei`, `paket`, `lizenz` | `build.sh`: `SHORT`, `SOURCE`, `TARGET`, `VOICES`, `CORE_FILES`, `line`, `file`, `package`, `license` |
+| `signieren.sh`: `FRIST`, `LISTE`, `ROH`, `IDENTITAETEN`, `HAUPT`, `NOTAR`, `ZUGANG`, `EINREICHUNG`, `signatur_ok()`, `offen`, `versuch`, `antwort`, `ende`, suffixes `.alle`, `.roh.dmg` | `sign.sh`: `DEADLINE`, `LIST`, `RAW`, `IDENTITIES`, `MAIN`, `NOTARY`, `ACCESS`, `SUBMISSION`, `signature_ok()`, `pending`, `attempt`, `reply`, `end`, `.all`, `.raw.dmg` |
+| `bundle_pruefen.py`: `PYC_ORDNER`, `_scheiben()`, `ist_macho()`, `_ziel()`, `pruefen()`; locals `wert`, `daten`, `anzahl`, `groesse`, `dateien`, `teile`, `grenze`, `befunde`, `pfad`, `zeile`, `treffer` | `check_bundle.py`: `PYC_DIR`, `_slices()`, `is_macho()`, `_target()`, `check()`; `value`, `data`, `count`, `size`, `files`, `parts`, `limit`, `findings`, `path`, `line`, `hits` |
+| Swift `Kennung.kern`, `sprechenSkript`, `probeStimme`, `probeTempo`, `probeLauter` | `Identity.core`, `speakScript`, `sampleVoice`, `sampleTempo`, `sampleLouder` |
+| Swift `Texte.symbolBeschreibung`, `probeSprechen`, `probeSatz`, `dienstBeenden`, `appBeenden`, `startFehlgeschlagen` | `Texts.symbolDescription`, `speakSample`, `sampleSentence`, `quitService`, `quitApp`, `startFailed` |
+| Swift `sprechenSh`, `sprechen()`, `probe()`, `beenden()`, `Symbol.orgelpfeifen()`; in `Symbol`: `pfeifen`, `oben`, `breite`, `fussOben`, `fussUnten`, `labium`, `hoehe`, `bild`, `pfeife`, `koerper`, `fuss` | `speakSh`, `speak()`, `sample()`, `quitService()`, `Symbol.organPipes()`; `pipes`, `top`, `width`, `footTop`, `footBottom`, `mouth`, `height`, `image`, `pipe`, `body`, `foot` |
 
 ### `tools/pdf_to_text.py`
 
@@ -506,6 +627,10 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_neutral_ohne_filter` | `test_neutral_without_filter` |
 | `test_filterkette` | `test_filter_chain` |
 | `test_lauter_hebt_an_und_begrenzt_spitzen` | `test_louder_raises_and_limits_peaks` |
+| `test_ohne_anhebung_unveraendert` | `test_without_gain_unchanged` |
+| `test_leise_stelle_bekommt_die_volle_anhebung` | `test_quiet_spot_gets_the_full_gain` |
+| `test_tempo_ohne_ffmpeg_bleibt_und_meldet_es` | `test_tempo_without_ffmpeg_stays_and_reports_it` |
+| `_mp3()`, `MP3` | unchanged |
 | class `StoppJeQuelle` | `StopPerSource` |
 | `test_stopp_mit_quelle_trifft_nur_diese` | `test_stop_with_source_hits_only_that_source` |
 | `test_stopp_mit_quelle_bricht_laufenden_auftrag_ab` | `test_stop_with_source_aborts_the_running_job` |
@@ -545,7 +670,7 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_fehler_im_auftrag_beendet_den_sprecher_nicht` | `test_error_in_a_job_does_not_end_the_speaker` |
 | class `Datei` | `File` |
 | `test_mp3_im_festen_ordner` | `test_mp3_in_the_fixed_dir` |
-| `test_ohne_ffmpeg_wav` | `test_without_ffmpeg_wav` |
+| `test_ohne_mp3_wav` (`test_ohne_ffmpeg_wav` up to v0.19.1) | `test_without_mp3_wav` |
 | `test_datei_schliesst_liefern_und_warten_aus` | `test_file_excludes_deliver_and_wait` |
 | `test_alte_dateien_verschwinden` | `test_old_files_disappear` |
 | class `Liefern` | `Deliver` |
@@ -562,6 +687,13 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_nur_auftraege_halten_den_dienst_wach` | `test_only_jobs_keep_the_service_awake` |
 | `test_zweiter_dienst_endet_sofort` | `test_second_service_ends_at_once` |
 | `test_beenden_raeumt_den_socket_weg` | `test_quit_removes_the_socket` |
+| class `Bundle` | `Bundle` |
+| `test_anheben_haelt_nan_und_inf_aus_dem_rest` | `test_amplify_keeps_nan_and_inf_out_of_the_rest` |
+| `test_anheben_mit_einer_probe` | `test_amplify_with_one_sample` |
+| `test_status_nennt_version_kern_und_atem` | `test_status_names_version_core_and_breath` |
+| `test_ohne_atem_py_spricht_der_dienst_mit_atem` | `test_without_breath_py_the_service_speaks_with_breath` |
+| `test_im_klon_kein_neustart_wegen_des_kerns` | `test_in_the_clone_no_restart_because_of_the_core` |
+| `test_im_bundle_neustart_erst_nach_ruhe` | `test_in_the_bundle_restart_only_after_rest` |
 
 ### `tests/test_claude_code.py`
 
@@ -577,6 +709,7 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | class `Marke` | `Marker` |
 | `test_ohne_marke_nichts` | `test_without_marker_nothing` |
 | `test_marke_wird_gefunden_und_zusammengezogen` | `test_marker_is_found_and_collapsed` |
+| `test_marke_von_voicemill_zaehlt_auch` | `test_marker_of_stimmwerk_counts_too` (mirrored) |
 | `test_letzte_marke_gewinnt` | `test_last_marker_wins` |
 | class `Ansage` | `Announcement` |
 | `test_projektordner_und_geglaetteter_name` | `test_project_dir_and_smoothed_name` |
@@ -658,6 +791,11 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_befehl_quotet_fuer_die_shell_dort` | `test_command_quotes_for_the_remote_shell` |
 | `test_player_der_erste_vorhandene` | `test_player_the_first_available` |
 | `test_ffmpeg_ueber_audiotoolbox_nur_auf_macos` | `test_ffmpeg_via_audiotoolbox_only_on_macos` |
+| helper `_kern()` (in `Fernbetrieb` and `KernImBundle`) | `_core()` |
+| `test_ohne_ffmpeg_auf_macos_sounddevice_aus_dem_bundle` | `test_without_ffmpeg_on_macos_sounddevice_from_the_bundle` |
+| `test_python_neben_einem_klon_zaehlt_nicht` (in `Fernbetrieb` and `KernImBundle`) | `test_python_next_to_a_clone_does_not_count` |
+| `test_sounddevice_player_passt_in_einfache_anfuehrungszeichen` | `test_sounddevice_player_fits_into_single_quotes` |
+| `test_version_aus_dem_bundle_ohne_git` | `test_version_from_the_bundle_without_git` |
 | `test_ssh_gibt_eine_tote_verbindung_auf` | `test_ssh_gives_up_a_dead_connection` |
 | `test_protokoll_mit_uhrzeit_auch_fuer_fremde_meldungen` | `test_log_with_time_also_for_foreign_messages` |
 | `test_haengender_player_endet_an_der_obergrenze` | `test_hung_player_ends_at_the_upper_limit` |
@@ -722,6 +860,41 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_praefix_gilt_vor_settings_und_umgebung` | `test_prefix_comes_before_settings_and_environment` |
 | `test_hooks_lesen` | `test_hooks_read` |
 | `test_player_suche_spielt_nicht` | `test_player_search_does_not_play` |
+| class `KernImBundle`, helper `_lauf()` | `CoreInBundle`, `_run()` |
+| `test_sprechen_sh_nimmt_das_python_im_bundle_abgeschirmt` | `test_speak_sh_takes_the_python_in_the_bundle_shielded` |
+| `test_hook_skript_schirmt_sich_im_bundle_ab` | `test_hook_script_shields_itself_in_the_bundle` |
+| `test_im_klon_bleibt_die_umgebung` | `test_in_the_clone_the_environment_stays` |
+| `test_pruefen_meldet_fehlende_atem_absenkung` | `test_check_reports_missing_breath_attenuation` |
+| class `Einrichtung`, helpers `_lauf()`, `_json()`, `_schreiben()` | `Setup`, `_run()`, `_json()`, `_write()` |
+| `test_leere_einrichtung_und_zurueck` | `test_empty_setup_and_back` |
+| `test_fremdes_bleibt_und_austragen_stellt_den_inhalt_wieder_her` | `test_foreign_stays_and_unregister_restores_the_content` |
+| `test_andere_installation_ist_ein_konflikt_und_umstellen_behaelt_das_praefix` | `test_other_installation_is_a_conflict_and_switch_keeps_the_prefix` |
+| `test_ungueltiges_json_bleibt_unberuehrt` | `test_invalid_json_stays_untouched` |
+| `test_geaenderter_pruefwert_schreibt_nicht` | `test_changed_check_value_writes_nothing` |
+| `test_datei_statt_link_bleibt` | `test_file_instead_of_link_stays` |
+| `test_sicherung_wird_nie_ueberschrieben` | `test_backup_is_never_overwritten` |
+| `test_befehl_mit_leerzeichen_im_pfad_laesst_sich_wieder_zerlegen` | `test_command_with_spaces_in_the_path_can_be_parsed_again` |
+| `test_schutz_laesst_den_hook_still_enden` | `test_guard_lets_the_hook_end_quietly` |
+| `test_einstellen_schreibt_eine_zeile_und_meldet_ueberstimmen` | `test_set_writes_a_line_and_reports_overriding` |
+| `test_einstellen_weist_falsches_ab` | `test_set_rejects_wrong_input` |
+| `test_pruefen_meldet_doppelte_installation_und_fehlendes_skript` | `test_check_reports_double_installation_and_missing_script` |
+| `test_symlink_bleibt_und_rechte_bleiben` | `test_symlink_stays_and_permissions_stay` |
+| `test_sicherungen_haben_eine_grenze` | `test_backups_have_a_limit` |
+| `test_schutz_endet_auch_ohne_skript_still` | `test_guard_also_ends_quietly_without_script` |
+| `test_umstellen_behaelt_env_cd_und_unterbefehl` | `test_switch_keeps_env_cd_and_subcommand` |
+| `test_zwei_fremde_ergeben_einen_eintrag` | `test_two_foreign_give_one_entry` |
+| `test_zusammengesetzter_befehl_bleibt_beim_austragen` | `test_compound_command_stays_on_unregister` |
+| `test_exec_form_wird_erkannt` | `test_exec_form_is_recognized` |
+| `test_fremdes_projekt_mit_gleichem_dateinamen_zaehlt_nicht` | `test_foreign_project_with_the_same_file_name_does_not_count` |
+| `test_leeres_des_nutzers_bleibt` | `test_empty_of_the_user_stays` |
+| `test_pruefwert_deckt_die_optionen` | `test_check_value_covers_the_options` |
+| `test_einstellen_weist_jeden_zeilenumbruch_ab_und_folgt_dem_link` | `test_set_rejects_every_line_break_and_follows_the_link` |
+| `test_aus_dem_dmg_wird_nicht_eingetragen` | `test_from_the_dmg_nothing_is_registered` |
+| class `Vorstart`, helper `_vorstarten()` | `Prestart`, `_prestart()` |
+| `test_startet_den_dienst_ohne_zu_warten` | `test_starts_the_service_without_waiting` |
+| `test_im_fernbetrieb_nicht` | `test_not_in_remote_mode` |
+| `test_stumm_nicht` | `test_not_when_muted` |
+| locals of the new tests: `kern`, `vorher`, `daten`, `zweiter`, `sicherungen`, `inhalte`, `echt`, `bleibt`, `befehle`, `aus`, `umgebung`, `warten`, `frist` | `core`, `previous`, `data`, `second`, `backups`, `contents`, `real`, `stays`, `commands`, `out`, `environment`, `wait`, `deadline` |
 
 ### Word list for local names and helpers
 
@@ -838,7 +1011,7 @@ word; where a German word has two meanings, both are listed with their context.
 
 ## Rewritten, not translated
 
-Places in Stimmwerk `v0.19.0` that depend on German and get English replacements instead of a
+Places in Stimmwerk `v0.21.0` that depend on German and get English replacements instead of a
 translation. Line numbers refer to the upstream file at the tag.
 
 | Upstream place | What it does | English replacement |
@@ -878,26 +1051,35 @@ translation. Line numbers refer to the upstream file at the tag.
 | `hoerfassung.py:123` `ordinal(n, ending)` | ordinal with a case ending | `ordinal(n, written)`: the word from `_ORD`, else the written form unchanged |
 | `hoerfassung.py:754-774` `_drop_english_quotes()` | besides dropping quotes it capitalizes every sentence start | the capitalization stays as `_sentence_case()`; the dropping is gone |
 | `werkzeuge/qwen.py:119` | `lang_code="german"` | `lang_code="english"` |
-| `werkzeuge/sprechdienst.py:227` sentence split | no split after `digit.` (German ordinals: `am 26. November`) | no split after common English abbreviations (`Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `No.`, `vs.`, `e.g.`, `i.e.`); English ordinals have no period |
-| `integrationen/claude-code/claude_sprechen.py:106-121` | headings and preambles quoted from `sprechen.md` | the English headings of `speak.md` |
-| `claude_sprechen.py:130-146` `HINWEISE`, `RUECKFRAGE`, `ERSATZ` | spoken notices | `Claude is waiting for your approval.`, `Claude is waiting for your input.`, `Claude has a question for you.`, `Done, the answer is in the text.` |
-| `claude_sprechen.py:173` `STOPPWORTE` | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
-| `claude_sprechen.py:544` `ansage()` | `Aus <Projekt>.` | `From <Project>.` |
-| `claude_sprechen.py:1227-1233`, `:1829` | replies of the mute switch and stop word | English sentences |
-| `claude_sprechen.py:1706` | `Hinweis`/`Hinweise` plural | `notice`/`notices` |
-| `claude_sprechen.py:1168` `_seit()` | mute time as `%d.%m. %H:%M` (German date order, no year) | `%Y-%m-%d %H:%M` (ISO, unambiguous in English) |
+| `werkzeuge/sprechdienst.py:252` sentence split | no split after `digit.` (German ordinals: `am 26. November`) | no split after common English abbreviations (`Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `No.`, `vs.`, `e.g.`, `i.e.`); English ordinals have no period |
+| `integrationen/claude-code/claude_sprechen.py:130-145` | headings and preambles quoted from `sprechen.md` | the English headings of `speak.md` |
+| `claude_sprechen.py:154-170` `HINWEISE`, `RUECKFRAGE`, `ERSATZ` | spoken notices | `Claude is waiting for your approval.`, `Claude is waiting for your input.`, `Claude has a question for you.`, `Done, the answer is in the text.` |
+| `claude_sprechen.py:177-179` `MARKE` | reads `sprechen` and, since v0.19.1, `speak`, the marker of voicemill | mirrored: reads `speak` and `sprechen`, the marker of Stimmwerk; the comment says the measurement (20 of 52) was taken in the opposite direction |
+| `claude_sprechen.py:199` `STOPPWORTE` | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
+| `claude_sprechen.py:588` `ansage()` | `Aus <Projekt>.` | `From <Project>.` |
+| `claude_sprechen.py:1311-1317`, `:2587` | replies of the mute switch and stop word | English sentences |
+| `claude_sprechen.py:1832` | `Hinweis`/`Hinweise` plural | `notice`/`notices` |
+| `claude_sprechen.py:228`, `:256`, `:1816`, `:2311` | `Stimmwerk.app` in the app path and the player messages; `Stimmwerk läuft aus …` | `voicemill.app`; `voicemill runs from …, first drag the app into the Applications folder` |
+| `claude_sprechen.py:2066` `pruefwert()` | salt bytes `b"leer"`, `b"datei\0"` | `b"empty"`, `b"file\0"`; the check value is only compared within one installation |
+| `claude_sprechen.py:1252` `_seit()` | mute time as `%d.%m. %H:%M` (German date order, no year) | `%Y-%m-%d %H:%M` (ISO, unambiguous in English) |
 | `integrationen/claude-code/sprechen.md:60-123` | rules for spoken German (`Du-Ansprache`, numbers as spoken German, `Täg`) | rules for spoken English; the rule "write by ear where the voice reads German" is dropped |
 | `stimmen/*.txt` | German reference texts | English reference texts (Phase 4) |
 | `tests/beispiel_pdf.py` | German sample script | English sample script with the English cases |
 | `tests/erwartet/*.txt` | expected German output | regenerated from the English sample |
 | tests asserting German strings (`test_claude_code.py`, `test_sprechdienst.py`) | `Aus Notizen.`, `Fertig, …`, stop words, `Gesprächsmodus: stumm hier …`, check output, markers before a question (`Version null Komma fünfzehn ist draußen.`), messages of `datei` (`Kein Mac zum Rechnen`, `Kein Ton vom Mac`) | English strings from the replacements above (`Version zero point fifteen is out.`, `No Mac to compute`, `No sound from the Mac`) |
 | all scripts and docs | German messages, help texts, comments | English |
+| `app/Quellen/Stimmwerk/Texte.swift:7-12` | menu texts and sample sentence | `Speak a sample`, `The menu bar app of voicemill is speaking.`, `Quit service`, `Quit voicemill`, `voicemill: start failed` |
+| `app/Info.plist:6` | `CFBundleDevelopmentRegion` `de` | `en` |
+| `app/signieren.sh:9` | version example `0.19.1-dirty` instead of `0.20.0` | `0.2.0-dirty` instead of `0.3.0` |
+| `werkzeuge/modelle.py` messages | `Keine Verbindung zu Hugging Face …`, `Zu wenig Platz …`, `… wird schon geladen.` | `No connection to Hugging Face …`, `Too little space …`, `… is already being loaded.`; the tests assert the English sentences |
 
 Language-neutral (ported by glossary only): `.github/workflows/*.yml`, `.gitignore`, `LICENSE`,
 `requirements.txt`, `ruff.toml`, `einrichten.sh`, `sprechen.sh`, `vorlesen.sh`,
 `werkzeuge/atem.py`, the remaining code of `werkzeuge/pdf_zu_text.py`, `werkzeuge/qwen.py` and
 `werkzeuge/sprechdienst.py`, the logic of `claude_sprechen.py`, `tests/test_hoerfassung.py`,
-`THIRD_PARTY_LICENSES.md` (except the voices), the `.wav` files (replaced, not ported).
+`THIRD_PARTY_LICENSES.md` (except the voices), the `.wav` files (replaced, not ported); since
+v0.21.0 also the code of `werkzeuge/modelle.py` and of `app/` except `Texte.swift`, the region
+in `Info.plist`, the version example in `signieren.sh` and `app/README.md`.
 
 ## Deliberate differences
 
@@ -918,6 +1100,9 @@ Language-neutral (ported by glossary only): `.github/workflows/*.yml`, `.gitigno
 | `/release` language rule | English artifacts | Stimmwerk's exception is German; voicemill follows the workbench default |
 | `.claude/commands/sync-upstream.md` | voicemill only | the sync procedure; it has no upstream counterpart |
 | Coexistence note in the README | voicemill only | both projects on one device would play over each other and each hold a model in memory |
+| Comment in `app/Sources/voicemill/Symbol.swift` (`Symbol.swift:3-4` upstream) | the explanation "Stimme ist an der Orgel ein Register, Werk ein Teil der Orgel" is dropped; the drawing (four organ pipes, one per voice) is the same | it explains the German name |
+| Measurements in `app/README.md` and `app/sign.sh` (8 of 141 files without timestamp, 221 MB instead of 105 MB, macOS 27.2, 2026-11-29) | kept, marked as measured on the Stimmwerk build | voicemill has not been built as an app yet |
+| Volume measurement of `--louder 8` in the README (−14.0 LUFS, −1.3 dBTP, 2026-11-29) | not taken over | it was measured on the German `marketing.wav`; the English voices are not measured yet |
 
 ## Voices
 
@@ -947,3 +1132,4 @@ One line per run: date, Stimmwerk tag from and to, voicemill version.
 |---|---|---|---|
 | 2026-11-28 | (none) | v0.16.2 | 0.1.0 |
 | 2026-11-29 | v0.16.2 | v0.19.0 | 0.2.0 |
+| 2026-11-29 | v0.19.0 | v0.21.0 | 0.3.0 |

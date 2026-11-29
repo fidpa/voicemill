@@ -2,7 +2,7 @@
 # setup.sh - create the Python environment .venv for narrate.sh (once, about 1.5 GB)
 #
 # Needs: Mac with Apple Silicon, Python 3.10 to 3.12 (or uv), ffmpeg.
-# The speech models (about 2 GB) are downloaded by the first call of narrate.sh.
+# The speech models (about 3 GB) are downloaded by the first call of narrate.sh.
 
 set -uo pipefail
 
@@ -35,4 +35,4 @@ fi
 
 "${VENV}/bin/python" -c 'import mlx_audio, torch, librosa, soundfile, fitz' || error "Packages cannot be imported"
 echo "Done. Test: echo 'This is a test.' > /tmp/test.txt && ${DIR}/narrate.sh /tmp/test.txt"
-echo "The first call downloads the speech models (about 2 GB) and therefore takes a few minutes."
+echo "The first call downloads the speech models (about 3 GB) and therefore takes a few minutes."

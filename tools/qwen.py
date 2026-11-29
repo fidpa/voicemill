@@ -34,7 +34,7 @@ What happens:
       takes over matching chunks and produces only the missing ones; files that no
       longer match are deleted. narrate.sh deletes the directory after the finished
       MP3.
-    - The model is downloaded on the first run to ~/.cache/huggingface (about 2 GB).
+    - The model is downloaded on the first run to ~/.cache/huggingface (about 3 GB).
 """
 
 import argparse

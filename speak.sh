@@ -11,6 +11,7 @@
 #   ./speak.sh --file "Text"                       # store as MP3, print the path
 #   ./speak.sh --source ID --announce "From X." -  # pass an ID of the caller
 #   ./speak.sh --stop [--source ID [--else-current]] | --status | --quit
+#   ./speak.sh --prestart                          # start the service, return at once
 #
 # The first call starts a service that keeps the model loaded; after 20 minutes
 # without a job it ends itself (SPEECH_SERVICE_IDLE in seconds sets another time).
@@ -22,7 +23,17 @@ set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly DIR
-readonly PY="${DIR}/.venv/bin/python"
+PY="${DIR}/.venv/bin/python"
+# In the bundle of the app (app/build.sh): Python lies next to the core. Recognized only by
+# VERSION and by the path in the bundle, so that a directory python/ next to a clone is never
+# chosen. The user's environment stays out, and Python writes no bytecode into the signed bundle
+if [[ ! -x "${PY}" && -f "${DIR}/VERSION" && "${DIR}" == *.app/Contents/Resources/* \
+      && -x "${DIR}/../python/bin/python3" ]]; then
+    PY="$(cd "${DIR}/../python/bin" && pwd)/python3"
+    unset PYTHONPATH PYTHONHOME
+    export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+fi
+readonly PY
 
 if [[ ! -x "${PY}" ]]; then
     # Without an environment, say on a Linux server without MLX: --file fetches the sound from
@@ -36,7 +47,10 @@ if [[ ! -x "${PY}" ]]; then
 fi
 # The models are public; without this Hugging Face asks for a token on every run
 export HF_HUB_VERBOSITY=error
-# Over ssh, Homebrew is missing from PATH. A service started that way would not find ffmpeg
-# and would speak without tempo and gain; it inherits the PATH of this call
-[[ -d /opt/homebrew/bin && ":${PATH}:" != *":/opt/homebrew/bin:"* ]] && PATH="/opt/homebrew/bin:${PATH}"
+# Over ssh and from the app, Homebrew is missing from PATH. A service started that way would
+# not find ffmpeg and would speak at tempo 1; it inherits the PATH of this call. Also in the
+# bundle: clone and app share the service, and whoever starts it should not decide how it
+# sounds for everyone
+[[ -d /opt/homebrew/bin && ":${PATH}:" != *":/opt/homebrew/bin:"* ]] \
+    && PATH="/opt/homebrew/bin:${PATH}"
 exec "${PY}" "${DIR}/tools/speech_service.py" "$@"

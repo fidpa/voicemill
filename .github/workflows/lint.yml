@@ -30,7 +30,7 @@ jobs:
       # The tools import MLX, which exists only on macOS. On a Linux runner
       # only the syntax can be checked, not the behavior.
       - name: Validate Python syntax
-        run: python -m compileall -q tools tests integrations
+        run: python -m compileall -q tools tests integrations app
 
   readaloud:
     name: Read-aloud text (test PDF)
@@ -65,13 +65,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run ShellCheck
-        run: shellcheck --severity=warning --shell=bash narrate.sh speak.sh setup.sh
+        run: shellcheck --severity=warning --shell=bash narrate.sh speak.sh setup.sh app/*.sh
 
       - name: Validate Bash syntax
         run: |
           bash -n narrate.sh
           bash -n speak.sh
           bash -n setup.sh
+          for f in app/*.sh; do bash -n "$f"; done
 
   requirements:
     name: Requirements pinned
