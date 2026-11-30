@@ -5,7 +5,8 @@ Called by narrate.sh and runs in the venv .venv of this directory
 (mlx-audio, Apple Silicon GPU).
 
 Usage:
-    .venv/bin/python tools/qwen.py [--voice NAME] [--chunks DIR] INPUT.txt OUTPUT.wav
+    .venv/bin/python tools/qwen.py [--voice NAME] [--chunks DIR] [--timings FILE.json]
+        INPUT.txt OUTPUT.wav
 
 What happens:
     - Voice: clone of a reference recording voices/NAME.wav (spoken text in
@@ -34,11 +35,17 @@ What happens:
       takes over matching chunks and produces only the missing ones; files that no
       longer match are deleted. narrate.sh deletes the directory after the finished
       MP3.
+    - Timings: with --timings FILE.json that file records for every chunk at which sample it
+      begins and ends (without the pause after it), plus the total number of samples.
+      qwen.py does not know the tempo; timings.py converts to seconds, called by narrate.sh
+      after the finished MP3. From this, videos with the currently spoken text in the
+      picture can be made.
     - The model is downloaded on the first run to ~/.cache/huggingface (about 3 GB).
 """
 
 import argparse
 import hashlib
+import json
 import logging
 import os
 import re
@@ -160,6 +167,8 @@ def main() -> int:
                         help="do not attenuate breathing")
     parser.add_argument("--chunks", type=Path, metavar="DIR",
                         help="store finished chunks here and take them over on restart")
+    parser.add_argument("--timings", type=Path, metavar="FILE",
+                        help="write start and end of every chunk in samples as JSON")
     parser.add_argument("input", type=Path, help="text file (UTF-8)")
     parser.add_argument("output", type=Path, help="output WAV")
     args = parser.parse_args()
@@ -222,6 +231,7 @@ def main() -> int:
     samples = 0
     breaths = 0
     n = 0
+    timings: list[dict] = []
     start = time.time()
     try:
         with sf.SoundFile(args.output, "w", SAMPLE_RATE, 1, subtype="PCM_16") as out:
@@ -246,6 +256,8 @@ def main() -> int:
                         save_chunk(path, audio)
                     log.info("Chunk %d/%d (%.0f s)", n, total, time.time() - start)
                 pause = pause_paragraph if ends_paragraph else pause_chunk
+                timings.append({"text": chunk, "paragraph_end": ends_paragraph,
+                                "start": samples, "end": samples + len(audio)})
                 out.write(audio)
                 out.write(pause)
                 samples += len(audio) + len(pause)
@@ -256,6 +268,14 @@ def main() -> int:
         else:
             log.info("Aborted at chunk %d/%d.", max(n, 1), total)
         return 130
+
+    if args.timings:
+        # Only after the last chunk: an aborted run leaves no timings that belong to half a
+        # WAV.
+        tmp = args.timings.with_name(args.timings.name + ".tmp")
+        tmp.write_text(json.dumps({"sample_rate": SAMPLE_RATE, "total": samples, "chunks": timings},
+                                  ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, args.timings)
 
     reused = total - sum(missing)
     summary = [f"Audio {samples / SAMPLE_RATE:.0f} s", f"compute time {time.time() - start:.0f} s"]

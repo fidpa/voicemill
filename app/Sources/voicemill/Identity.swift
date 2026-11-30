@@ -1,16 +1,55 @@
-// Identity.swift - names and values of the app in one place
+// Identity.swift - names, paths and values of the app in one place
 //
 // Together with Texts.swift and app/identity.sh, this is where names change between Stimmwerk and
-// voicemill. The values for the sample are the same as the defaults of the stop hook
-// (SPEAK_VOICE, SPEAK_TEMPO, SPEAK_LOUDER in integrations/claude-code).
+// voicemill. Paths as in the core: socket and state file as in tools/speech_service.py, mute
+// switch and voice as in integrations/claude-code/claude_speak.py.
 import Foundation
 
 enum Identity {
     /// Subdirectory of the core in Contents/Resources, like CORE in app/identity.sh
     static let core = "voicemill"
-    /// Script of the core that starts and addresses the speech service
+    /// Python in the bundle, next to the core (Contents/Resources/python)
+    static let pythonInBundle = "python/bin/python3"
+    /// Python of a clone
+    static let pythonInClone = ".venv/bin/python"
     static let speakScript = "speak.sh"
-    static let sampleVoice = "marketing"
+    static let hookScript = "integrations/claude-code/claude_speak.py"
+    static let modelsScript = "tools/models.py"
+    static let voicesDir = "voices"
+
+    /// Defaults of the stop hook (VOICE, TEMPO, LOUDER in claude_speak.py); the sample sounds
+    /// like an answer
+    static let defaultVoice = "marketing"
     static let sampleTempo = "1.1"
     static let sampleLouder = "8"
+
+    private static let home = FileManager.default.homeDirectoryForCurrentUser
+    /// Directory of socket and state file (DEFAULT_SOCKET in speech_service.py)
+    static let serviceDir = home.appendingPathComponent("Library/Caches/voicemill")
+    static let socketFile = "speech_service.sock"
+    static let stateFile = "speech_service.state"
+    /// Directory of the mute switch (player_lock in claude_speak.py)
+    static let muteDir = home.appendingPathComponent(".cache/voicemill")
+    static let muteFile = "mute"
+    static let log = home.appendingPathComponent("Library/Logs/voicemill/speech_service.log")
+    static let claudeDir = home.appendingPathComponent(".claude")
+    /// Where the command claude usually lies
+    static let claudePlaces = [home.appendingPathComponent(".local/bin/claude").path,
+                               "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+
+    /// PATH for the core: without Homebrew, what the core needs it has in the bundle. /usr/sbin
+    /// for ioreg (idle time); speak.sh appends /opt/homebrew/bin itself, for the tempo
+    static let path = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+    /// Space for the models with headroom (models about 3 GB, load leaves 500 MB free)
+    static let spaceNeeded: Int64 = 4_000_000_000
+
+    static let repo = "https://github.com/fidpa/voicemill"
+    static let latestRelease = "https://api.github.com/repos/fidpa/voicemill/releases/latest"
+    static let claudeCodeGuide = "https://code.claude.com/docs/en/overview"
+    static let brewUpgrade = "brew upgrade --cask voicemill"
+    static let caskDir = "/opt/homebrew/Caskroom/voicemill"
+
+    /// UserDefaults: setup offered once
+    static let setupShown = "setupShown"
 }

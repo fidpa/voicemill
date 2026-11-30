@@ -75,7 +75,7 @@ class Models(unittest.TestCase):
         counts: dict = {}
         with unittest.mock.patch.dict(sys.modules, {"tqdm": type(sys)("tqdm")}):
             sys.modules["tqdm"].tqdm = Bar
-            counter = self.m.counter_class(counts)
+            counter = self.m.counter_class(counts, io.StringIO())
         counter(total=100, unit="B", desc="Reconstructing (1 file)").update(30)
         counter(total=100, unit="B", desc="Downloading bytes").update(20)
         counter(total=3, desc="Fetching 3 files").update(1)  # files, not bytes
@@ -118,7 +118,7 @@ class Models(unittest.TestCase):
         hub = type(sys)("huggingface_hub")
         hub.snapshot_download = snapshot_download
         with unittest.mock.patch.dict(sys.modules, {"huggingface_hub": hub}):
-            return self._load(counter_class=lambda counts: None, **replacement)
+            return self._load(counter_class=lambda counts, mute: None, **replacement)
 
     def test_progress_starts_at_what_is_already_there(self):
         # Wait briefly, so that the first message comes while the download is still running

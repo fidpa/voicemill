@@ -81,3 +81,37 @@ voicemill pins the same versions).
 
 `ffmpeg` (LGPL or GPL, depending on the build), `pandoc` (GPL-2.0 or later), optionally
 `tesseract` (Apache 2.0). voicemill calls them as separate programs.
+
+## Included in the Mac app
+
+The DMG of the Mac app (`app/`) passes on what above is only fetched: its own Python and the
+packages from `app/packages.lock`, without PyTorch, torchaudio, librosa and PyMuPDF.
+`app/build.sh` puts the license files of all packages into
+`voicemill.app/Contents/Resources/Licenses/`. The app, too, loads the models only on the first
+start. The source code of the app is the tag of the respective release, including
+`app/build.sh`, `app/sign.sh` and `app/packages.lock`.
+
+| Component | License |
+|-------------|--------|
+| Python 3.12 ([python-build-standalone](https://github.com/astral-sh/python-build-standalone)), with the libraries of the build (among others OpenSSL, SQLite, libffi, zlib, xz, bzip2, mpdecimal) | PSF-2.0; the libraries under their own free licenses, listed in the Python folder of the bundle |
+| MLX, mlx-metal, mlx-audio, miniaudio, sounddevice with PortAudio, cffi, pydantic, PyYAML, rich, typer, anyio, h11, filelock, truststore, markdown-it-py, mdurl, annotated-types, annotated-doc, typing-inspection | MIT (cffi MIT-0) |
+| transformers, tokenizers, safetensors, huggingface-hub, hf-xet, sentencepiece, packaging | Apache 2.0 (packaging alternatively BSD-2-Clause) |
+| NumPy, SciPy, soundfile, click, fsspec, idna, pycparser, httpx2, httpcore2, Pygments | BSD (NumPy with parts under 0BSD, MIT, Zlib and CC0) |
+| regex | Apache 2.0 and CNRI-Python |
+| tqdm | MPL-2.0 and MIT |
+| typing_extensions | PSF-2.0 |
+| shellingham | ISC |
+| libsndfile 1.2.2 with LAME and mpg123 (in soundfile, for WAV and MP3) | LGPL-2.1 or later |
+| libgfortran and libgcc_s (in SciPy) | GPL-3.0 with GCC Runtime Library Exception |
+| libquadmath (in SciPy) | LGPL-2.1 or later |
+
+**LGPL libraries:** they lie as separate, dynamically loaded files in the bundle
+(`site-packages/_soundfile_data/libsndfile_arm64.dylib`, `site-packages/scipy/.dylibs/libquadmath.0.dylib`) and can
+be swapped for your own version; afterwards the bundle must be signed again, otherwise macOS
+does not start it. Source code: [libsndfile 1.2.2](https://github.com/libsndfile/libsndfile/releases/tag/1.2.2),
+built with LAME and mpg123 via [libsndfile-binaries](https://github.com/bastibe/libsndfile-binaries);
+libquadmath belongs to [GCC](https://gcc.gnu.org/). On request via the issues of this repo we
+name the exact source versions.
+
+The package list comes from the bundle of Stimmwerk itself (`importlib.metadata`, 2026-11-29);
+voicemill bundles the same `packages.lock`.

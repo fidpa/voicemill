@@ -23,6 +23,10 @@ from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "integrations" / "claude-code" / "claude_speak.py"
 sys.path.insert(0, str(SCRIPT.parent))
+# No prestart from the prompt and SessionStart hooks: without VOICEMILL_DIR it started the real
+# service with the model, with the HOME of the test (in Stimmwerk on 2026-11-29 two services
+# kept running this way for 20 minutes each). The class Prestart turns it on again for itself
+os.environ["SPEAK_PRESTART"] = "0"
 
 from claude_speak import announcement, spoken_text  # noqa: E402
 
@@ -2335,6 +2339,18 @@ class Setup(unittest.TestCase):
         self.assertIn("twice", texts)
         self.assertEqual(len(result["hooks_core"]), 2)
 
+    def test_check_reports_stimmwerk_next_to_it(self):
+        # Both hook scripts read both markers: registered side by side, every answer would
+        # speak twice, once in English and once in German
+        own = f"{sys.executable} {SCRIPT} stop"
+        original = "/s/.venv/bin/python /s/integrationen/claude-code/claude_sprechen.py stop"
+        self._write({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": own},
+                                                   {"type": "command", "command": original}]}]}})
+        result = json.loads(self._run("check", "--json").stdout)
+        texts = " | ".join(z["text"] for z in result["lines"] if z["level"] == "error")
+        self.assertIn("Stimmwerk is registered too (Stop)", texts)
+        self.assertEqual(len(result["hooks_core"]), 1)  # Stimmwerk is no installation of this
+
     def test_symlink_stays_and_permissions_stay(self):
         # settings.json from a repo with dotfiles: the target is written, the link stays
         dotfiles = self.tmp / "dotfiles"
@@ -2412,6 +2428,40 @@ class Setup(unittest.TestCase):
         e = claude_speak.entry_parse("Stop", 0, 0, f"{own}; echo ok")
         self.assertTrue(e.own)
         self.assertFalse(e.simple)
+
+    def test_own_entry_without_guard_gets_it(self):
+        # Registered by hand or before v0.3.0: register puts the guard in front, the rest stays
+        old = f"SPEAK_LOUDER=6 {sys.executable} {SCRIPT} stop"
+        self._write({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "async": True, "command": old}]}]}})
+        rc, plan = self._json("register")
+        self.assertEqual(rc, 0, plan)
+        self.assertIn("guarded", [s["action"] for s in plan["steps"]])
+        self.assertEqual(self._json("register", "--apply", plan["check_value"])[0], 0)
+        hook = json.loads(self.settings.read_text(encoding="utf-8"))["hooks"]["Stop"][0]["hooks"][0]
+        self.assertTrue(hook["command"].startswith(f"[ -x {sys.executable} ] && [ -f {SCRIPT} ]"))
+        self.assertTrue(hook["command"].endswith(old))
+        self.assertTrue(hook["async"])
+        self.assertEqual(subprocess.run(["/bin/sh", "-n", "-c", hook["command"]]).returncode, 0)
+        _, second = self._json("register")
+        self.assertEqual([s["action"] for s in second["steps"] if s["event"] == "Stop"],
+                         ["present"])
+
+    def test_guard_takes_paths_as_written(self):
+        # ~ and $HOME stay unquoted, otherwise the guard would check a path that never exists
+        import claude_speak
+        script = "~/r/integrations/claude-code/claude_speak.py"
+        e = claude_speak.entry_parse("Stop", 0, 0,
+                                     f'"$HOME/r/.venv/bin/python" {script} stop')
+        new = claude_speak.with_guard(e)
+        self.assertTrue(new.startswith(f'[ -x "$HOME/r/.venv/bin/python" ] && [ -f {script} ]'))
+        # An old guard with only -x is replaced, a new one stays
+        old = claude_speak.entry_parse(
+            "Stop", 0, 0, f"[ -x /p/python ] || exit 0; /p/python {script} stop")
+        self.assertEqual(claude_speak.with_guard(old),
+                         f"[ -x /p/python ] && [ -f {script} ] || exit 0; /p/python {script} stop")
+        self.assertIsNone(claude_speak.with_guard(
+            claude_speak.entry_parse("Stop", 0, 0, claude_speak.with_guard(old))))
 
     def test_exec_form_is_recognized(self):
         self._write({"hooks": {"Stop": [{"hooks": [
@@ -2494,7 +2544,8 @@ class Prestart(unittest.TestCase):
     def _prestart(self, wait: float = 5.0, **env: str) -> str:
         import claude_speak
         environment = {"VOICEMILL_DIR": str(self.tmp), "HOME": str(self.tmp),
-                       "SPEECH_SERVICE_SOCKET": str(self.tmp / "none.sock"), **env}
+                       "SPEECH_SERVICE_SOCKET": str(self.tmp / "none.sock"), "SPEAK_PRESTART": "1",
+                       **env}
         with mock.patch.dict(os.environ, environment):
             if "SPEAK_REMOTE" not in env:
                 os.environ.pop("SPEAK_REMOTE", None)
@@ -2511,6 +2562,9 @@ class Prestart(unittest.TestCase):
     # the test above after less than 0.2 s
     def test_not_in_remote_mode(self):
         self.assertEqual(self._prestart(1.0, SPEAK_REMOTE="mac"), "")
+
+    def test_not_when_turned_off(self):
+        self.assertEqual(self._prestart(1.0, SPEAK_PRESTART="0"), "")
 
     def test_not_when_muted(self):
         mute = self.tmp / ".cache" / "voicemill" / "mute"

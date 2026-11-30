@@ -70,7 +70,9 @@ stays. Running sessions usually take over changed hooks at once
 
 Registered are the Python and the script of this installation, with a guard in front: if one of
 the two is missing, say after deleting or moving the directory, the hook ends quietly instead of
-reporting an error with every input. Other hooks and fields such as `async` stay as they are.
+reporting an error with every input. Own entries without this guard, say registered by hand,
+get it afterwards; the command behind it stays as it is. Other hooks and fields such as `async`
+stay as they are.
 `--switch` replaces only Python and script in a foreign entry; a prefix such as
 `SPEAK_DEVICES='here macbook'`, an `env` or `cd x &&` in front and the subcommand stay. If two
 entries stand there for the same event, one stays, otherwise every answer would speak twice.
@@ -298,7 +300,8 @@ Without a longer idle time the **prestart** helps: if a session is in mode on or
 SessionStart and the prompt hook start the service when it is off on this Mac
 (`./speak.sh --prestart`, returns at once). The model then loads while Claude writes, instead of
 only with the answer. Without a job the service ends after the idle time as usual. In remote
-mode and on a muted device the hook prestarts nothing.
+mode and on a muted device the hook prestarts nothing; `SPEAK_PRESTART=0` in the environment
+turns the prestart off entirely.
 
 **Volume:** The German voices of Stimmwerk were at about −21 LUFS, music on streaming services
 is at about −14 LUFS. With 8 dB the German `marketing.wav` was at −14.0 LUFS (measured on
@@ -505,7 +508,7 @@ under `env`, over that those before the command of the stop hook. Per line it re
 
 | Area | Content |
 |---|---|
-| `Hooks` | which events call this script, Stop and UserPromptSubmit are required; plus variables that differ between the hooks (see below), hooks whose Python or script does not exist, and several registered installations (then every answer would speak twice) |
+| `Hooks` | which events call this script, Stop and UserPromptSubmit are required; plus variables that differ between the hooks (see below), hooks whose Python or script does not exist, several registered installations, duplicate entries and hooks of Stimmwerk next to it (then every answer would speak twice) |
 | `Variable` | the settings the stop hook runs with |
 | `Version` | state of this clone (`git describe`), in the Mac app from the file `VERSION` |
 | `Compute` | with `SPEAK_REMOTE`: whether ssh answers, state of the clone there and state of the service; otherwise the service here. `off` is not an error, the first job starts it |

@@ -81,6 +81,18 @@ Put the folder wherever you like. Then open Claude Code, in any folder, and writ
 
 Claude checks your Mac, sets everything up, asks about your texts and runs a listening test first. Only when you like it is the whole text narrated.
 
+### Mac app for conversation mode
+
+If all you want is for Claude Code to read its answers aloud, you do not need the clone. The app for the menu bar brings its own Python, needs neither Homebrew nor ffmpeg, loads the models on the first start and registers the hooks in Claude Code after asking. The menu has Mute, Stop, Replay, Voice and Sample. Audiobooks are still made by the clone.
+
+```bash
+brew tap fidpa/voicemill
+brew trust --tap fidpa/voicemill               # Homebrew 7 and later loads foreign taps only after this
+brew install --cask voicemill
+```
+
+Without Homebrew: download the DMG of the [latest release](https://github.com/fidpa/voicemill/releases/latest) and drag the app into the Applications folder; from the DMG it sets up nothing. Requirements: Apple Silicon, macOS 15 or newer, about 3 GB for the models. If clone and app are on one Mac, the app uses the core the hooks point to. Details are in [app/README.md](app/README.md).
+
 ## Usage
 
 ```bash
@@ -90,6 +102,7 @@ Claude checks your Mac, sets everything up, asks about your texts and runs a lis
 ./narrate.sh --keep-breath text.txt              # do not lower breathing
 ./narrate.sh -o audiobook.mp3 text.txt           # own name (only with one file)
 ./narrate.sh chapter*.txt                        # several files, one MP3 each
+./narrate.sh -z text.json text.txt               # plus timings per chunk
 ./narrate.sh -l                                  # available voices
 .venv/bin/python tools/check.py text.txt         # problem spots and duration beforehand
 ```
@@ -106,6 +119,8 @@ Let long texts run overnight. `caffeinate -i ./narrate.sh long-text.txt` keeps t
 
 **Abort and resume:** Every finished chunk lands right away in a folder next to the MP3, such as `text.chunks/` for `text.mp3`. If the run breaks off (Ctrl-C, crash, empty battery), the same call resumes at the first missing chunk. If you change the voice or `--keep-breath` in between, all chunks are produced again, so that no two voices mix. When the MP3 is finished, `narrate.sh` deletes the folder. Until then it takes about 170 MB per hour of audio.
 
+**Timings:** `./narrate.sh -z text.json text.txt` writes next to the MP3, for every chunk, the text and the seconds in which it can be heard, plus voice, tempo, total duration and a checksum of the input text. The values are counted samples, not a recognition. At tempo 1.0 they are exact, otherwise divided by the tempo; in a sample of Stimmwerk on 2026-11-29 the total duration at 1.0 and 1.2 differed from the MP3 by 0.02 seconds. The file is written only after the finished MP3. From it you can build videos with the currently spoken text in the picture.
+
 ### Command overview
 
 Output of `./narrate.sh -h`:
@@ -114,12 +129,14 @@ Output of `./narrate.sh -h`:
 narrate.sh - text to audiobook (MP3) with Qwen3-TTS
 
 Usage:
-  ./narrate.sh [-v VOICE] [-t TEMPO] [-o OUTPUT.mp3] [--keep-breath] FILE [FILE ...]
+  ./narrate.sh [-v VOICE] [-t TEMPO] [-o OUTPUT.mp3] [-z TIMINGS.json] [--keep-breath] FILE [FILE ...]
 
 Options:
   -v, --voice NAME    voice from voices/ (default: narrator; -l lists all)
   -t, --tempo FACTOR  speaking tempo, 0.5 to 2.0 (default: 1.20, about 150 words per minute)
   -o, --output FILE   output path (only with exactly one input file)
+  -z, --timings FILE  start and end of every spoken chunk as JSON, in seconds
+                      of the MP3 (only with exactly one input file)
       --keep-breath   do not attenuate breathing
   -l, --list          list the available voices
   -h, --help          this help
@@ -142,7 +159,7 @@ echo "Text" | ./speak.sh -v lecturer -t 1.1      # text from stdin, another voic
 ./speak.sh --quit
 ```
 
-The first call starts a service in the background (`tools/speech_service.py`) that keeps the model loaded and takes jobs over a Unix socket. It splits the text into sentences and produces the next one while the previous one plays. After 20 minutes without a job it ends itself and frees the memory; `SPEECH_SERVICE_IDLE` (seconds, in the environment or in `~/.config/voicemill/speak.conf`) sets another time. Voices, tempo and breath attenuation are the same as in `narrate.sh`, as is the check per chunk; a chunk that fails twice is skipped instead of aborting the job. For the tempo the service needs ffmpeg, without it it speaks at tempo 1.0. If the breath detection is missing, say without PyTorch, it speaks with breath; `--status` then names `"breath": "missing"`, plus `version` and `core`, the location of the service. The log of the service is in `~/Library/Logs/voicemill/speech_service.log`.
+The first call starts a service in the background (`tools/speech_service.py`) that keeps the model loaded and takes jobs over a Unix socket. It splits the text into sentences and produces the next one while the previous one plays. After 20 minutes without a job it ends itself and frees the memory; `SPEECH_SERVICE_IDLE` (seconds, in the environment or in `~/.config/voicemill/speak.conf`) sets another time. Voices, tempo and breath attenuation are the same as in `narrate.sh`, as is the check per chunk; a chunk that fails twice is skipped instead of aborting the job. The tempo is computed by ffmpeg (atempo) as in `narrate.sh`; without ffmpeg, say in the Mac app without Homebrew, the service computes it itself (WSOLA in numpy). If the breath detection is missing, say without PyTorch, it speaks with breath; `--status` then names `"breath": "missing"`, plus `version` and `core`, the location of the service. The log of the service is in `~/Library/Logs/voicemill/speech_service.log`.
 
 **Volume:** The German voices of Stimmwerk were at about −21 LUFS (loudness after EBU R 128), music on streaming services is at about −14 LUFS. Next to music the voice therefore gets lost. `--louder DB` raises it by 0 to 15 dB, a limiter keeps the peaks at −1.5 dBFS. The service computes both itself, without ffmpeg. The English voices have not been measured yet. Without the option the level stays as produced. There is no short form, because `-l` lists the voices in `narrate.sh`.
 
@@ -212,11 +229,12 @@ tools/qwen.py               narration in chunks, with a check and a second attem
 tools/speech_service.py     service with a loaded model: sentence by sentence into the speaker
 tools/models.py             check and load the speech models beforehand, with progress
 tools/breath.py             detect and lower breaths; also on its own for finished files
+tools/timings.py            timings per chunk in seconds of the MP3 (narrate.sh -z)
 tools/readaloud.py          PDF or text -> text for reading aloud
 tools/pdf_to_text.py        running text from a PDF (PyMuPDF, for scans Tesseract)
 tools/check.py              find problem spots, estimate length and compute time
 integrations/claude-code/   conversation mode for Claude Code: hook script, /speak, guide
-app/                        Mac app for the menu bar, not published yet: build, signature, shell in Swift
+app/                        Mac app for the menu bar: build, signature, shell in Swift
 tests/                      test PDF and expected read-aloud text; speech service, hook script and models.py without a model
 PORTING.md                  upstream version, glossary and differences to Stimmwerk
 ```
@@ -225,7 +243,8 @@ PORTING.md                  upstream version, glossary and differences to Stimmw
 
 The code comes from Stimmwerk, which was tested with four longer German non-fiction texts on a Mac mini M4 Pro and on a MacBook Pro M1. For voicemill so far:
 
-- The automatic tests of Stimmwerk run here too, ported one by one. The read-aloud text of a self-made English test PDF must match `tests/expected/` character by character.
+- The automatic tests of Stimmwerk run here too, ported one by one. The read-aloud text of a self-made English test PDF must match `tests/expected/` character by character. The timings are checked on a real run of `qwen.py`: if all chunks already lie finished in the chunk folder, `qwen.py` loads no model, and the test compares every timing including the pauses.
+- The Mac app of Stimmwerk was tested on 2026-11-29 in two virtual machines (Parallels) with macOS 15.8 and 26.7, the second without Homebrew and at first without Command Line Tools: download of the models through the app, setup in the window, a real Claude Code session that spoke through the app, the notarized DMG with the quarantine attribute of a download. The virtual graphics are much slower than a real Mac (about 0.5 seconds of audio per second of compute time instead of 2.6); on an M1 with macOS 15 the app is untested. The app of voicemill is the same shell with English texts; the release chain builds and signs it, but it has not been tested in a virtual machine yet.
 - Each of the four voices was produced, cloned with an English sample text of 64 words and listened to. Transcribing the references and samples back with a speech recognizer (Whisper large-v3) gave the text back completely.
 - Not tried yet: a long English text from start to end, the M1, conversation mode with the English voices over a longer session, real scans.
 
@@ -303,7 +322,7 @@ Then ask in one round, each with a recommendation:
 
 If the user wants to hear answers spoken instead of producing an audiobook, the guide in [integrations/claude-code/README.md](integrations/claude-code/README.md) applies. While doing so:
 
-- **The hooks in `~/.claude/settings.json` are outside this folder.** Register them with `<folder>/.venv/bin/python <folder>/integrations/claude-code/claude_speak.py register`: without `--apply` the command only shows what would change and names a check value. Show that to the user and only with their consent call the same command with `--apply <check value>`; if the file has changed in the meantime, it writes nothing. Existing hooks stay, a backup is made before writing. Ask with a recommendation whether every session should speak from the start (`--always-on`, about 1,000 tokens per session) and whether Claude should announce when it waits for an approval (`--announce-waiting`). If the command reports a conflict with another installation, do not take `--switch` on your own, ask. If `--apply` ends with "Writing failed", the sandbox of your shell tool probably locks `~/.claude`; then give the user the command for the terminal.
+- **The hooks in `~/.claude/settings.json` are outside this folder.** Register them with `<folder>/.venv/bin/python <folder>/integrations/claude-code/claude_speak.py register`: without `--apply` the command only shows what would change and names a check value. Show that to the user and only with their consent call the same command with `--apply <check value>`; if the file has changed in the meantime, it writes nothing. Existing hooks stay, a backup is made before writing. Ask with a recommendation whether every session should speak from the start (`--always-on`, about 1,000 tokens per session, measured in Stimmwerk) and whether Claude should announce when it waits for an approval (`--announce-waiting`). If the command reports a conflict with another installation, do not take `--switch` on your own, ask. If `--apply` ends with "Writing failed", the sandbox of your shell tool probably locks `~/.claude`; then give the user the command for the terminal.
 - **Do not start `speak.sh` from your own shell tool** if it runs in a sandbox: Metal and Unix sockets are missing there, and a service started that way reports only errors. The first start is done by the hook or by the user in the terminal (`<folder>/speak.sh --wait "This is a test."`). If the service already ran from the sandbox, `<folder>/speak.sh --quit` in the terminal ends it.
 - **After an update** `<folder>/speak.sh --quit`; the next job then loads the new code.
 

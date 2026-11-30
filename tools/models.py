@@ -171,7 +171,7 @@ class Output:
             print(f"\nERROR: {fields['message']}", file=sys.stderr, flush=True)
 
 
-def counter_class(counts: dict[str, int]):
+def counter_class(counts: dict[str, int], mute):
     """tqdm class for snapshot_download that counts instead of displaying.
 
     The size of the files in the cache is no use as progress: with hf_xet a file appears on the
@@ -179,10 +179,9 @@ def counter_class(counts: dict[str, int]):
     bytes over two bars, "Reconstructing" for what is written to the disk and "Downloading
     bytes" for what came from the network. A subclass of the real tqdm, not of the one of
     huggingface_hub: to such a class huggingface_hub passes the arguments on unchanged, without
-    disable and name."""
+    disable and name. The bars write to mute (/dev/null, opened and closed by the caller)."""
     from tqdm import tqdm
 
-    mute = open(os.devnull, "w")  # lives as long as the process
     lock = threading.Lock()  # snapshot_download loads with several threads
 
     class Counter(tqdm):
@@ -224,7 +223,9 @@ def load_one(repo: str, patterns: list[str], output: Output) -> str | None:
     def fetch() -> None:
         try:
             from huggingface_hub import snapshot_download
-            snapshot_download(repo, allow_patterns=patterns, tqdm_class=counter_class(counts))
+            with open(os.devnull, "w") as mute:  # there instead of into the terminal
+                snapshot_download(repo, allow_patterns=patterns,
+                                  tqdm_class=counter_class(counts, mute))
         except BaseException as e:  # caught in the thread, reported in the main thread
             errors.append(e)
 
@@ -239,8 +240,8 @@ def load_one(repo: str, patterns: list[str], output: Output) -> str | None:
         worker.join(TICK)
     if errors:
         if not hub_reachable():
-            return "Connection to Hugging Face lost. Trying again resumes the finished " \
-                   "files, the started one loads again."
+            return ("Connection to Hugging Face lost. Trying again keeps the finished "
+                    "files, the started one loads again.")
         return f"Download of {repo} failed: {errors[0]}"
     output.report("progress", model=repo, loaded=target, total=target)
     return None

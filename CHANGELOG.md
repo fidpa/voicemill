@@ -5,6 +5,55 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-11-30: Mac app for the menu bar
+
+Ported from Stimmwerk v0.21.0 to v0.22.1.
+
+### Added
+
+- **Mac app for conversation mode.** voicemill.app brings its own Python, needs neither
+  Homebrew nor ffmpeg and is built as a signed, notarized DMG for the release and as a cask in
+  the tap `fidpa/voicemill` (`brew trust --tap fidpa/voicemill`, then
+  `brew install --cask voicemill`). A window guides through the setup: check the Mac, load the
+  models (about 3 GB, with progress), listening test with a choice of voice, register
+  conversation mode after asking. The menu has Mute, Stop, Replay, Voice, Sample, Check, Remove,
+  Quit service, Start at login and a check for updates on click. The symbol, four organ pipes,
+  shows the state of the service. If the hooks point to a clone, the app uses its core. From the
+  DMG or a translocation folder of macOS it sets up nothing. Apple Silicon only, macOS 15 or
+  later.
+- **Tempo without ffmpeg.** If ffmpeg is missing, the speech service computes the tempo itself
+  (WSOLA in numpy, the pitch stays).
+- **State file of the service.** Next to the socket lies `speech_service.state` with the state
+  (loading, ready, speaking, error) and the process, replaced with every change; the app
+  watches it.
+- **Timings for audiobooks.** `./narrate.sh -z text.json text.txt` writes next to the MP3, per
+  chunk, the text, start and end in seconds, plus voice, tempo, duration and a checksum of the
+  text (`tools/timings.py`).
+- **`check` reports Stimmwerk next to it.** If the hooks of voicemill and Stimmwerk are both
+  registered, every answer would be spoken twice; that is now an error.
+- **`SPEAK_PRESTART=0`** turns off the prestart of the service from the prompt and SessionStart
+  hooks.
+
+### Changed
+
+- **Release as a chain.** The tag creates the release as a draft, `app.yml` builds, signs and
+  notarizes the DMG and attaches it, only then is it published; afterwards the CI sets version
+  and checksum in the tap and installs the app from there. On pull requests `app.yml` builds
+  without a signature.
+- **`register` guards older own entries.** Hooks of this script registered without the guard
+  `[ -x PYTHON ] && [ -f SCRIPT ] || exit 0;` (by hand or before v0.3.0) get it in front; an
+  older guard that checks only the Python is replaced. The rest of the command stays as it is.
+- **Breath after a loading error "unchecked"** instead of "missing": if the model does not load,
+  the service never tried `breath.py`.
+- **`models.py`:** the message after a lost connection says that finished files are kept; `/dev/null`
+  for the progress bars is closed after the download.
+
+### Fixed
+
+- **Tests started real services.** The tests of the hook script could trigger the prestart on
+  a Mac with `.venv` and start the service with the model under the temporary HOME of the test.
+  The tests now turn the prestart off.
+
 ## [0.3.0] - 2026-11-29: Conversation mode set up with one command
 
 Ported from Stimmwerk v0.19.0 to v0.21.0.
@@ -154,6 +203,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.4.0]: https://github.com/fidpa/voicemill/releases/tag/v0.4.0
 [0.3.0]: https://github.com/fidpa/voicemill/releases/tag/v0.3.0
 [0.2.0]: https://github.com/fidpa/voicemill/releases/tag/v0.2.0
 [0.1.1]: https://github.com/fidpa/voicemill/releases/tag/v0.1.1

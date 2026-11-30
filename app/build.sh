@@ -96,6 +96,8 @@ uv pip install -q --python "${PY}" --python-platform aarch64-apple-darwin --no-d
 find "${LIB}/site-packages" -type d -name tests -prune -exec rm -rf {} + \
     || error "Test modules cannot be deleted"
 rm -f "${LIB}/site-packages/numpy/_core/"_*_tests*.so
+# sounddevice brings PortAudio for all platforms; on the Mac only the .dylib applies
+rm -f "${LIB}/site-packages/_sounddevice_data/portaudio-binaries/"*.dll
 
 step "Core"
 readonly TARGET="${RES}/${CORE}"

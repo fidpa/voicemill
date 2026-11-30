@@ -47,7 +47,8 @@ together is in README.md next to this file; here only what is needed to read the
   check value over file, options and link; --apply with this check value writes only if
   everything is still as it was. Registered are the Python and the script this command runs
   with, behind a guard that lets the hook end quietly if Python or script are missing (say after
-  deleting the app). Entries of other installations only --switch changes, and in them only
+  deleting the app); own entries without it get it afterwards (action "guarded"). Entries of
+  other installations only --switch changes, and in them only
   Python and script; other hooks, prefixes and fields stay. A command that calls more than
   this script stays untouched and is a conflict. Before writing a backup is made; a symlink
   settings.json stays a symlink.
@@ -1727,6 +1728,10 @@ def check(as_json: bool = False) -> int:
                 if count > 1:
                     report("Hooks", f"{event} is registered {count} times and would run twice "
                            "(register cleans up)", True)
+        original = sorted({h[0] for h in _all_commands(data) if ORIGINAL_SCRIPT in h[1]})
+        if original and all_entries:
+            report("Hooks", f"Stimmwerk is registered too ({', '.join(original)}); both read "
+                   "both markers, every answer would speak twice. Unregister one", True)
     else:
         installations = []
     # As with the stop hook: Claude Code gives it its environment including env from
@@ -1856,6 +1861,10 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 SCRIPT_SUFFIX = "integrations/claude-code/claude_speak.py"
 PYTHON_NAME = re.compile(r"python[0-9.]*")
 OPERATORS = {"&&", "||", ";", "|", "&", "(", ")"}
+# Hook script of Stimmwerk, the German original. It also reads the marker of this script (and
+# this one reads its marker); if both are registered, every answer would speak twice. In the
+# original this holds the path of this script instead
+ORIGINAL_SCRIPT = "integrationen/claude-code/claude_sprechen.py"
 BACKUPS = 5  # this many backups of settings.json the setup keeps
 
 
@@ -1991,9 +2000,9 @@ def entry_parse(event: str, group: int, hook: int, command: str,
                  exec_form=exec_form)
 
 
-def entries(data: dict) -> list[Entry]:
-    """All hook entries of this script in settings.json, whatever the installation."""
-    found = []
+def _all_commands(data: dict):
+    """Per hook of type command in settings.json: event, command as one line, group, position
+    in the group and whether it is in the exec form."""
     hooks = data.get("hooks")
     for event, groups in hooks.items() if isinstance(hooks, dict) else ():
         for g, group in enumerate(groups) if isinstance(groups, list) else ():
@@ -2006,10 +2015,17 @@ def entries(data: dict) -> list[Entry]:
                 exec_form = isinstance(arguments, list)
                 if exec_form:  # without a shell: command is the program, args its arguments
                     command = shlex.join([command, *(str(a) for a in arguments)])
-                if "claude_speak.py" in command:
-                    entry = entry_parse(event, g, h, command, exec_form)
-                    if entry is not None:
-                        found.append(entry)
+                yield event, command, g, h, exec_form
+
+
+def entries(data: dict) -> list[Entry]:
+    """All hook entries of this script in settings.json, whatever the installation."""
+    found = []
+    for event, command, g, h, exec_form in _all_commands(data):
+        if "claude_speak.py" in command:
+            entry = entry_parse(event, g, h, command, exec_form)
+            if entry is not None:
+                found.append(entry)
     return found
 
 
@@ -2037,6 +2053,27 @@ def hook_command(subcommand: str, prefix: str = "") -> str:
     """Hook command of this installation, with the guard in front."""
     lead = f"{prefix} " if prefix else ""
     return f"{_guard_text()}{lead}{_call()} {subcommand}"
+
+
+def with_guard(e: Entry) -> str | None:
+    """Command of an own entry with the guard in front, for the Python and script it already
+    calls; the rest stays text as it was. None if it has it already or none is possible (exec
+    form without a shell). A guard with only [ -x PYTHON ] from earlier versions is replaced:
+    if only the script is missing, the hook would otherwise end with exit 2."""
+    words = _words(e.command)
+    n = _guard(words)
+    if e.exec_form or (n and words[4][0] == "&&"):
+        return None
+    # Python and script as raw text, as the call writes them: quoted anew, a ~ or $HOME would
+    # stay unexpanded, the guard would always fire, and the hook would end quietly every time
+    raw: dict[str, str] = {}
+    for text, _, _ in words[n:]:
+        for name, value in (("python", e.python), ("script", e.script)):
+            if value and name not in raw and _word(text) == value:
+                raw[name] = text
+    checks = [f"[ -x {raw['python']} ]"] if "python" in raw else []
+    checks.append(f"[ -f {raw.get('script', shlex.quote(e.script))} ]")
+    return " && ".join(checks) + " || exit 0; " + e.command[e.begin:]
 
 
 def switched(e: Entry) -> str:
@@ -2160,8 +2197,15 @@ def plan_register(data: dict, events: list[str],
         # Two entries would mean: every answer twice. One stays or is switched, the others
         # are dropped
         if own:
-            steps.append({"event": event, "action": "present",
-                          "command": own[0].command})
+            # An own entry without the guard (registered by hand or before v0.3.0) gets it
+            guarded = with_guard(own[0])
+            if guarded is None:
+                steps.append({"event": event, "action": "present",
+                              "command": own[0].command})
+            else:
+                hooks[event][own[0].group]["hooks"][own[0].hook]["command"] = guarded
+                steps.append({"event": event, "action": "guarded",
+                              "command": guarded})
             surplus = own[1:] + foreign
         elif foreign:
             first = foreign[0]
@@ -2437,7 +2481,8 @@ def prestart() -> None:
     while Claude writes, and the first answer comes sooner. Returns at once, the prompt hook
     has only a few seconds. Not in remote mode, there another Mac computes, and not when the
     device is muted: then the model would occupy memory without speaking."""
-    if os.environ.get("SPEAK_REMOTE") or core_python() is None or muted_since() is not None:
+    if (os.environ.get("SPEAK_REMOTE") or os.environ.get("SPEAK_PRESTART") == "0"
+            or core_python() is None or muted_since() is not None):
         return
     path = Path(os.environ.get("SPEECH_SERVICE_SOCKET") or SERVICE_SOCKET)
     try:

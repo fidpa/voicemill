@@ -1,24 +1,58 @@
+# Release as a chain: draft from the changelog, DMG of the Mac app attached (app.yml), publish,
+# update the cask in the tap fidpa/homebrew-voicemill and install from the tap.
+#
+# The release becomes public only after the DMG. If the build fails, it stays a draft; an error
+# in app/ then needs a new patch tag, and the operator deletes the old draft. For emergencies:
+# workflow_dispatch with the tag and without_app, then the release is published without a DMG,
+# and the cask stays on the last app.
+#
+# Secrets: those of the environment "signing" (see app.yml) and there TAP_GITHUB_TOKEN
+# (fine-grained, only contents: write on fidpa/homebrew-voicemill).
+
 name: release
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag (vX.Y.Z)'
+        required: true
+        type: string
+      without_app:
+        description: 'Emergency: publish without a DMG, the cask stays'
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  release:
-    name: Publish GitHub release
+  draft:
+    name: Draft from the changelog
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
 
       - name: Take the section from the changelog
         id: changelog
         run: |
-          VERSION="${GITHUB_REF#refs/tags/v}"
+          VERSION="${TAG#v}"
           HEADING="## [${VERSION}]"
 
           # Exactly one section may carry this version. Two arise when a second
@@ -50,14 +84,149 @@ jobs:
             }
           ' CHANGELOG.md)
           if [ -n "$HEADLINE" ]; then
-            echo "title=v${VERSION}: ${HEADLINE}" >> "$GITHUB_OUTPUT"
+            echo "title=${TAG}: ${HEADLINE}" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::No headline in the heading of ${VERSION}; the title is only the version number"
-            echo "title=v${VERSION}" >> "$GITHUB_OUTPUT"
+            echo "title=${TAG}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: ${{ steps.changelog.outputs.title }}
-          body_path: release-notes.md
+      - name: Create draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: ${{ steps.changelog.outputs.title }}
+        # A second run for the same tag (workflow_dispatch) finds the draft already there; a
+        # published release it does not touch
+        run: |
+          set -euo pipefail
+          if draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft 2>/dev/null); then
+            [ "${draft}" = true ] || { echo "::error::${TAG} is already published"; exit 1; }
+            gh release edit "${TAG}" --title "${TITLE}" --notes-file release-notes.md
+          else
+            gh release create "${TAG}" --verify-tag --draft --title "${TITLE}" \
+              --notes-file release-notes.md
+          fi
+
+  app:
+    name: Mac app
+    needs: draft
+    if: ${{ !inputs.without_app }}
+    uses: ./.github/workflows/app.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+    # inherit instead of single secrets: they lie in the environment "signing", which only the
+    # called job carries; here they would be empty
+    secrets: inherit  # zizmor: ignore[secrets-inherit]
+    permissions:
+      contents: write
+
+  publish:
+    name: Publish
+    needs: [draft, app]
+    # After the DMG; without the app only in an emergency, then app is skipped
+    if: >-
+      always() && needs.draft.result == 'success'
+      && (needs.app.result == 'success' || (inputs.without_app && needs.app.result == 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WITHOUT_APP: ${{ inputs.without_app }}
+        run: |
+          set -euo pipefail
+          if [ "${WITHOUT_APP}" != true ]; then
+            n=$(gh release view "${TAG}" --json assets --jq '[.assets[] | select(.name | endswith(".dmg") or endswith(".dmg.sha256"))] | length')
+            [ "${n}" = 2 ] || { echo "::error::Expected DMG and checksum at the draft, found ${n}"; exit 1; }
+          fi
+          gh release edit "${TAG}" --draft=false
+          # Public means: the API answers without a token. The HTML page answers with 200 even
+          # without a release, and with a token one sees drafts too
+          for _ in 1 2 3 4 5 6; do
+            code=$(env -u GH_TOKEN curl -s -o /dev/null -w '%{http_code}' \
+              "https://api.github.com/repos/${GH_REPO}/releases/tags/${TAG}")
+            [ "${code}" = 200 ] && exit 0
+            sleep 10
+          done
+          echo "::error::${TAG} is not reachable without signing in (HTTP ${code})"; exit 1
+
+  cask:
+    name: Update the cask in the tap
+    needs: publish
+    if: ${{ !inputs.without_app }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: signing
+    steps:
+      - name: Check secrets
+        env:
+          TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          [ -n "${TAP_GITHUB_TOKEN}" ] || { echo "::error::Secret TAP_GITHUB_TOKEN is missing or empty"; exit 1; }
+
+      - name: Set version and checksum
+        env:
+          GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+          SOURCE: ${{ github.repository }}
+          TAP: fidpa/homebrew-voicemill
+        # Via the contents API instead of a checkout: no git, no personal identity in the
+        # runner. The CI never changes the url line; it must match the name of the asset
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          DMG="voicemill-${VERSION}.dmg"
+          URL="https://github.com/${SOURCE}/releases/download/${TAG}/${DMG}"
+          curl -fsSL -o "${RUNNER_TEMP}/${DMG}" "${URL}"
+          curl -fsSL -o "${RUNNER_TEMP}/${DMG}.sha256" "${URL}.sha256"
+          SHA256=$(shasum -a 256 "${RUNNER_TEMP}/${DMG}" | cut -d' ' -f1)
+          grep -q "^${SHA256} " "${RUNNER_TEMP}/${DMG}.sha256" \
+            || { echo "::error::Checksum of the DMG does not match the file .sha256"; exit 1; }
+
+          REPLY=$(gh api "repos/${TAP}/contents/Casks/voicemill.rb")
+          FILE_SHA=$(printf '%s' "${REPLY}" | jq -r .sha)
+          OLD=$(printf '%s' "${REPLY}" | jq -r .content | base64 -d)
+          NEW=$(printf '%s\n' "${OLD}" \
+            | sed -E "s/(^[[:space:]]*version )\"[^\"]*\"/\1\"${VERSION}\"/" \
+            | sed -E "s/(^[[:space:]]*sha256 )\"[^\"]*\"/\1\"${SHA256}\"/")
+          CASK_URL=$(printf '%s\n' "${NEW}" | sed -nE 's/^[[:space:]]*url "([^"]*)".*/\1/p' \
+            | sed -e "s/#{version}/${VERSION}/g")
+          [ "${CASK_URL}" = "${URL}" ] \
+            || { echo "::error::url of the cask (${CASK_URL}) does not point to ${URL}"; exit 1; }
+          if [ "${OLD}" = "${NEW}" ]; then echo "Cask already at ${VERSION}"; exit 0; fi
+          # printf puts back the line break at the end that $( ) cuts off
+          gh api "repos/${TAP}/contents/Casks/voicemill.rb" --method PUT --silent \
+            --field message="voicemill ${VERSION}" \
+            --field content="$(printf '%s\n' "${NEW}" | base64 | tr -d '\n')" \
+            --field sha="${FILE_SHA}"
+
+  cask-check:
+    name: Install from the tap
+    needs: cask
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Install, signature and Gatekeeper
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          # brew audit --online asks the GitHub API; without a token the runner shares 60
+          # requests per hour with all runs on the same address (Stimmwerk v0.22.0 failed on it)
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          brew tap fidpa/voicemill
+          # Homebrew 7 loads casks of foreign taps only after brew trust (measured with 7.0.17)
+          brew trust --tap fidpa/voicemill
+          brew style --cask fidpa/voicemill/voicemill
+          brew audit --cask --strict --online fidpa/voicemill/voicemill
+          brew install --cask fidpa/voicemill/voicemill
+          codesign --verify --deep --strict /Applications/voicemill.app
+          spctl -a -vv /Applications/voicemill.app
+          [ "$(cat /Applications/voicemill.app/Contents/Resources/voicemill/VERSION)" = "${TAG}" ] \
+            || { echo "::error::Installed is not ${TAG}"; exit 1; }
+          brew uninstall --cask voicemill

@@ -28,7 +28,7 @@ Design:
       otherwise the output sounds choppy. Synthesis, check per chunk and voice clone
       come from qwen.py, so that there is only one Qwen path.
     - Tempo as in narrate.sh via ffmpeg atempo (pitch stays the same); without ffmpeg
-      it stays at tempo 1. Breath attenuated as there via breath.py; --keep-breath leaves
+      wsola computes it in numpy. Breath attenuated as there via breath.py; --keep-breath leaves
       it unchanged. If breath.py or its model is missing (say without PyTorch in the
       bundle of the app), the service speaks with breath, and the status reports
       "breath": "missing" or "error".
@@ -61,7 +61,11 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     {"cmd": "stop", "source": "", "else_current": false} | {"cmd": "status"} | {"cmd": "quit"}
     The reply to status names state, error, load_time_s, speaking, queue, last_job, plus
     version (VERSION in the bundle, empty in a clone), core (path of this file) and breath
-    ("loading", "on", "missing", "error").
+    ("loading", "on", "missing", "error"; "unchecked" if the model did not load at all).
+    Next to the socket, as long as the service runs, lies speech_service.state with one JSON
+    line {"state": "loading" | "ready" | "speaking" | "error", "pid": ..., "version": ...,
+    "core": ...}, replaced with every change and deleted at the end. The Mac app watches it;
+    after a crash it stays behind, and the pid then points to no process.
     A stop with source aborts only the jobs with the same source, without source all.
     With else_current it hits, if the source has nothing, the job of another source that
     the service is playing itself right now. The reply names in "hit" what it hit: own,
@@ -120,6 +124,8 @@ MAX_LOUDER = 15.0
 LIMIT_DB = -1.5  # ceiling of the limiter, headroom to 0 dBFS for peaks between the samples
 LIMIT_LOOKAHEAD = 0.005  # seconds the limiter lowers before a peak (attack of alimiter)
 LIMIT_RELEASE = 120.0  # dB per second by which the attenuation goes back afterwards
+WSOLA_FRAME = 0.04  # seconds per frame of wsola, about two periods of a low voice
+WSOLA_SEARCH = 0.01  # seconds by which wsola may shift a frame
 DELIVER_TIMEOUT = 120.0  # seconds sendall waits for a reading caller with --deliver
 # --file: fixed directory, so that a call as a sandbox exception writes nowhere else
 FILE_DIR = Path.home() / "Library" / "Caches" / "voicemill" / "files"
@@ -320,10 +326,45 @@ def amplify(audio: np.ndarray, db: float) -> np.ndarray:
     return (x * (10 ** (-mean / 20))).astype(np.float32)
 
 
+def wsola(audio: np.ndarray, tempo: float) -> np.ndarray:
+    """Change the tempo without changing the pitch: WSOLA (Waveform Similarity Overlap-Add) in
+    numpy, for the Mac app without ffmpeg.
+
+    Frames of WSOLA_FRAME seconds with a Hann window are laid down half a frame apart and taken
+    from the original tempo times as far apart. Every frame may be shifted by WSOLA_SEARCH
+    seconds around its position, to where it is most similar to the natural continuation of
+    the previous one (cross-correlation); that keeps the periods of the voice in phase and
+    avoids the rasp of plain overlapping."""
+    if abs(tempo - 1.0) < 0.01 or len(audio) == 0:
+        return audio
+    frame = int(WSOLA_FRAME * qwen.SAMPLE_RATE)
+    frame += frame % 2
+    half = frame // 2
+    search = int(WSOLA_SEARCH * qwen.SAMPLE_RATE)
+    x = np.nan_to_num(audio.astype(np.float32))
+    # Pad the edges, so that the search and the last frame never reach beyond the end
+    x = np.pad(x, (search, frame + 2 * search + int(tempo * half) + half + 1))
+    window = np.hanning(frame + 1)[:-1].astype(np.float32)  # periodic: sum at half = 1
+    length = round(len(audio) / tempo)
+    count = length // half + 2
+    y = np.zeros(count * half + frame, dtype=np.float32)
+    offset = previous = 0
+    for k in range(count):
+        position = search + round(k * half * tempo)
+        if k:
+            # Natural continuation of the previous frame, as it was laid down
+            template = x[previous + half:previous + half + frame]
+            area = x[position - search:position + search + frame]
+            offset = int(np.argmax(np.correlate(area, template, "valid"))) - search
+        previous = position + offset
+        y[k * half:k * half + frame] += x[previous:previous + frame] * window
+    return y[:length]
+
+
 def postprocess(audio: np.ndarray, tempo: float, db: float) -> np.ndarray:
     """Tempo via ffmpeg atempo (as narrate.sh), then gain by DB with a limiter (amplify).
-    Without ffmpeg the tempo stays as produced; that goes into the log once per service,
-    not with every sentence."""
+    Without ffmpeg wsola computes the tempo; that goes into the log once per service, not
+    with every sentence."""
     global _tempo_reported
     chain = filter_chain(tempo)
     if chain:
@@ -335,8 +376,9 @@ def postprocess(audio: np.ndarray, tempo: float, db: float) -> np.ndarray:
             audio = np.frombuffer(out.stdout, dtype=np.float32)
         except (OSError, subprocess.CalledProcessError) as e:
             if not _tempo_reported:
-                log.warning("Tempo not applicable (%s), speaking at tempo 1", e)
+                log.warning("Tempo without ffmpeg (%s), via WSOLA", e)
                 _tempo_reported = True
+            audio = wsola(audio, tempo)
     return amplify(audio, db)
 
 
@@ -415,7 +457,7 @@ class Service:
         self._player_lock = threading.Lock()
         # State of the core at the start; if it changes (the app was replaced), the service ends
         self.version = core_version()
-        self.breath = "loading"  # "on", "missing" or after an error "error"
+        self.breath = "loading"  # "on", "missing", after an error "error", without model "unchecked"
         self.attenuate = None  # from breath.py, set after the model is loaded
 
     # Network
@@ -451,6 +493,7 @@ class Service:
                 signal.signal(signal.SIGTERM, lambda *_: self.end.set())
             log.info("Service listening on %s, ends after %g s without a job", self.path,
                      self.idle)
+            self._state_report()
 
             threading.Thread(target=self._speaker, daemon=True).start()
             while not self.end.is_set():
@@ -470,12 +513,33 @@ class Service:
             if server is not None:
                 server.close()
             self.path.unlink(missing_ok=True)
+            self.state_file().unlink(missing_ok=True)
             if self.player is not None:
                 self.player.flush()
             # Only after removing the socket: as long as the lock holds, no second service
             # starts that would still find the socket
             self._lock.close()
         return 0
+
+    def state_file(self) -> Path:
+        """File next to the socket with the state as a JSON line, for the Mac app: it watches
+        the directory and shows the state at the symbol, without asking the service in a loop."""
+        return self.path.with_suffix(".state")
+
+    def _state_report(self) -> None:
+        """Write the state into the file, atomically via an intermediate file; without
+        consequences if that fails (the status via the socket stays the source)."""
+        state = "speaking" if self.speaking and self.state == "ready" else self.state
+        target = self.state_file()
+        new = target.with_name(f".{target.name}.{os.getpid()}")
+        try:
+            new.write_text(json.dumps({"state": state, "pid": os.getpid(),
+                                       "version": self.version, "core": str(SCRIPT)},
+                                      ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(new, target)
+        except OSError as e:
+            log.warning("State file not written: %s", e)
+            new.unlink(missing_ok=True)
 
     def _idle_over(self) -> bool:
         return (not self.speaking and self.jobs.empty()
@@ -675,14 +739,18 @@ class Service:
             model = load_model(qwen.MODEL)
         except Exception as e:  # every loading error should reach the caller
             self.state, self.error = "error", f"Model cannot be loaded: {e}"
-            self.breath = "missing"
+            # breath.py loads only after the model; whether it is there the service does not
+            # know here
+            self.breath = "unchecked"
             log.error("%s", self.error)
+            self._state_report()
             self._stop()
             return
         self.attenuate = self._breath_load()
         self.load_time = time.monotonic() - start
         self.player = AudioPlayer(sample_rate=qwen.SAMPLE_RATE)
         self.state = "ready"
+        self._state_report()
         log.info("Model loaded in %.1f s", self.load_time)
 
         refs: dict[str, tuple] = {}
@@ -694,6 +762,7 @@ class Service:
             if not self._take(job):
                 continue
             self.speaking = True
+            self._state_report()
             try:
                 if job.voice not in refs:
                     refs[job.voice] = (
@@ -721,6 +790,7 @@ class Service:
                 self.speaking = False
                 self.active = time.monotonic()
                 job.done.set()
+                self._state_report()
 
     def _breath_load(self):
         """attenuate from breath.py, or None if the detection is missing (say without PyTorch in

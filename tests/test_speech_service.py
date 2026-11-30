@@ -11,6 +11,7 @@ Usage:
 """
 
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -121,12 +122,31 @@ class Postprocessing(unittest.TestCase):
         self.assertLessEqual(np.max(np.abs(loud)), 10 ** (self.s.LIMIT_DB / 20) + 1e-6)
         self.assertAlmostEqual(float(loud[rate]), 0.1 * 10 ** (6 / 20), places=4)
 
-    def test_tempo_without_ffmpeg_stays_and_reports_it(self):
+    def test_tempo_without_ffmpeg_via_wsola_and_reports_it(self):
         import numpy as np
         sound = np.zeros(2400, dtype=np.float32)
         with unittest.mock.patch.dict(os.environ, {"PATH": ""}), \
+                unittest.mock.patch.object(self.s, "_tempo_reported", False), \
                 self.assertLogs("speech_service", "WARNING"):
-            self.assertEqual(len(self.s.postprocess(sound, 1.2, 0.0)), len(sound))
+            self.assertEqual(len(self.s.postprocess(sound, 1.2, 0.0)), 2000)
+
+    def test_wsola_keeps_pitch_and_level(self):
+        # A sine of 180 Hz stays 180 Hz and as loud as before, the length follows the tempo
+        import numpy as np
+        rate = self.s.qwen.SAMPLE_RATE
+        t = np.arange(3 * rate) / rate
+        sound = (0.5 * np.sin(2 * np.pi * 180 * t)).astype(np.float32)
+        for tempo in (0.8, 1.1, 1.2, 1.5):
+            fast = self.s.wsola(sound, tempo)
+            self.assertEqual(len(fast), round(len(sound) / tempo))
+            spectrum = np.abs(np.fft.rfft(fast))
+            frequency = np.fft.rfftfreq(len(fast), 1 / rate)[np.argmax(spectrum)]
+            self.assertAlmostEqual(frequency, 180, delta=1)
+            middle = fast[rate // 2:-rate // 2]
+            self.assertAlmostEqual(float(np.sqrt(np.mean(middle ** 2))), 0.5 / np.sqrt(2),
+                                   delta=0.01)
+        self.assertIs(self.s.wsola(sound, 1.0), sound)
+        self.assertEqual(len(self.s.wsola(sound[:10], 1.2)), 8)  # shorter than one frame
 
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
@@ -1021,6 +1041,20 @@ class Protocol(unittest.TestCase):
         self.assertEqual(second.run(), 0)
         self.assertTrue(self.s._reachable(self.path))
 
+    def test_state_file_for_the_app(self):
+        # The Mac app shows the state at the symbol, without asking the service in a loop
+        file = self.path.with_suffix(".state")
+        content = json.loads(file.read_text(encoding="utf-8"))
+        self.assertEqual(content["pid"], os.getpid())
+        self.assertIn(content["state"], ("loading", "ready"))
+        self.service.state, self.service.speaking = "ready", True
+        self.service._state_report()
+        self.assertEqual(json.loads(file.read_text(encoding="utf-8"))["state"], "speaking")
+        self.assertEqual([p.name for p in Path(self.tmp).iterdir() if p.name.startswith(".")], [])
+        self.assertTrue(self.s.send({"cmd": "quit"})["ok"])
+        self.thread.join(timeout=5)
+        self.assertFalse(file.exists())
+
     def test_quit_removes_the_socket(self):
         # As long as the service runs, it holds the lock
         self.assertFalse(self.s.await_end(self.path, deadline=0.3))
@@ -1071,6 +1105,16 @@ class Bundle(unittest.TestCase):
                 self.assertLogs("speech_service", "WARNING"):
             self.assertIsNone(self.service._breath_load())
         self.assertEqual(self.service.breath, "missing")
+
+    def test_without_model_the_breath_stays_unchecked(self):
+        # breath.py loads only after the model; "missing" would claim something nobody checked
+        tmp = tempfile.mkdtemp(prefix="withoutmodel")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        self.service.path = Path(tmp) / "s.sock"  # state file there, not into /tmp
+        with unittest.mock.patch.dict(sys.modules, {"mlx_audio.tts.audio_player": None}), \
+                self.assertLogs("speech_service", "ERROR"):
+            self.service._speaker()
+        self.assertEqual((self.service.state, self.service.breath), ("error", "unchecked"))
 
     def test_in_the_clone_no_restart_because_of_the_core(self):
         # Without VERSION (clone) version stays empty, and the service never ends because of it

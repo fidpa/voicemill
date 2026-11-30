@@ -2,7 +2,8 @@
 //
 // Four pipes stand for the four voices. Drawn as a template image (black and transparency only),
 // so that macOS tints it itself in light and dark mode. 18 × 18 points, coordinates from top to
-// bottom.
+// bottom. States without colour: outline (service off or error), filled (ready), dot at the top
+// left (loading or speaking), slash (muted).
 import AppKit
 
 enum Symbol {
@@ -15,31 +16,79 @@ enum Symbol {
     private static let footBottom: CGFloat = 16.5  // tip of the foot
     private static let mouth = (top: CGFloat(10.3), height: CGFloat(1.1))  // cut-out mouth
 
-    static func organPipes() -> NSImage {
-        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
-            NSColor.black.setFill()
+    static func organPipes(_ phase: Phase = .ready, mute: Bool = false) -> NSImage {
+        let filled = phase == .ready || phase == .speaking
+        let dot = phase == .loading || phase == .speaking
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { frame in
+            NSColor.black.set()
+            NSGraphicsContext.saveGraphicsState()
+            if mute {
+                // The pipes leave out a band around the stroke; so it stays visible on filled
+                // pipes as well
+                let mask = NSBezierPath(rect: frame)
+                mask.move(to: NSPoint(x: 0.2, y: 20.2))
+                mask.line(to: NSPoint(x: 20.2, y: 0.2))
+                mask.line(to: NSPoint(x: 17.8, y: -2.2))
+                mask.line(to: NSPoint(x: -2.2, y: 17.8))
+                mask.close()
+                mask.windingRule = .evenOdd
+                mask.addClip()
+            }
             for pipe in pipes {
-                let body = NSRect(x: pipe.x, y: pipe.top, width: width,
-                                  height: footTop - pipe.top)
-                NSBezierPath(roundedRect: body, xRadius: 0.4, yRadius: 0.4).fill()
-                let foot = NSBezierPath()
-                foot.move(to: NSPoint(x: pipe.x, y: footTop))
-                foot.line(to: NSPoint(x: pipe.x + width, y: footTop))
-                foot.line(to: NSPoint(x: pipe.x + width / 2 + 0.5, y: footBottom))
-                foot.line(to: NSPoint(x: pipe.x + width / 2 - 0.5, y: footBottom))
-                foot.close()
-                foot.fill()
-                // The mouth is narrower than the pipe; across the full width it would read as a
-                // band, and the pipes would look like pencils
-                NSColor.clear.setFill()
-                NSRect(x: pipe.x + 0.6, y: mouth.top, width: width - 1.2, height: mouth.height)
-                    .fill(using: .copy)
-                NSColor.black.setFill()
+                if filled {
+                    outline(pipe.x, pipe.top, inset: 0).fill()
+                    // The mouth is narrower than the pipe; across the full width it would read
+                    // as a band, and the pipes would look like pencils
+                    NSColor.clear.setFill()
+                    NSRect(x: pipe.x + 0.6, y: mouth.top, width: width - 1.2,
+                           height: mouth.height).fill(using: .copy)
+                    NSColor.black.set()
+                } else {
+                    // Inset by half the line width, otherwise the pipes touch each other; the
+                    // mouth as a stroke, otherwise they would look like crayons
+                    let shape = outline(pipe.x, pipe.top, inset: 0.45)
+                    shape.lineWidth = 0.9
+                    shape.stroke()
+                    NSRect(x: pipe.x + 0.9, y: mouth.top, width: width - 1.8,
+                           height: 0.9).fill()
+                }
+            }
+            if dot {
+                NSBezierPath(ovalIn: NSRect(x: 1.2, y: 1.2, width: 3.2, height: 3.2)).fill()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            if mute {
+                let slash = NSBezierPath()
+                slash.move(to: NSPoint(x: 1.5, y: 16.5))
+                slash.line(to: NSPoint(x: 16.5, y: 1.5))
+                slash.lineCapStyle = .round
+                slash.lineWidth = 1.4
+                slash.stroke()
             }
             return true
         }
         image.isTemplate = true
         image.accessibilityDescription = Texts.symbolDescription
         return image
+    }
+
+    /// Body and foot of a pipe as one path, moved inwards by inset
+    private static func outline(_ x0: CGFloat, _ top0: CGFloat, inset: CGFloat) -> NSBezierPath {
+        let x = x0 + inset, top = top0 + inset, width = width - 2 * inset
+        let footBottom = footBottom - inset
+        let r: CGFloat = 0.4
+        let shape = NSBezierPath()
+        shape.move(to: NSPoint(x: x, y: footTop))
+        shape.line(to: NSPoint(x: x, y: top + r))
+        shape.appendArc(withCenter: NSPoint(x: x + r, y: top + r), radius: r,
+                        startAngle: 180, endAngle: 270)
+        shape.line(to: NSPoint(x: x + width - r, y: top))
+        shape.appendArc(withCenter: NSPoint(x: x + width - r, y: top + r), radius: r,
+                        startAngle: 270, endAngle: 360)
+        shape.line(to: NSPoint(x: x + width, y: footTop))
+        shape.line(to: NSPoint(x: x + width / 2 + 0.5, y: footBottom))
+        shape.line(to: NSPoint(x: x + width / 2 - 0.5, y: footBottom))
+        shape.close()
+        return shape
     }
 }

@@ -7,6 +7,7 @@
 #   ./narrate.sh -v lecturer text.txt      # another voice from voices/
 #   ./narrate.sh -t 1.0 text.txt           # without speed-up
 #   ./narrate.sh chapter*.txt              # several files, one MP3 each
+#   ./narrate.sh -z text.json text.txt     # plus start and end of every chunk in seconds
 #
 # Once beforehand: ./setup.sh
 
@@ -37,12 +38,14 @@ usage() {
 narrate.sh - text to audiobook (MP3) with Qwen3-TTS
 
 Usage:
-  ./narrate.sh [-v VOICE] [-t TEMPO] [-o OUTPUT.mp3] [--keep-breath] FILE [FILE ...]
+  ./narrate.sh [-v VOICE] [-t TEMPO] [-o OUTPUT.mp3] [-z TIMINGS.json] [--keep-breath] FILE [FILE ...]
 
 Options:
   -v, --voice NAME    voice from voices/ (default: narrator; -l lists all)
   -t, --tempo FACTOR  speaking tempo, 0.5 to 2.0 (default: 1.20, about 150 words per minute)
   -o, --output FILE   output path (only with exactly one input file)
+  -z, --timings FILE  start and end of every spoken chunk as JSON, in seconds
+                      of the MP3 (only with exactly one input file)
       --keep-breath   do not attenuate breathing
   -l, --list          list the available voices
   -h, --help          this help
@@ -87,7 +90,7 @@ text_from() {
 }
 
 narrate() {
-    local src="$1" target="$2" voice="$3" tempo="$4" breath="$5" text
+    local src="$1" target="$2" voice="$3" tempo="$4" breath="$5" timings="$6" text
     [[ -s "${src}" ]] || { error "File missing or empty: ${src}"; return 1; }
     text="$(text_from "${src}")" || return 1
 
@@ -96,6 +99,7 @@ narrate() {
     local chunks="${target%.*}.chunks"
     local -a opts=(--voice "${voice}" --chunks "${chunks}")
     [[ "${breath}" == "1" ]] && opts+=(--keep-breath)
+    [[ -n "${timings}" ]] && opts+=(--timings "${TMP_DIR}/timings.json")
     info "Narrating: ${src} (voice ${voice}, tempo ${tempo})"
     "${PY}" "${DIR}/tools/qwen.py" "${opts[@]}" "${text}" "${TMP_DIR}/audio.wav" || { error "Narration failed: ${src}"; return 1; }
 
@@ -103,19 +107,25 @@ narrate() {
     [[ "${tempo}" != "1" && "${tempo}" != "1.0" && "${tempo}" != "1.00" ]] && filter=(-af "atempo=${tempo}")
     ffmpeg -v error -y -i "${TMP_DIR}/audio.wav" "${filter[@]+"${filter[@]}"}" -codec:a libmp3lame -q:a 2 "${target}" \
         || { error "MP3 failed: ${src}"; return 1; }
-    rm -f "${TMP_DIR}/audio.wav" "${TMP_DIR}/text.txt"
+    # Only after the finished MP3, so that no new timings file lies next to an old MP3
+    if [[ -n "${timings}" ]]; then
+        "${PY}" "${DIR}/tools/timings.py" --voice "${voice}" --tempo "${tempo}" \
+            "${TMP_DIR}/timings.json" "${text}" "${timings}" || { error "Timings failed: ${src}"; return 1; }
+    fi
+    rm -f "${TMP_DIR}/audio.wav" "${TMP_DIR}/text.txt" "${TMP_DIR}/timings.json"
     rm -rf "${chunks}"
     info "Done: ${target} ($(du -h "${target}" | cut -f1))"
 }
 
 main() {
-    local voice="${DEFAULT_VOICE}" tempo="${DEFAULT_TEMPO}" output="" breath=0
+    local voice="${DEFAULT_VOICE}" tempo="${DEFAULT_TEMPO}" output="" breath=0 timings=""
     local -a inputs=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -v|--voice)    voice="${2:?voice missing after $1}"; shift 2 ;;
             -t|--tempo)    tempo="${2:?tempo missing after $1}"; shift 2 ;;
             -o|--output)   output="${2:?output path missing after $1}"; shift 2 ;;
+            -z|--timings)  timings="${2:?path missing after $1}"; shift 2 ;;
             --keep-breath) breath=1; shift ;;
             -l|--list)     voice_list; exit 0 ;;
             -h|--help)     usage; exit 0 ;;
@@ -126,6 +136,7 @@ main() {
 
     [[ ${#inputs[@]} -gt 0 ]] || { usage; exit 1; }
     [[ -z "${output}" || ${#inputs[@]} -eq 1 ]] || { error "-o works only with exactly one input file"; exit 1; }
+    [[ -z "${timings}" || ${#inputs[@]} -eq 1 ]] || { error "-z works only with exactly one input file"; exit 1; }
     [[ -x "${PY}" ]] || { error "Environment missing, run ./setup.sh first"; exit 1; }
     command -v ffmpeg >/dev/null 2>&1 || { error "ffmpeg missing (brew install ffmpeg)"; exit 1; }
     [[ -f "${DIR}/voices/${voice}.wav" ]] || { error "Voice '${voice}' missing; available: $(voice_list | tr '\n' ' ')"; exit 1; }
@@ -137,7 +148,7 @@ main() {
 
     local rc=0 src
     for src in "${inputs[@]}"; do
-        narrate "${src}" "${output:-${src%.*}.mp3}" "${voice}" "${tempo}" "${breath}" || rc=1
+        narrate "${src}" "${output:-${src%.*}.mp3}" "${voice}" "${tempo}" "${breath}" "${timings}" || rc=1
     done
     exit "${rc}"
 }

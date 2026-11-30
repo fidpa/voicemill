@@ -5,9 +5,111 @@ import Foundation
 
 enum Texts {
     static let symbolDescription = "voicemill"
-    static let speakSample = "Speak a sample"
-    static let sampleSentence = "The menu bar app of voicemill is speaking."
-    static let quitService = "Quit service"
-    static let quitApp = "Quit voicemill"
     static let startFailed = "voicemill: start failed"
+
+    // Menu
+    static let serviceOff = "Service off, starts with the first answer"
+    static let serviceLoading = "Service is loading the model"
+    static let serviceReady = "Service ready"
+    static let serviceSpeaking = "Service is speaking"
+    static let serviceError = "Service reports an error"
+    static let fromTheApp = "from the app"
+    static let fromTheClone = "from the clone"
+    static let mute = "Mute"
+    static let stop = "Stop"
+    static let replay = "Replay"
+    static let voice = "Voice"
+    static let speakSample = "Speak a sample"
+    static let sampleSentence = "This is how voicemill sounds when Claude answers."
+    static let conversationMode = "Conversation mode"
+    static let setUp = "Set up …"
+    static let check = "Check"
+    static let remove = "Remove …"
+    static let quitService = "Quit service"
+    static let startAtLogin = "Start at login"
+    static let openLog = "Open log"
+    static let about = "About voicemill"
+    static let updates = "Check for updates …"
+    static let quitApp = "Quit voicemill"
+
+    // Messages
+    static let ok = "OK"
+    static let cancel = "Cancel"
+    static let overridden = "Saved, but not in effect yet"
+    static func overriddenText(_ sources: [String]) -> String {
+        "The voice is in the settings file. \(sources.joined(separator: ", ")) takes precedence."
+    }
+    static let checkTitle = "Check of the conversation mode"
+    static let checkAllPresent = "All present."
+    static func checkProblems(_ n: Int) -> String { "\(n) problem(s) found." }
+    static let removeTitle = "Remove the conversation mode?"
+    static let removeText = "voicemill takes its entries out of the settings of Claude Code. "
+        + "Your other entries stay."
+    static let removeNothing = "There is nothing to remove: the settings of Claude Code contain "
+        + "no entry of this app."
+    static let removed = "Removed. Claude no longer speaks."
+    static let errorTitle = "That did not work"
+    static let aboutText = "Local English speech output for Claude Code, under the AGPL-3.0. "
+        + "Audiobooks from texts and PDFs are made by the clone of the repo (narrate.sh)."
+    static let sourceCode = "Source code"
+    static let upToDate = "voicemill is up to date."
+    static func newer(_ version: String) -> String { "voicemill \(version) is out." }
+    static let newerBrew = "Update in the terminal with:"
+    static let newerDownload = "The new version is on GitHub."
+    static let toRelease = "To the release"
+    static let updatesError = "GitHub does not answer. Try again later."
+
+    // Setup
+    static let windowTitle = "Set up voicemill"
+    static let steps = ["Check Mac", "Models", "Listening test", "Conversation mode", "Done"]
+    static let next = "Next"
+    static let back = "Back"
+    static let close = "Close"
+    static let retry = "Try again"
+
+    static let placeWrong = "voicemill runs from the disk image or from a translocation folder of "
+        + "macOS. Drag the app into the Applications folder and start it from there."
+    static let placeGood = "voicemill is in the Applications folder."
+    static func space(_ free: Double) -> String {
+        String(format: "%.1f GB free, the models need about 3 GB.", free)
+    }
+    static let spaceTooLittle = "Too little space. Free about 4 GB and check again."
+    static let claudePresent = "Claude Code is set up."
+    static let claudeMissing = "Claude Code is missing. voicemill reads its answers aloud; "
+        + "without Claude Code there is nothing to speak."
+    static let claudeGuide = "Install Claude Code"
+
+    static let modelsPresent = "The speech models are already on this Mac."
+    static let modelsMissing = "voicemill downloads about 3 GB of speech models from Hugging "
+        + "Face once. After that it speaks without a network."
+    static let modelsLoad = "Download"
+    static let modelsAbort = "Cancel discards the file that is loading; finished ones stay."
+    static func modelsProgress(_ loaded: Double, _ total: Double) -> String {
+        String(format: "%.2f of %.2f GB", loaded, total)
+    }
+
+    static let sampleText = "Choose a voice and listen to it. The first sample takes a few "
+        + "seconds longer because the model loads."
+    static let sampleRunning = "Speaking …"
+
+    static let consent = "voicemill reads Claude's answers aloud. For this it registers itself "
+        + "in the settings of Claude Code. Your other entries stay."
+    static let alwaysOn = "Every session speaks from the start"
+    static let alwaysOnNotice = "Costs about 1,000 tokens per session (measured in Stimmwerk), also in sessions that work "
+        + "in the background. Without it, /speak turns the mode on per session."
+    static let announceWaiting = "Announcement when Claude waits for an approval"
+    static let showChange = "Show change"
+    static let register = "Register"
+    static let otherInstallation = "Claude Code already speaks through another installation of "
+        + "voicemill, say a clone of the repo. Both at once would speak every answer twice."
+    static let keep = "Keep"
+    static let switchToApp = "Switch to the app"
+    static let keepText = "The app uses the registered installation for sample, mute and "
+        + "replay."
+    static let registered = "Registered."
+
+    static let doneAlwaysOn = "Open Claude Code and ask a question. The first answer takes a "
+        + "few seconds longer."
+    static let doneSpeak = "Open Claude Code and turn the conversation mode on with /speak. "
+        + "The first answer takes a few seconds longer."
 }
