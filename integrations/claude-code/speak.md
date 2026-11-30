@@ -23,15 +23,17 @@ For the rest of this session, until `/speak` or `/speak off`, the following appl
 1. Write the spoken version by the rules below ("Brief", "Natural").
 2. Before writing the answer, call `speak.sh` of this repo, as a single command without a
    pipe or chaining and with the text in single quotes:
-   `<REPO>/speak.sh --file -v marketing -t 1.1 --louder 8 '<spoken version>'`.
+   `<REPO>/speak.sh --file -v colleague -t 1.1 --louder 8 '<spoken version>'`.
    The spoken version therefore contains no apostrophe: "it is" instead of "it's", "do not"
    instead of "don't".
    Find `<REPO>` once per session. This file lies in the repo under
    `integrations/claude-code/speak.md` and is usually linked in:
    `readlink -f .claude/commands/speak.md || readlink -f ~/.claude/commands/speak.md`
-   gives the target, `<REPO>` is the part before it. The command prints the path of an MP3. On
-   a device without MLX it fetches the sound from the Mac that computes; if ffmpeg is missing
-   there, it is a WAV.
+   gives the target, `<REPO>` is the part before it. If the target does not end in this path,
+   the file is a copy (on Windows). Then `<REPO>` stands in the stop hook in
+   `~/.claude/settings.json`, before `/integrations/claude-code/claude_speak.py`. The command
+   prints the path of an MP3. On a device without MLX it fetches the sound from the computer
+   that computes; if ffmpeg is missing, it is a WAV.
 3. Write the answer and, as the last line and alone on that line, embed the file:
    `![Spoken version](<path>)`.
 
@@ -40,8 +42,9 @@ If the call fails, write the answer without the file and name the error in one s
 "Service not reachable" usually means: the service was not running, and a start from a sandbox
 fails because Metal is missing there. Then say that a call of `speak.sh` in the terminal or an
 answer with `/speak` (sound) starts it; after that it stays for 20 minutes, unless
-`SPEECH_SERVICE_IDLE` sets something else. "No sound from the Mac" or "No Mac to compute"
-means: on this device without MLX the Mac is not reachable or not set (`SPEAK_REMOTE`).
+`SPEECH_SERVICE_IDLE` sets something else. "No sound from …" or "No computer to compute"
+means: on this device without MLX the computing computer is not reachable or not set
+(`SPEAK_REMOTE`).
 
 Confirm with exactly this answer, without a file:
 

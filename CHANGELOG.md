@@ -5,6 +5,70 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-11-30: Linux with an NVIDIA card, Windows in remote mode
+
+Ported from Stimmwerk v0.22.1 to v0.25.0.
+
+### Added
+
+- **Voice `colleague` for conversation mode.** A matter-of-fact, even conversational tone, like
+  a colleague briefly reporting where things stand. Its reference text sounds like an answer in
+  Claude Code, with technical words such as hook, release and commit and a question at the end,
+  because the cloned voice takes over the intonation of the recording. The description is in
+  the README under "Your own voice".
+- **Linux x86_64 with an NVIDIA card computes itself.** The same way as on the Mac (mlx-audio),
+  only MLX computes via CUDA instead of Metal: conversation mode, speech service, `--deliver`,
+  `--file` and audiobooks. Requirements: driver 580 or newer, an RTX 20xx card or newer, glibc
+  2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or newer), about 7 GB of free graphics
+  memory. Tested on Stimmwerk on Ubuntu 24.04; voicemill itself has not run on Linux yet.
+- **`requirements-linux.txt`** with the same versions as `requirements.txt`, only `mlx[cuda13]`
+  and torch without CUDA. `setup.sh` takes torch from the CPU index of PyTorch for it.
+- **`setup.sh` on Linux** checks glibc, card, driver, compute capability and PortAudio
+  beforehand and names each with one sentence and the number; without a card it points to
+  remote mode. The probe at the end computes once for real on the card.
+- **Remote mode the other way round.** `SPEAK_REMOTE` may point to a Linux computer with a
+  card, say so that a server without speakers computes and a Mac or laptop plays.
+- **`SPEAK_OUTPUT`** chooses the output device of the speech service (name or number from
+  sounddevice); on Linux PortAudio otherwise likes to take an HDMI device.
+- **Conversation mode on Windows in remote mode.** The hook script runs with Python from
+  python.org in Git Bash; a Mac or a Linux computer with an NVIDIA card computes over ssh, and
+  `ffplay` plays. Setup, stop word, mute switch, `key-stop`, `/speak file` and `here` in
+  `SPEAK_DEVICES` work; "Replay" does not. Setup in the section "On Windows" in
+  `integrations/claude-code/README.md`. Tested on Stimmwerk on Windows 11; voicemill itself has
+  not run on Windows yet.
+- **Tests for Linux** (`tests/test_linux.py`) and a test that hook and app name the same
+  default voice and that it lies in the repo. The job `readaloud` fails if more than the two
+  known tests skip themselves.
+
+### Changed
+
+- **Default voice of conversation mode and of the Mac app is `colleague`** instead of
+  `marketing`, also in the file mode of `/speak`. Whoever wants to keep the previous sound sets
+  `SPEAK_VOICE=marketing`; `marketing` stays in the repo for explainer and product videos.
+- **Paths on Linux:** socket, lock, state file and audio files under `~/.cache/voicemill/`, the
+  log under `~/.local/state/voicemill/`; on the Mac everything stays as it was.
+- **On Linux mlx-audio decodes every chunk in parts** and clears the memory afterwards, and MLX
+  keeps its compiled kernels in `~/.cache/voicemill/mlx-ptx`.
+- **Messages name the computing computer instead of "the Mac":** "No computer to compute",
+  "No sound from <target>", "<target> delivered no complete sound after <n> s".
+- **`setup.sh`** removes a half-created `.venv` if the setup fails and ends with 2 on a wrong
+  call. Install hints name `apt` and `dnf`, also in `narrate.sh` and `pdf_to_text.py`.
+- **On Windows `/speak` is a copy** instead of a link; `register` renews an older copy,
+  `unregister` removes it, `check` reports it. Hook entries with `python.exe` and Windows paths
+  with `/` count as own.
+- **`speak.sh --file` without `.venv`** starts the hook script in Git Bash with `py -3`,
+  because `python3` there is usually only the placeholder of the Microsoft Store.
+- **`check` reads the replies over ssh as UTF-8.**
+- **`lint.yml`** checks the pins of both package lists and that they name the same versions.
+- **"Publish" in `release.yml`** takes HTTP 403 and 429 without a token as the rate limit of the
+  runners and then checks with a token that the release is no longer a draft.
+
+### Fixed
+
+- **The hook script no longer aborts on Windows at the start** (`import fcntl`).
+- **`/speak file` finds the repo also via a copy of the command:** `speak.md` names the path in
+  the stop hook as a second way.
+
 ## [0.4.0] - 2026-11-30: Mac app for the menu bar
 
 Ported from Stimmwerk v0.21.0 to v0.22.1.
@@ -203,6 +267,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.5.0]: https://github.com/fidpa/voicemill/releases/tag/v0.5.0
 [0.4.0]: https://github.com/fidpa/voicemill/releases/tag/v0.4.0
 [0.3.0]: https://github.com/fidpa/voicemill/releases/tag/v0.3.0
 [0.2.0]: https://github.com/fidpa/voicemill/releases/tag/v0.2.0

@@ -2,7 +2,7 @@
 qwen.py - Qwen3-TTS for narrate.sh (text file -> WAV, 24 kHz mono)
 
 Called by narrate.sh and runs in the venv .venv of this directory
-(mlx-audio, Apple Silicon GPU).
+(mlx-audio, on the Mac via Metal, on Linux via CUDA on an NVIDIA card).
 
 Usage:
     .venv/bin/python tools/qwen.py [--voice NAME] [--chunks DIR] [--timings FILE.json]
@@ -57,6 +57,15 @@ import numpy as np
 import soundfile as sf
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+# MLX via CUDA compiles its kernels on the first run and otherwise puts them in the temp directory.
+# Without a fixed directory the first sentence after every restart took 83 s instead of 7 s (RTX
+# 2000 Ada, measured on Stimmwerk on 2026-11-30). Set before any import of mlx; the service and
+# narrate.sh load this module first
+PTX_DIR = Path.home() / ".cache" / "voicemill" / "mlx-ptx"
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("MLX_PTX_CACHE_DIR", str(PTX_DIR))
+# Decode in parts instead of in one piece, only on Linux (synthesize_chunk)
+IN_PARTS = sys.platform.startswith("linux")
 MODEL = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit"
 VOICES_DIR = SCRIPT_DIR.parent / "voices"
 DEFAULT_VOICE = "narrator"
@@ -64,7 +73,7 @@ MAX_CHARS = 450
 PAUSE_CHUNK = 0.35
 PAUSE_PARAGRAPH = 0.8
 SAMPLE_RATE = 24000
-# 12 tokens per second of audio; measured about 1 token per character (German text).
+# 12.5 tokens per second of audio; measured about 1 token per character (German text).
 # Factor 3 allows slow speech and cuts off a chunk that finds no end.
 TOKENS_PER_CHAR = 3
 MIN_TOKENS = 240
@@ -119,14 +128,23 @@ def split_paragraph(paragraph: str) -> list[str]:
 
 
 def synthesize_chunk(model, chunk: str, ref_audio, ref_text: str) -> np.ndarray | None:
-    """Produce one chunk; None for an empty result or a stop at the token limit."""
+    """Produce one chunk; None for an empty result or a stop at the token limit.
+
+    On Linux (CUDA) mlx-audio decodes the chunk in parts (stream=True), and the memory is
+    cleared afterwards: decoded in one piece, a sentence of 145 characters needed 7.4 GB instead
+    of 4.3 GB, and narrate.sh ran into "out of memory" on a card with 16 GB after 30 to 100
+    chunks (measured on Stimmwerk on 2026-11-30). On the Mac it stays with decoding in one
+    piece."""
     max_tokens = max(MIN_TOKENS, len(chunk) * TOKENS_PER_CHAR)
     audio: list[np.ndarray] = []
     tokens = 0
     for result in model.generate(text=chunk, lang_code="english", max_tokens=max_tokens,
-                                 ref_audio=ref_audio, ref_text=ref_text):
+                                 ref_audio=ref_audio, ref_text=ref_text, stream=IN_PARTS):
         audio.append(np.array(result.audio, dtype=np.float32))
         tokens += result.token_count
+    if IN_PARTS:
+        import mlx.core as mx
+        mx.clear_cache()
     if not audio:
         log.warning("No audio for chunk: %.80s", chunk)
         return None

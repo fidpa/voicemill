@@ -1,5 +1,5 @@
 #!/bin/bash
-# narrate.sh - text to audiobook (MP3) with Qwen3-TTS, locally on a Mac with Apple Silicon
+# narrate.sh - text to audiobook (MP3) with Qwen3-TTS, locally (Mac with Apple Silicon, Linux with NVIDIA)
 #
 # Usage:
 #   ./narrate.sh text.txt                  # -> text.mp3 next to it
@@ -78,7 +78,7 @@ text_from() {
             echo "${readaloud}"
             ;;
         md|markdown|docx|odt|epub)
-            command -v pandoc >/dev/null 2>&1 || { error "pandoc missing (brew install pandoc), needed for .${ext}"; return 1; }
+            command -v pandoc >/dev/null 2>&1 || { error "pandoc missing (brew install pandoc, on Linux apt install pandoc), needed for .${ext}"; return 1; }
             # --wrap=none: one line per paragraph; qwen.py reads lines as paragraphs
             pandoc "${src}" -t plain --wrap=none -o "${TMP_DIR}/text.txt" 2>/dev/null || { error "pandoc failed: ${src}"; return 1; }
             echo "${TMP_DIR}/text.txt"
@@ -138,7 +138,7 @@ main() {
     [[ -z "${output}" || ${#inputs[@]} -eq 1 ]] || { error "-o works only with exactly one input file"; exit 1; }
     [[ -z "${timings}" || ${#inputs[@]} -eq 1 ]] || { error "-z works only with exactly one input file"; exit 1; }
     [[ -x "${PY}" ]] || { error "Environment missing, run ./setup.sh first"; exit 1; }
-    command -v ffmpeg >/dev/null 2>&1 || { error "ffmpeg missing (brew install ffmpeg)"; exit 1; }
+    command -v ffmpeg >/dev/null 2>&1 || { error "ffmpeg missing (brew install ffmpeg, on Linux apt install ffmpeg)"; exit 1; }
     [[ -f "${DIR}/voices/${voice}.wav" ]] || { error "Voice '${voice}' missing; available: $(voice_list | tr '\n' ' ')"; exit 1; }
     awk -v t="${tempo}" 'BEGIN { exit !(t+0 >= 0.5 && t+0 <= 2.0) }' || { error "Tempo ${tempo} is not between 0.5 and 2.0"; exit 1; }
 

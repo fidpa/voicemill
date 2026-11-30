@@ -1,5 +1,5 @@
 #!/bin/bash
-# speak.sh - speak text right away, with Qwen3-TTS locally on a Mac with Apple Silicon
+# speak.sh - speak text right away, with Qwen3-TTS locally (Mac with Apple Silicon, Linux with NVIDIA)
 #
 # Usage:
 #   ./speak.sh "Hello, I am almost done."          # speak, return at once
@@ -40,7 +40,13 @@ if [[ ! -x "${PY}" ]]; then
     # the Mac in SPEAK_REMOTE and stores the file here (claude_speak.py file). This way the
     # call in speak.md stays the same on every device
     for arg in "$@"; do
-        [[ "${arg}" == "--file" ]] && exec python3 "${DIR}/integrations/claude-code/claude_speak.py" file "$@"
+        [[ "${arg}" == "--file" ]] || continue
+        # On Windows (Git Bash) python3 is often only the placeholder of the Microsoft Store; py
+        # is the launcher that Python from python.org brings along
+        if [[ "$(uname -s)" == MINGW* ]] && command -v py >/dev/null 2>&1; then
+            exec py -3 "${DIR}/integrations/claude-code/claude_speak.py" file "$@"
+        fi
+        exec python3 "${DIR}/integrations/claude-code/claude_speak.py" file "$@"
     done
     echo "ERROR: Environment missing, run ./setup.sh first" >&2
     exit 1

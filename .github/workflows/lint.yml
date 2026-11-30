@@ -27,8 +27,8 @@ jobs:
       - name: Run ruff
         run: ruff check .
 
-      # The tools import MLX, which exists only on macOS. On a Linux runner
-      # only the syntax can be checked, not the behavior.
+      # The tools import MLX, which needs an Apple GPU or an NVIDIA card here.
+      # The runner has neither; hence only the syntax, not the behavior.
       - name: Validate Python syntax
         run: python -m compileall -q tools tests integrations app
 
@@ -54,8 +54,16 @@ jobs:
                       "$(grep -E '^numpy==' requirements.txt)" \
                       "$(grep -E '^soundfile==' requirements.txt)"
 
+      # Two tests always skip themselves here (one needs mlx-audio). More means: a test
+      # silently lost a dependency, and the CI checks less than it shows.
       - name: Run tests
-        run: python -m unittest discover -s tests -v
+        run: |
+          python -m unittest discover -s tests -v 2>&1 | tee output.txt
+          skipped="$(grep -oE 'skipped=[0-9]+' output.txt | cut -d= -f2 || true)"
+          if [ "${skipped:-0}" -gt 2 ]; then
+            echo "::error::${skipped} tests skipped, expected at most 2"
+            exit 1
+          fi
 
   shell:
     name: Shell (shellcheck + syntax)
@@ -82,12 +90,29 @@ jobs:
         uses: actions/checkout@v4
 
       # The README promises tested package versions. An entry without == would
-      # silently break that promise.
+      # silently break that promise. Extras ([cuda13]) and local versions
+      # (+cpu) are allowed, options such as --extra-index-url are not: setup.sh
+      # passes the index.
       - name: Every requirement must be pinned with ==
         run: |
-          if grep -vE '^\s*(#|$)' requirements.txt \
-             | grep -vE '^[A-Za-z0-9_.-]+==[0-9]'; then
-            echo "::error::requirements.txt contains an entry without =="
+          for file in requirements.txt requirements-linux.txt; do
+            if grep -vE '^\s*(#|$)' "$file" \
+               | grep -vE '^[A-Za-z0-9_.-]+(\[[a-z0-9,]+\])?==[0-9][A-Za-z0-9.+]*$'; then
+              echo "::error::$file contains an entry without =="
+              exit 1
+            fi
+          done
+          echo "OK: all packages pinned exactly"
+
+      # Mac and Linux are to compute with the same versions; only extras and local
+      # versions may differ.
+      - name: Same versions on Mac and Linux
+        run: |
+          norm() { grep -vE '^\s*(#|$)' "$1" | sed -E 's/\[[^]]*\]//; s/\+[a-z0-9]+$//' | sort; }
+          missing="$(comm -3 <(norm requirements.txt) <(norm requirements-linux.txt))"
+          if [ -n "$missing" ]; then
+            echo "::error::requirements.txt and requirements-linux.txt differ:"
+            echo "$missing"
             exit 1
           fi
-          echo "OK: all packages pinned exactly"
+          echo "OK: same versions"

@@ -3,11 +3,11 @@
 [![Release](https://img.shields.io/github/v/release/fidpa/voicemill?style=flat-square)](https://github.com/fidpa/voicemill/releases)
 [![Lint](https://github.com/fidpa/voicemill/actions/workflows/lint.yml/badge.svg)](https://github.com/fidpa/voicemill/actions/workflows/lint.yml)
 ![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg?style=flat-square)
-![Platform](https://img.shields.io/badge/Platform-Apple%20Silicon%20%7C%20macOS-black?style=flat-square&logo=apple)
+![Platform](https://img.shields.io/badge/Platform-Apple%20Silicon%20%7C%20Linux%20with%20NVIDIA-black?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%20to%203.12-blue?style=flat-square&logo=python&logoColor=white)
 ![Status](https://img.shields.io/badge/Status-Alpha-orange?style=flat-square)
 
-voicemill makes Claude Code talk. In conversation mode Claude adds a short version written for the ear to every answer, and a natural voice reads it aloud while the written answer with code and tables stays on screen. The speech is computed locally on a Mac with Apple Silicon via Qwen3-TTS: no cloud voice, no account, no cost. The same voices also turn books, articles, talk transcripts, scripts and your own notes into audiobooks as MP3.
+voicemill makes Claude Code talk. In conversation mode Claude adds a short version written for the ear to every answer, and a natural voice reads it aloud while the written answer with code and tables stays on screen. The speech is computed locally via Qwen3-TTS, on a Mac with Apple Silicon or on Linux with an NVIDIA graphics card: no cloud voice, no account, no cost. The same voices also turn books, articles, talk transcripts, scripts and your own notes into audiobooks as MP3.
 
 https://github.com/user-attachments/assets/32332e69-bd7d-412e-826f-9ffc54afb0b8
 
@@ -27,10 +27,10 @@ voicemill combines a natural voice that runs entirely on the Mac with a read-alo
 
 ## Features
 
-- **Voice mode for Claude Code:** With `/speak` Claude adds a spoken version to every answer, and two hooks pass it to the speech service. A stop word, a mute switch for all sessions, playback on the device you used last, computing on a Mac for a Linux machine over ssh, and a file mode for phones come with it. Setup: [integrations/claude-code/](integrations/claude-code/README.md).
+- **Voice mode for Claude Code:** With `/speak` Claude adds a spoken version to every answer, and two hooks pass it to the speech service. A stop word, a mute switch for all sessions, playback on the device you used last, computing on another device over ssh (Mac or Linux with an NVIDIA card, played back on Windows too), and a file mode for phones come with it. Setup: [integrations/claude-code/](integrations/claude-code/README.md).
 - **Natural voice, locally:** Qwen3-TTS via MLX on the Mac's GPU.
 - **Read-aloud text for PDFs:** leaves out the table of contents, footnotes, page numbers, bibliography and web addresses, writes out abbreviations, dates and ordinals (`e.g.`, `cf. pp. 8-15`, `§ 2`, `2018-05-25`) and reads tables as sentences.
-- **Four voices in the repo:** `narrator` (audiobook narrator, default), `lecturer` (engaged lecturer), `devotional` (calm, reflective speaker for devotions and sermons) and `marketing` (friendly conversational tone for short explainer and product videos, the default of conversation mode). All four are synthetic and belong to no real person. Your own voices come from a recording of 10 to 20 seconds.
+- **Five voices in the repo:** `narrator` (audiobook narrator, default for audiobooks), `lecturer` (engaged lecturer), `devotional` (calm, reflective speaker for devotions and sermons), `marketing` (friendly conversational tone for short explainer and product videos, recommended with `-t 1.1`) and `colleague` (matter-of-fact, even conversational tone, default of conversation mode). All five are synthetic and belong to no real person. Your own voices come from a recording of 10 to 20 seconds.
 - **Quieter breaths:** The synthetic voice breathes in audibly. A detection model trained on breathing finds the breaths and lowers them by 18 dB without cutting anything out.
 - **Check beforehand:** `tools/check.py` shows spots that usually need rework and estimates length and compute time.
 - **Resume after an abort:** Finished chunks are kept. The same call continues at the first missing chunk after an abort.
@@ -39,7 +39,7 @@ voicemill combines a natural voice that runs entirely on the Mac with a read-alo
 
 ## Known limitations
 
-- **Apple Silicon only.** Speech runs via MLX. Stimmwerk was tested on a Mac mini M4 Pro and a MacBook Pro M1 with 16 GB; voicemill so far only on the Mac mini M4 Pro. Intel Macs, Linux and Windows do not work.
+- **Apple Silicon or Linux with an NVIDIA card.** Speech runs via MLX, on the Mac via Metal, on Linux via CUDA. Stimmwerk was tested on a Mac mini M4 Pro and a MacBook Pro M1 with 16 GB as well as on Ubuntu with an RTX 2000 Ada (16 GB); with German text the card made 2.3 seconds of sound per second of compute time, the M4 Pro 2.4. voicemill was tested so far only on the Mac mini M4 Pro; Linux is untested with voicemill. On Linux it takes an NVIDIA driver 580 or newer and an RTX 20xx card or newer; playback through speakers on a Linux desktop and WSL are unchecked. Intel Macs, Linux without an NVIDIA card and Windows do not compute themselves, but can use a computer that can over ssh; for Windows the setup is in [integrations/claude-code/](integrations/claude-code/README.md#on-windows).
 - **New and barely tested.** The English read-aloud text has been tried on the sample PDF in `tests/` and on short samples. Long English texts have not been narrated with it yet.
 - **Speed figures come from German.** The durations and rules of thumb below were measured with the German voices of Stimmwerk. English figures follow once they are measured.
 - **Somewhat uniform delivery.** In Stimmwerk livelier voice descriptions and other settings did not help. If you need an expressive performance, a cloud provider is probably the only way.
@@ -55,10 +55,10 @@ voicemill combines a natural voice that runs entirely on the Mac with a read-alo
 
 ## Requirements
 
-- **A Mac with Apple Silicon** (M1 or newer)
-- **Space:** about 1.5 GB for the programs and 3 GB for the speech models
+- **A Mac with Apple Silicon** (M1 or newer) **or Linux x86_64 with an NVIDIA card** (driver 580 or newer, RTX 20xx or newer, about 7 GB of free graphics memory, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or newer, not RHEL 9 and not Alpine; Stimmwerk was tested on Ubuntu 24.04)
+- **Space:** about 1.5 GB for the programs (on Linux 4.5 GB) and 3 GB for the speech models
 - **Internet only on the first run,** for downloading the models; after that everything runs offline
-- [Homebrew](https://brew.sh) with `ffmpeg` (`brew install ffmpeg`), for Word and Markdown files also `pandoc`
+- [Homebrew](https://brew.sh) with `ffmpeg` (`brew install ffmpeg`), for Word and Markdown files also `pandoc`; on Linux `sudo apt install ffmpeg libportaudio2 pandoc` (Fedora: `sudo dnf install ffmpeg-free portaudio pandoc`)
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`, recommended, fetches Python itself) or Python 3.10 to 3.12 (`brew install python@3.12`)
 - Optional: [Claude Code](https://claude.com/claude-code) for the guided setup
 
@@ -159,19 +159,19 @@ echo "Text" | ./speak.sh -v lecturer -t 1.1      # text from stdin, another voic
 ./speak.sh --quit
 ```
 
-The first call starts a service in the background (`tools/speech_service.py`) that keeps the model loaded and takes jobs over a Unix socket. It splits the text into sentences and produces the next one while the previous one plays. After 20 minutes without a job it ends itself and frees the memory; `SPEECH_SERVICE_IDLE` (seconds, in the environment or in `~/.config/voicemill/speak.conf`) sets another time. Voices, tempo and breath attenuation are the same as in `narrate.sh`, as is the check per chunk; a chunk that fails twice is skipped instead of aborting the job. The tempo is computed by ffmpeg (atempo) as in `narrate.sh`; without ffmpeg, say in the Mac app without Homebrew, the service computes it itself (WSOLA in numpy). If the breath detection is missing, say without PyTorch, it speaks with breath; `--status` then names `"breath": "missing"`, plus `version` and `core`, the location of the service. The log of the service is in `~/Library/Logs/voicemill/speech_service.log`.
+The first call starts a service in the background (`tools/speech_service.py`) that keeps the model loaded and takes jobs over a Unix socket. It splits the text into sentences and produces the next one while the previous one plays. After 20 minutes without a job it ends itself and frees the memory; `SPEECH_SERVICE_IDLE` (seconds, in the environment or in `~/.config/voicemill/speak.conf`) sets another time. Voices, tempo and breath attenuation are the same as in `narrate.sh`, as is the check per chunk; a chunk that fails twice is skipped instead of aborting the job. The tempo is computed by ffmpeg (atempo) as in `narrate.sh`; without ffmpeg, say in the Mac app without Homebrew, the service computes it itself (WSOLA in numpy). If the breath detection is missing, say without PyTorch, it speaks with breath; `--status` then names `"breath": "missing"`, plus `version` and `core`, the location of the service. The log of the service is in `~/Library/Logs/voicemill/speech_service.log`, on Linux in `~/.local/state/voicemill/speech_service.log`. On Linux the service plays through the default device of PortAudio; `SPEAK_OUTPUT` (name or number from `python -m sounddevice`) chooses another one.
 
 **Volume:** The German voices of Stimmwerk were at about −21 LUFS (loudness after EBU R 128), music on streaming services is at about −14 LUFS. Next to music the voice therefore gets lost. `--louder DB` raises it by 0 to 15 dB, a limiter keeps the peaks at −1.5 dBFS. The service computes both itself, without ffmpeg. The English voices have not been measured yet. Without the option the level stays as produced. There is no short form, because `-l` lists the voices in `narrate.sh`.
 
 **Several callers:** If several sessions of an assistant use the same service, each passes an ID with `--source ID`, when speaking as when stopping. `--stop --source ID` then aborts only the jobs of that session, the answers of the others keep running. `--stop` without `--source` aborts everything. With `--else-current` added, a stop that finds nothing for the source hits the job of another source that the service is playing itself (not one with `--deliver`), and the call prints what it hit (`own`, `current`, `none`). With `--announce "From project X."` the service puts this sentence in front when another source spoke last; that way you hear where the answer comes from.
 
-**Computing for another device:** With `--deliver` the service plays nothing but writes the audio sentence by sentence as 16-bit PCM (24 kHz, mono) to stdout. Called over ssh, the Mac computes, and a player on the other device plays it, also under Linux without MLX:
+**Computing for another device:** With `--deliver` the service plays nothing but writes the audio sentence by sentence as 16-bit PCM (24 kHz, mono) to stdout. Called over ssh, the Mac or a Linux computer with an NVIDIA card computes, and a player on the other device plays it, also on a device that cannot compute itself:
 
 ```bash
 echo "This is a sentence from the Mac." | ssh mac '~/voicemill/speak.sh --deliver -' | aplay -q -t raw -f S16_LE -r 24000 -c 1
 ```
 
-**As a file:** With `--file` the service stores the speech as MP3 (64 kbit/s, via soundfile, without ffmpeg) under `~/Library/Caches/voicemill/files/` and prints the path, say for embedding in a chat interface. The next call deletes files older than seven days. On a device without MLX, `speak.sh --file` fetches the sound from a Mac over ssh (`integrations/claude-code/README.md`, "Without MLX").
+**As a file:** With `--file` the service stores the speech as MP3 (64 kbit/s, via soundfile, without ffmpeg) under `~/Library/Caches/voicemill/files/` (on Linux `~/.cache/voicemill/files/`) and prints the path, say for embedding in a chat interface. The next call deletes files older than seven days. On a device without a `.venv` of its own, `speak.sh --file` fetches the sound over ssh from a computer that can compute (`integrations/claude-code/README.md`, "Without MLX").
 
 **Claude Code:** The service comes ready-made for Claude Code. With `/speak` Claude adds a short version written for the ear to every answer, and two hooks pass it to `speak.sh`. Two more are optional: one turns the mode on in every session from the start, one announces when Claude waits for an approval. `claude_speak.py check` reports whether everything is in place on a device. Hook script, command and setup: [integrations/claude-code/](integrations/claude-code/README.md).
 
@@ -208,12 +208,13 @@ Every voice consists of two files in `voices/`: a recording `<name>.wav` of 10 t
 - **Someone else's voice only with permission** of that person.
 - **Do not edit the recording.** In Stimmwerk, replacing the breaths in the recording by silence gave audibly worse sentence endings. `breath.py` lowers the breaths later anyway.
 
-The four voices that come with voicemill were made on 2026-11-28 with the model `mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit` from a description; the text in `voices/<name>.txt` was spoken. Each description also contained "clear pronunciation in a neutral American accent"; the quotes below leave that phrase out. Two candidates per voice were made, and the better one was chosen by ear.
+The five voices that come with voicemill were made with the model `mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit` from a description, the first four on 2026-11-28, `colleague` on 2026-11-30; the text in `voices/<name>.txt` was spoken. Each description also contained "clear pronunciation in a neutral American accent"; the quotes below leave that phrase out. Two candidates per voice were made, and the better one was chosen by ear.
 
 - `narrator`: "An American audiobook narrator, male, middle-aged, sonorous warm voice. Expressive and narrative like a non-fiction podcast: strong intonation, questions sound like questions, important points are stressed."
 - `lecturer`: "An American male speaker, middle-aged, warm voice. Lively, engaged delivery like an enthusiastic lecturer: stresses key words, varies pitch and pace clearly, makes small suspense pauses before important points."
 - `devotional`: "An American male speaker, older, deep, warm and gentle voice. Calm, reflective delivery like a pastor leading a quiet devotional: slow pace, relaxed intonation, thoughtful pauses, quiet intensity, never rushed and never theatrical."
-- `marketing`: "An American male speaker, middle-aged, warm, natural voice. Calm conversational tone, close to the listener, like someone showing a colleague a tool at their desk: friendly, confident and low-key." Meant for short explainer and product videos; conversation mode uses it with tempo 1.1, a value taken over from Stimmwerk and not yet compared by listening.
+- `marketing`: "An American male speaker, middle-aged, warm, natural voice. Calm conversational tone, close to the listener, like someone showing a colleague a tool at their desk: friendly, confident and low-key." Meant for short explainer and product videos, recommended tempo `-t 1.1`, a value taken over from Stimmwerk and not yet compared by listening.
+- `colleague`: "An American male speaker, middle-aged, calm, deep and dry voice. Matter-of-fact, focused tone like an experienced developer who briefly tells a colleague where things stand: even, relaxed, little pitch variation, no suspense pauses, questions sound like questions." It is the default voice of conversation mode, with tempo 1.1 as in Stimmwerk. Its text sounds like an answer in Claude Code, with technical words such as hook, release and commit and a question at the end, because the cloned voice takes over the intonation of the recording. Three runs were made; one dropped a word in the reference and was discarded, of the other two the operator chose one by ear. Its pitch range has not been measured yet.
 
 The same description gives a slightly different voice on every run; only the stored file is exact. In Stimmwerk the model did not reliably keep to the gender in the description, so listen to every candidate before you store it.
 
@@ -245,18 +246,18 @@ The code comes from Stimmwerk, which was tested with four longer German non-fict
 
 - The automatic tests of Stimmwerk run here too, ported one by one. The read-aloud text of a self-made English test PDF must match `tests/expected/` character by character. The timings are checked on a real run of `qwen.py`: if all chunks already lie finished in the chunk folder, `qwen.py` loads no model, and the test compares every timing including the pauses.
 - The Mac app of Stimmwerk was tested on 2026-11-29 in two virtual machines (Parallels) with macOS 15.8 and 26.7, the second without Homebrew and at first without Command Line Tools: download of the models through the app, setup in the window, a real Claude Code session that spoke through the app, the notarized DMG with the quarantine attribute of a download. The virtual graphics are much slower than a real Mac (about 0.5 seconds of audio per second of compute time instead of 2.6); on an M1 with macOS 15 the app is untested. The app of voicemill is the same shell with English texts; the release chain builds and signs it, but it has not been tested in a virtual machine yet.
-- Each of the four voices was produced, cloned with an English sample text of 64 words and listened to. Transcribing the references and samples back with a speech recognizer (Whisper large-v3) gave the text back completely.
+- Each of the five voices was produced, cloned with an English sample text (64 words, for `colleague` 72) and listened to. Transcribing the references and samples back with a speech recognizer (Whisper large-v3) gave the text back completely.
 - Not tried yet: a long English text from start to end, the M1, conversation mode with the English voices over a longer session, real scans.
 
 A speech recognizer often writes back the right spelling, even when a word only sounds roughly right. Only someone listening finds a wrongly stressed word.
 
-For the speech service the tests check everything except speech itself: how the text falls into chunks, how the service replies over the socket and rejects wrong requests, that a stop hits only its own source, and that the hook script for Claude Code never ends with an error code that would block an input. They run without a model and, except for one that needs mlx-audio, also in the CI.
+For the speech service the tests check everything except speech itself: how the text falls into chunks, how the service replies over the socket and rejects wrong requests, that a stop hits only its own source, and that the hook script for Claude Code never ends with an error code that would block an input. They run without a model and, except for one that needs mlx-audio, also in the CI. On Linux (Ubuntu, RTX 2000 Ada) Stimmwerk checked setup, service, `--deliver` to a Mac, `--file`, 300 sentences in a row and an audiobook of 41 minutes, there with German text; its own playback there was not checked, because the server has no audio system. voicemill has not run on Linux yet.
 
 ## Alternatives
 
 | Tool | Strength | Weakness for this purpose |
 |------|----------|---------------------------|
-| voicemill (this repo) | spoken version written by Claude for the ear, natural voice, read-aloud text for abbreviations, footnotes and tables | Apple Silicon only, somewhat uniform, slower than real-time voices |
+| voicemill (this repo) | spoken version written by Claude for the ear, natural voice, read-aloud text for abbreviations, footnotes and tables | Apple Silicon or an NVIDIA card only, somewhat uniform, slower than real-time voices |
 | [cc-vox](https://github.com/BestSithInEU/cc-vox) | the closest approach: Claude writes a short spoken summary that the stop hook reads aloud; installs as a plugin, several speech engines (among them Qwen3-TTS and Kokoro), also without Apple Silicon | not tested here |
 | [mcp-voice-hooks](https://github.com/johnmatthewtennant/mcp-voice-hooks) | speech input as well: talk to Claude while it works, optional speech output | not tested here |
 | macOS speech (`say`) | built in, there at once, very fast | no preparation of the text; sound not compared here |
@@ -297,8 +298,8 @@ This section is addressed to Claude. You do not know the history of this folder;
 
 **Do not set up or narrate right away.** Explain in two sentences what voicemill does, and then check for yourself instead of asking:
 
-- `uname -m` must give `arm64`. Otherwise say clearly that it does not run on this computer, and stop.
-- Free space (`df -h ~`, at least 4 GB), `ffmpeg`, `uv` or Python 3.10 to 3.12, if needed `pandoc`. If something is missing, name the `brew install` command and ask for permission before installing.
+- `uname -sm` must give `Darwin arm64` or `Linux x86_64`, on Linux `nvidia-smi` must show a card. Otherwise say clearly that this computer does not compute itself and that only remote mode via another computer works (`integrations/claude-code/README.md`, on Windows the section "On Windows"), and stop.
+- Free space (`df -h ~`, at least 4 GB), `ffmpeg`, `uv` or Python 3.10 to 3.12, if needed `pandoc`. If something is missing, name the `brew install` command (on Linux `sudo apt install`, there also `libportaudio2`) and ask for permission before installing.
 - Whether `<folder>/.venv` already exists. Then the setup is already done.
 
 Then ask in one round, each with a recommendation:
@@ -331,7 +332,8 @@ If the user wants to hear answers spoken instead of producing an audiobook, the 
 | Message | Meaning, remedy |
 |---------|-----------------|
 | `Environment missing, run ./setup.sh first` | `.venv` is missing; set up |
-| `ffmpeg missing` / `pandoc missing` | `brew install ffmpeg` or `pandoc` |
+| `ffmpeg missing` / `pandoc missing` | `brew install ffmpeg` or `pandoc`, on Linux `sudo apt install` |
+| `cudaMallocAsync … out of memory` (Linux) | The graphics card is full, usually the speech service still holds the model. `./speak.sh --quit`, then `narrate.sh` again |
 | `Voice '…' missing` | take a name from `narrate.sh -l` |
 | `Token limit reached …` or `No audio for chunk …`, then `Chunk … failed after 2 attempts, stopping` | The model could not cope with a spot. The message shows the start of the chunk: rephrase the spot in the text (often garbled characters or a very long list; for PDFs in `<name>_readaloud.txt`), then repeat the same call. It takes over the finished chunks before it |
 | `Aborted, … chunks are finished` | The run was interrupted. The same call resumes at the first missing chunk |

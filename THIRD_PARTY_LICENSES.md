@@ -7,9 +7,9 @@ the repo or is fetched only during setup.
 
 ## Included in the repo
 
-### The voices `narrator`, `lecturer`, `devotional` and `marketing`
+### The voices `narrator`, `lecturer`, `devotional`, `marketing` and `colleague`
 
-`voices/narrator.wav`, `voices/lecturer.wav`, `voices/devotional.wav` and `voices/marketing.wav` are synthetic, made on 2026-11-28 with the model
+`voices/narrator.wav`, `voices/lecturer.wav`, `voices/devotional.wav`, `voices/marketing.wav` and `voices/colleague.wav` are synthetic, made on 2026-11-28 (`colleague` on 2026-11-30) with the model
 [`mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit)
 (Qwen3-TTS, Apache 2.0) from a text description. They imitate no real person.
 The descriptions are in the README under "Your own voice". The German voices of Stimmwerk are
@@ -76,6 +76,20 @@ respective source apply.
 PyMuPDF is the reason for the AGPL of this repo. The license details come from the package
 data of the tested versions (checked for Stimmwerk on 2026-10-24, sounddevice on 2026-11-26;
 voicemill pins the same versions).
+
+### Additionally on Linux (from `requirements-linux.txt`)
+
+| Package | Purpose | License |
+|-------|-------|--------|
+| [mlx-cuda-13](https://pypi.org/project/mlx-cuda-13/) | MLX via CUDA on an NVIDIA card | MIT |
+| nvidia-cublas, -cuda-runtime, -cuda-nvrtc, -cudnn-cu13, -cufft, -cusolver, -cusparse, -nccl-cu13, -nvjitlink | CUDA libraries that mlx-cuda-13 loads | proprietary (NVIDIA, `LicenseRef-NVIDIA-Proprietary`) |
+
+On Linux PyTorch and torchaudio come as a version without CUDA from the CPU index of PyTorch,
+with the same licenses as above. pip or uv installs the NVIDIA libraries from PyPI during setup;
+this repo neither contains nor distributes them. Details from the package data of the tested
+versions (checked for Stimmwerk on 2026-11-30; voicemill pins the same versions). On Linux
+ffmpeg, pandoc, tesseract and PortAudio (`libportaudio2`, MIT) come from the package manager of
+the system.
 
 ### Programs (via Homebrew)
 

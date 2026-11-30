@@ -87,7 +87,10 @@ checks the bundle. Via `workflow_dispatch` on `main` it builds with signature an
 and stores the DMG as an artifact, as a test build before a tag. `release.yml` calls it for every
 tag: draft from the changelog, DMG and `.sha256` attached to the draft, publish, then set version
 and checksum in the tap `fidpa/homebrew-voicemill` and install the app from the tap. If the build
-fails, the release stays a draft.
+fails, the release stays a draft. Whether it is public, the job "Publish" checks via the API
+without a token. If that answers with 403 or 429, that is the rate limit of the runners; then it
+is enough that the release is no longer a draft with a token, and the job for the tap downloads
+the DMG afterwards via github.com without signing in.
 
 The secrets lie in the environment `signing` (allowed for `main` and tags `v*`):
 `DEVELOPER_ID_CERT_BASE64`, `DEVELOPER_ID_CERT_PASSWORD`, `ASC_API_KEY_ID`, `ASC_API_ISSUER_ID`,

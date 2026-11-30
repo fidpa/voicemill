@@ -1,6 +1,6 @@
 // Symbol.swift - symbol of the menu bar: four organ pipes
 //
-// Four pipes stand for the four voices. Drawn as a template image (black and transparency only),
+// Four pipes stand for the voices. Drawn as a template image (black and transparency only),
 // so that macOS tints it itself in light and dark mode. 18 × 18 points, coordinates from top to
 // bottom. States without colour: outline (service off or error), filled (ready), dot at the top
 // left (loading or speaking), slash (muted).

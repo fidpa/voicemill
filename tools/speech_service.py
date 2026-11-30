@@ -14,10 +14,11 @@ Usage:
 
 Design:
     - A service keeps the model loaded and listens on a Unix socket
-      (SPEECH_SERVICE_SOCKET, default ~/Library/Caches/voicemill/speech_service.sock).
-      The first call starts it in the background; after IDLE seconds without a job it
-      ends itself and frees the roughly 2 GB of memory again. Only speak counts as a
-      job, not stop or status. SPEECH_SERVICE_IDLE in the environment or in the settings
+      (SPEECH_SERVICE_SOCKET, default DEFAULT_SOCKET: on the Mac under
+      ~/Library/Caches/voicemill, on Linux under ~/.cache/voicemill). The first call starts it
+      in the background; after IDLE seconds without a job it ends itself and frees the memory
+      again (on the graphics card on Linux up to about 7 GB, measured on Stimmwerk on
+      2026-11-30). Only speak counts as a job, not stop or status. SPEECH_SERVICE_IDLE in the environment or in the settings
       file of the hook script sets another time (idle_default).
     - The call returns as soon as the job is accepted (except with --wait). Jobs are
       spoken in order; --stop aborts the current output and drops the queue. With
@@ -38,10 +39,12 @@ Design:
     - In the bundle of the app, VERSION lies next to the core. If it changes because an
       update replaced the bundle, the service ends as soon as it had nothing to do for
       CORE_REST seconds; the next job starts the new state.
-    - Playback via the AudioPlayer of mlx-audio (sounddevice, buffered). With --deliver
-      the service plays nothing but writes the audio sentence by sentence as 16-bit PCM
-      (24 kHz, mono) to stdout. Called over ssh, a Mac computes this way for another
-      device that plays the audio itself; queue and stop per source still apply.
+    - Playback via the AudioPlayer of mlx-audio (sounddevice, buffered), on the device from
+      SPEAK_OUTPUT (choose_output), else the default device. With --deliver the service plays
+      nothing but writes the audio sentence by sentence as 16-bit PCM (24 kHz, mono) to
+      stdout. Called over ssh, a Mac or a Linux computer with an NVIDIA card computes this way
+      for another device that plays the audio itself; queue and stop per source still
+      apply.
       With --file the call stores the audio as MP3 (via soundfile, else as WAV) in FILE_DIR
       and prints the path, for interfaces that play an audio file inside the answer
       (such as T3 Code on a phone). What the service plays itself it stores as PCM in
@@ -53,7 +56,8 @@ Design:
       before or after its own, not over it.
     - Metal is not available in a macOS sandbox. Whoever starts the service from a
       sandbox (say from an agent tool) gets an error message instead of speech; hooks
-      or a terminal start it outside.
+      or a terminal start it outside. On Linux MLX computes via CUDA; without a card the
+      loading aborts with a message instead of computing on the CPU.
 
 Protocol: one JSON line per connection, one JSON line as the reply.
     {"cmd": "speak", "text": "...", "voice": "narrator", "tempo": 1.2, "louder": 0,
@@ -102,8 +106,21 @@ import numpy as np
 import qwen
 
 SCRIPT = Path(__file__).resolve()
-DEFAULT_SOCKET = Path.home() / "Library" / "Caches" / "voicemill" / "speech_service.sock"
-DEFAULT_LOG = Path.home() / "Library" / "Logs" / "voicemill" / "speech_service.log"
+# Location per system. On Linux not under XDG_RUNTIME_DIR: the lock against a second service
+# lies next to the socket, and over ssh, cron or after logging out the variable or its
+# directory is missing; then two services would run with several GB each on the graphics card
+if sys.platform == "darwin":
+    CACHE_DIR = Path.home() / "Library" / "Caches" / "voicemill"
+    LOG_DIR = Path.home() / "Library" / "Logs" / "voicemill"
+else:
+    CACHE_DIR = Path.home() / ".cache" / "voicemill"
+    LOG_DIR = Path(os.environ.get("XDG_STATE_HOME")
+                   or Path.home() / ".local" / "state") / "voicemill"
+DEFAULT_SOCKET = CACHE_DIR / "speech_service.sock"
+DEFAULT_LOG = LOG_DIR / "speech_service.log"
+# Output device for the own playback (name or number as in sounddevice). On Linux PortAudio
+# knows only ALSA and likes to take an HDMI device; from the environment or the settings file
+OUTPUT_NAME = "SPEAK_OUTPUT"
 DEFAULT_TEMPO = 1.20  # as in narrate.sh: about 150 words per minute
 IDLE = 20 * 60  # seconds without a job, after which the service ends itself
 # Different idle time (idle_default): from the environment or from the settings file of the
@@ -128,7 +145,7 @@ WSOLA_FRAME = 0.04  # seconds per frame of wsola, about two periods of a low voi
 WSOLA_SEARCH = 0.01  # seconds by which wsola may shift a frame
 DELIVER_TIMEOUT = 120.0  # seconds sendall waits for a reading caller with --deliver
 # --file: fixed directory, so that a call as a sandbox exception writes nowhere else
-FILE_DIR = Path.home() / "Library" / "Caches" / "voicemill" / "files"
+FILE_DIR = CACHE_DIR / "files"
 FILE_AGE = 7 * 24 * 3600  # seconds; the next call deletes older files
 # Audio of the last own output, for "Replay" (claude_speak.py replay). The same place where a
 # player under the lock of the hook script records, therefore ~/.cache
@@ -242,6 +259,18 @@ def idle_default() -> float:
                     "at %d", IDLE_NAME, value, origin, IDLE_MIN, IDLE)
         return IDLE
     return seconds
+
+
+def choose_output() -> None:
+    """Sets the output device of sounddevice to OUTPUT_NAME (environment, else settings
+    file), a number as a number, else as a name. Without a value the default device stays.
+    An unknown device is reported only by the playback; that goes to the log then."""
+    value = os.environ.get(OUTPUT_NAME) or _from_config(OUTPUT_NAME) or None
+    if value is None:
+        return
+    import sounddevice as sd
+    sd.default.device = (None, int(value) if value.isdigit() else value)
+    log.info("Output device: %s", value)
 
 
 # --- Text ------------------------------------------------------------------------------
@@ -748,6 +777,7 @@ class Service:
             return
         self.attenuate = self._breath_load()
         self.load_time = time.monotonic() - start
+        choose_output()
         self.player = AudioPlayer(sample_rate=qwen.SAMPLE_RATE)
         self.state = "ready"
         self._state_report()

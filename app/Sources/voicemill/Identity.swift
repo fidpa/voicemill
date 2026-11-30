@@ -19,7 +19,7 @@ enum Identity {
 
     /// Defaults of the stop hook (VOICE, TEMPO, LOUDER in claude_speak.py); the sample sounds
     /// like an answer
-    static let defaultVoice = "marketing"
+    static let defaultVoice = "colleague"
     static let sampleTempo = "1.1"
     static let sampleLouder = "8"
 

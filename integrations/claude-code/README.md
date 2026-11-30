@@ -28,7 +28,8 @@ of only one of them per device.
 
 ## Requirements
 
-- Mac with Apple Silicon and macOS, as for the rest of the repo
+- Mac with Apple Silicon or Linux with an NVIDIA card, as for the rest of the repo (without
+  either, also on Windows: remote mode, below)
 - `./setup.sh` run once
 - Claude Code with hooks (stop hooks get the answer text in the field `last_assistant_message`)
 
@@ -37,7 +38,7 @@ of only one of them per device.
 **1. Check the service**, in the repo folder:
 
 ```bash
-./speak.sh --wait -v marketing -t 1.1 --louder 8 "The speech service is working."
+./speak.sh --wait -v colleague -t 1.1 --louder 8 "The speech service is working."
 ```
 
 The first call loads the model and therefore takes longer. Beforehand, with progress:
@@ -52,7 +53,8 @@ file again; Hugging Face does not resume a file.
 ```
 
 The command shows what it would enter in `~/.claude/settings.json` and where it would link
-`speak.md`, and names a check value. It changes nothing. It writes only with
+`speak.md` (on Windows copy, see "On Windows"), and names a check value. It changes nothing. It
+writes only with
 `--apply <check value>` and the same options, and only if file and link are still as they were
 when shown; Claude Code writes the file itself in between. Before writing it puts a backup
 `settings.json.voicemill-<date>-<time>` next to it (permissions 600, the last five stay). If
@@ -266,7 +268,7 @@ the full path, the hook would not find `~/bin/player`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SPEAK_VOICE` | `marketing` | voice from `voices/`, calm conversational tone |
+| `SPEAK_VOICE` | `colleague` | voice from `voices/`, matter-of-fact conversational tone |
 | `SPEAK_VOICES` | empty | voice per project, pairs `project=voice`, see below |
 | `SPEAK_ANNOUNCE` | empty | `0`: no "From <Project>." when the speaking session changes |
 | `SPEAK_TEMPO` | `1.1` | speaking tempo, 0.5 to 2.0 |
@@ -279,8 +281,8 @@ the full path, the hook would not find `~/bin/player`.
 
 **Voice per project:** `SPEAK_VOICES='voicemill=lecturer notes=narrator'` lets every named
 project speak with its voice, all others with `SPEAK_VOICE`. Project is the directory name that
-the announcement also names (last part of `CLAUDE_PROJECT_DIR`), in upper or lower case. Four
-voices come with the repo, `devotional`, `lecturer`, `narrator` and `marketing`; your own go
+the announcement also names (last part of `CLAUDE_PROJECT_DIR`), in upper or lower case. Five
+voices come with the repo, `colleague`, `devotional`, `lecturer`, `narrator` and `marketing`; your own go
 into `voices/`. The announcement "From <Project>." stays unless `SPEAK_ANNOUNCE=0` turns it off.
 `check` reports a part without `=` or a voice that does not exist in `voices/` as an error; the
 hook then speaks with `SPEAK_VOICE` instead of staying silent. In remote mode neither of the two
@@ -311,22 +313,28 @@ has to catch more.
 
 ## On a device without MLX (remote mode)
 
-On Linux or on a Mac without Apple Silicon a Mac in the network computes, and the device you
-work on plays the sound itself. The way runs over ssh, no open port is needed.
+On a device that does not compute itself (Linux without an NVIDIA card, an Intel Mac), another
+computer in the network computes: a Mac with Apple Silicon or a Linux computer with an NVIDIA
+card. The device you work on plays the sound itself. The way runs over ssh, no open port is
+needed.
 
 ```
-this device: stop hook ──ssh──► Mac: speak.sh --deliver ──► speech service
+this device: stop hook ──ssh──► computer: speak.sh --deliver ──► speech service
              player    ◄── sound sentence by sentence, 16-bit PCM, 24 kHz mono (48 KB/s)
 ```
 
-**Requirements on the Mac:** this repo with `./setup.sh`, login with an ssh key without a
+**Requirements on the computer:** this repo with `./setup.sh`, login with an ssh key without a
 prompt (the hooks use `BatchMode=yes`). Whether MLX gets the GPU in an ssh session:
 
 ```bash
-ssh <MAC> '<REPO>/.venv/bin/python -c "import mlx.core as mx; print(mx.default_device())"'
+ssh <COMPUTER> '<REPO>/.venv/bin/python -c "import mlx.core as mx; print(mx.default_device())"'
 ```
 
-`Device(gpu, 0)` is expected.
+`Device(gpu, 0)` is expected. On Linux the service keeps the model on the card (measured on
+Stimmwerk: 3.8 GB at rest, up to about 7 GB while computing), 20 minutes beyond the last job. If
+the card computes other things too, `SPEECH_SERVICE_IDLE` sets a shorter time. The first sentence
+after the setup takes over a minute there, because MLX compiles its kernels once
+(`~/.cache/voicemill/mlx-ptx`); after that as on the Mac.
 
 **On this device:**
 
@@ -337,8 +345,8 @@ ssh <MAC> '<REPO>/.venv/bin/python -c "import mlx.core as mx; print(mx.default_d
    `SPEAK_PLAYER`, which plays 16-bit PCM with 24 kHz mono from stdin. `ffplay` needs FFmpeg 5.1
    or newer (option `-ch_layout`) and under macOS drops the first seconds of a stream that
    arrives only bit by bit; therefore `ffmpeg` first there. Checked in Stimmwerk are `paplay`
-   under Linux and `ffmpeg` 9.1 under macOS; `pw-play` and `aplay` are unchecked (as of
-   2026-11-27). If `ffmpeg` and `ffplay` are missing on a Mac, the Python of the core plays via
+   under Linux, `ffmpeg` 9.1 under macOS and `ffplay` 9.0.2 under Windows; `pw-play` and `aplay`
+   are unchecked (as of 2026-11-30). If `ffmpeg` and `ffplay` are missing on a Mac, the Python of the core plays via
    sounddevice, in the clone from `.venv`; checked in Stimmwerk on 2026-11-29 directly on the
    Mac. On a device from `SPEAK_DEVICES` the player takes the Python of the Mac app if it lies
    there under `/Applications`; this way over ssh is unchecked.
@@ -346,18 +354,20 @@ ssh <MAC> '<REPO>/.venv/bin/python -c "import mlx.core as mx; print(mx.default_d
    in front:
 
    ```json
-   "command": "SPEAK_REMOTE=<MAC> python3 <REPO>/integrations/claude-code/claude_speak.py stop"
+   "command": "SPEAK_REMOTE=<COMPUTER> python3 <REPO>/integrations/claude-code/claude_speak.py stop"
    ```
 
-   Likewise for `prompt`. If the repo lies on the Mac in another place than under the same path
-   in `~`, `SPEAK_REMOTE_REPO` names it.
-4. Optionally in `~/.ssh/config` for the Mac `ControlMaster auto`, `ControlPath` and
+   Likewise for `prompt`. If the repo lies on the computer in another place than under the same
+   path in `~`, `SPEAK_REMOTE_REPO` names it. If this device has a `.venv` of its own and is to
+   compute remotely anyway, `/speak file` computes here itself; whoever moves entirely to the
+   other computer had better remove the `.venv` or the prefix then.
+4. Optionally in `~/.ssh/config` for the computer `ControlMaster auto`, `ControlPath` and
    `ControlPersist 10m`: every call then uses the open connection and saves the setup.
 
 | Variable | Meaning |
 |---|---|
-| `SPEAK_REMOTE` | ssh target of the Mac, such as a host from `~/.ssh/config`; without it this device computes itself |
-| `SPEAK_REMOTE_REPO` | location of the repo on the Mac (default: the same path under `~` as here) |
+| `SPEAK_REMOTE` | ssh target of the computer, such as a host from `~/.ssh/config`; without it this device computes itself |
+| `SPEAK_REMOTE_REPO` | location of the repo on the computer (default: the same path under `~` as here) |
 | `SPEAK_PLAYER` | own player command, such as `aplay -q -t raw -f S16_LE -r 24000 -c 1` |
 
 **How it behaves:** The stop hook hands the playback to a background process and returns at
@@ -371,6 +381,55 @@ Errors of the playback are in `playback.log` in the same folder, every line with
 plus job, start and end of every playback. The Mac must be awake and reachable; if it is not,
 it stays silent, and the session goes on.
 
+### On Windows
+
+Windows does not compute itself, but plays in remote mode as above: a Mac with Apple Silicon or
+a Linux computer with an NVIDIA card computes, `ffplay` plays here. The hook entries are the same
+shell commands as on Mac and Linux and need Git Bash.
+
+1. Install Python, FFmpeg and Git (Git brings Git Bash along, which Claude Code needs on Windows
+   anyway):
+
+   ```
+   winget install Python.Python.3.12 Gyan.FFmpeg Git.Git
+   ```
+
+   Then open a new terminal. Start the script with `py -3`, not with `python`: without further
+   settings `python` on Windows is only a placeholder that opens the Microsoft Store.
+2. Clone this repo. For the computer create an ssh key and an entry in
+   `%USERPROFILE%\.ssh\config`; `ssh <COMPUTER> true` must run through without a prompt.
+3. In Git Bash in the repo folder set, register and check. Put the path there in single quotes,
+   otherwise Git Bash turns `~` into the folder here:
+
+   ```bash
+   py -3 integrations/claude-code/claude_speak.py set SPEAK_REMOTE=<COMPUTER>
+   py -3 integrations/claude-code/claude_speak.py set SPEAK_REMOTE_REPO='~/<REPO THERE>'
+   py -3 integrations/claude-code/claude_speak.py register    # shows the plan and the check value
+   py -3 integrations/claude-code/claude_speak.py register --apply <CHECK_VALUE>
+   py -3 integrations/claude-code/claude_speak.py check
+   ```
+
+What is different on Windows:
+
+- **`/speak` is a copy**, not a link: only an administrator or developer mode may create a
+  symlink on Windows. After an update of the repo run `register` once more; `check` reports an
+  older copy.
+- **No "Replay".** `key-stop` and `key-mute` work, stop word and mute switch as well.
+- **Windows is no device for others.** `here` may stand in `SPEAK_DEVICES` (the idle time comes
+  from Windows itself), but a Mac or Linux computer cannot play here over ssh.
+- **`/speak file`** fetches the sound over ssh and stores the file under
+  `%USERPROFILE%\.cache\voicemill\files\`.
+- Settings and state lie as on Linux under `%USERPROFILE%\.config\voicemill\` and
+  `%USERPROFILE%\.cache\voicemill\`.
+
+Tested on Stimmwerk on 2026-11-30 on Windows 11 (build 26300) with Python 3.12.10, FFmpeg 9.0.2
+from winget and the ssh of Windows (OpenSSH 9.5p2), computed on a Mac mini M4 Pro: setup,
+`check`, `/speak file`, the stop word for the own and a foreign session, `key-stop`, `/speak mute`
+and `unmute`, the device choice with `here` and with a Mac as a device, each called via Git
+Bash. Claude Code 2.1.322 starts the hooks there with `C:\Program Files\Git\bin\bash.exe`. In a
+real session with `/speak` the answer sounded, via Remote Desktop with the sound on the Mac; a
+local speaker is unchecked. voicemill itself has not been tested on Windows.
+
 ## Sound on the device you are working on right now
 
 If Claude Code runs on a server or another Mac and you work from a laptop (terminal via ssh,
@@ -382,8 +441,8 @@ devices that may play it, as ssh targets; `here` stands for the device Claude Co
 ```
 
 Before every answer the hook asks the devices in parallel how long the last input at keyboard
-or mouse is ago (macOS: `ioreg`, Linux with GNOME: Mutter IdleMonitor via D-Bus), and plays on
-the one used last. If all are unused for longer than `SPEAK_IDLE` seconds (default 1800), the
+or mouse is ago (macOS: `ioreg`, Linux with GNOME: Mutter IdleMonitor via D-Bus, Windows only
+for `here`: GetLastInputInfo), and plays on the one used last. If all are unused for longer than `SPEAK_IDLE` seconds (default 1800), the
 answer stays silent: then someone works elsewhere, say on the phone, and no computer should
 speak into an empty room. A sleeping device does not answer and delays the answer by at most
 six seconds.
@@ -392,6 +451,7 @@ six seconds.
 |---|---|
 | Claude Code on the Mac with MLX, sound also on a laptop | `SPEAK_DEVICES='here laptop'` |
 | Claude Code on a server without sound, a Mac computes | `SPEAK_REMOTE=<MAC>` and `SPEAK_DEVICES='laptop <MAC>'` |
+| Claude Code on a Linux server with an NVIDIA card and without sound, it computes itself | `SPEAK_DEVICES='laptop <MAC>'` without `here` and without `SPEAK_REMOTE`; the Mac does not have to compute then |
 
 On the chosen device `paplay` plays, under macOS `ffmpeg` from Homebrew via AudioToolbox
 (otherwise `ffplay`), called over ssh; a clone of the repo is needed there only for the
@@ -462,21 +522,23 @@ The hook does not reach a phone, it has no ssh. Some interfaces, however, play a
 embedded in the answer; T3 Code shows a Markdown embed on its own line as a player, on the iPhone
 since version 2.2.0 (2026-10-28), started by tapping. `/speak file` switches to that: before every
 answer Claude calls `speak.sh --file`, which stores the spoken version as MP3 under
-`~/Library/Caches/voicemill/files/` (on a device without MLX see below) and prints the path,
+`~/Library/Caches/voicemill/files/` (on Linux `~/.cache/voicemill/files/`; on a device without
+MLX see below) and prints the path,
 and embeds the file at the end of the answer. There is no speech marker in this mode, the stop
 hook stays silent, even if a marker is there after all. The mode survives compaction (file per
 session, above under "Setup"). The next call deletes MP3 files older than seven days; older
 answers then show no player anymore.
 
-On a Mac with Apple Silicon the speech service computes where Claude Code runs. In a sandbox
+On a Mac with Apple Silicon or on Linux with an NVIDIA card the speech service computes where
+Claude Code runs. In a sandbox
 `speak.sh` needs an exception, because Metal is missing there; the fixed storage folder makes
 sure that the call with the exception writes nowhere else. Measured in Stimmwerk on 2026-11-27:
 about three seconds for two sentences with the model loaded.
 
-**Without MLX**, say on a Linux server: if the environment (`.venv`) is missing, `speak.sh --file`
-hands over to `claude_speak.py file`. This way the call in `speak.md` stays the same on every
-device. `file` fetches the sound as remote mode does, with `speak.sh --deliver` over ssh from
-the Mac in `SPEAK_REMOTE`, and stores it here: as MP3 if `ffmpeg` is there, otherwise as WAV
+**Without MLX**, say on a Linux server without an NVIDIA card: if the environment (`.venv`) is
+missing, `speak.sh --file` hands over to `claude_speak.py file`. This way the call in `speak.md`
+stays the same on every device. `file` fetches the sound as remote mode does, with
+`speak.sh --deliver` over ssh from the computer in `SPEAK_REMOTE`, and stores it here: as MP3 if `ffmpeg` is there, otherwise as WAV
 (24 kHz, mono, 16 bit). T3 Code on the phone plays the WAV as well (checked in Stimmwerk on
 2026-11-28). Stored under `${XDG_CACHE_HOME:-~/.cache}/voicemill/files/`, on macOS as with the
 service, with the same limit of seven days. Voice, tempo and gain come from the options,
@@ -491,9 +553,9 @@ the call needs an exception like `speak.sh` on the Mac.
 
 | Message | Meaning |
 |---|---|
-| `No Mac to compute: SPEAK_REMOTE is missing …` | No Mac is set on this device; on a Mac the environment is missing instead (`./setup.sh`) |
-| `No sound from the Mac <target>: <last line of ssh>` | ssh failed, or the service on the Mac reported an error, say "Service not reachable" |
-| `The Mac <target> delivered no complete sound after <n> s` | deadline exceeded, the same as for playback |
+| `No computer to compute: SPEAK_REMOTE is missing …` | No computing computer is set on this device; on a device that can compute itself the environment is missing instead (`./setup.sh`) |
+| `No sound from <target>: <last line of ssh>` | ssh failed, or the service there reported an error, say "Service not reachable" |
+| `<target> delivered no complete sound after <n> s` | deadline exceeded, the same as for playback |
 
 ## Checking the setup
 
@@ -509,6 +571,7 @@ under `env`, over that those before the command of the stop hook. Per line it re
 | Area | Content |
 |---|---|
 | `Hooks` | which events call this script, Stop and UserPromptSubmit are required; plus variables that differ between the hooks (see below), hooks whose Python or script does not exist, several registered installations, duplicate entries and hooks of Stimmwerk next to it (then every answer would speak twice) |
+| `Command` | only on Windows and only as an error: `/speak` is an older copy, `register` renews it |
 | `Variable` | the settings the stop hook runs with |
 | `Version` | state of this clone (`git describe`), in the Mac app from the file `VERSION` |
 | `Compute` | with `SPEAK_REMOTE`: whether ssh answers, state of the clone there and state of the service; otherwise the service here. `off` is not an error, the first job starts it |
@@ -541,6 +604,8 @@ symlink, the command writes its target.
 | A bot or a scheduled run speaks, or its answers end with `<!-- speak: … -->` | The service loads the user's settings, and the SessionStart hook turns the mode on | `SPEAK_OFF=1` in the environment of the service, such as `Environment=` in its systemd unit; then restart the service |
 | No sound, `./speak.sh --status` reports `"state": "off"` | Hooks missing or not taking effect | check the hook entries; log `~/Library/Logs/voicemill/speech_service.log` |
 | `Model cannot be loaded: … No Metal device available` | The service was started from a sandbox | `./speak.sh --quit` in the terminal; the hook takes over the next start |
+| `Model cannot be loaded: … no CUDA-capable device is detected` (Linux) | Card not visible, say in a sandbox, in a container without a graphics card or with an empty `CUDA_VISIBLE_DEVICES` | check `nvidia-smi` in the same context, start the service in the terminal |
+| `… out of memory` (Linux) | The graphics card is full, say because `narrate.sh` and the service compute at the same time | `./speak.sh --quit`, then again |
 | No sound although the service runs | The answer carries no speech marker | call `/speak` again |
 | Output breaks off in the middle of a sentence | stop word, or `SPEAK_INTERRUPT=1` and a new input or the report of a background agent in the same session | intended with the stop word; otherwise remove `SPEAK_INTERRUPT` |
 | The voice lags behind the text | several inputs in a short time, the answers are queued | "Shh" empties the queue of the session |

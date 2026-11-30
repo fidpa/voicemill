@@ -22,7 +22,7 @@ Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this
     python3 integrations/claude-code/claude_speak.py key-stop  end what is playing here
     python3 integrations/claude-code/claude_speak.py replay    the last answer here once more
     python3 integrations/claude-code/claude_speak.py key-mute  mute or unmute all devices
-    python3 integrations/claude-code/claude_speak.py file TEXT file without MLX, sound from the Mac
+    python3 integrations/claude-code/claude_speak.py file TEXT file without .venv, sound over ssh
 
 What the hooks do, when they stay silent and how remote mode and device choice work
 together is in README.md next to this file; here only what is needed to read the code:
@@ -63,11 +63,14 @@ together is in README.md next to this file; here only what is needed to read the
   player.lock on this device, on the devices of the device choice and on the Mac that
   computes. Where it lies, nothing plays (LOCK_PY, REMOTE_PLAYER, play, speak_out, plus
   the service itself, speech_service.py); the mode of the sessions stays as it was.
+- On Windows (WINDOWS) only remote mode, without LOCK_PY: the background process locks with
+  msvcrt, names itself in _playing_path, and a stop ends it with taskkill. ssh runs there
+  over named pipes (_popen), the command is a copy instead of a link (link_state).
 
 Settings via environment variables or per device in ~/.config/voicemill/speak.conf
 (XDG_CONFIG_HOME, one line NAME=VALUE per variable, except SPEAK_OFF); the environment
 comes before the file (config_apply):
-    SPEAK_VOICE      voice from voices/ (default: marketing, a calm conversational tone)
+    SPEAK_VOICE      voice from voices/ (default: colleague, a matter-of-fact conversational tone)
     SPEAK_VOICES     a voice per project, pairs project=voice separated by spaces
                      ("voicemill=lecturer notes=narrator"); project is the directory name as
                      in the announcement, without a pair SPEAK_VOICE applies (project_voice)
@@ -82,8 +85,8 @@ comes before the file (config_apply):
                      (bots, scheduled runs) and load the user's settings while doing so.
                      No mode from the start, no sound, no stop word; the input goes
                      to Claude unchanged
-    SPEAK_REMOTE       ssh target of a Mac that computes (speak.sh --deliver); the sound
-                       plays here
+    SPEAK_REMOTE       ssh target of the computer that computes (speak.sh --deliver): a Mac
+                       with Apple Silicon or Linux with an NVIDIA card; the sound plays here
     SPEAK_REMOTE_REPO  location of this repo there (default: the same path under ~ as here)
     SPEAK_PLAYER       player command that plays 16-bit PCM (24 kHz, mono) from stdin
                        (default: the first one from PLAYER)
@@ -94,6 +97,8 @@ comes before the file (config_apply):
                        silent (default: 1800)
     SPEECH_SERVICE_IDLE  seconds without a job after which the speech service on this device
                        ends (default: 1200, at least 60); the service reads it itself
+    SPEAK_OUTPUT       output device of the speech service on this device, name or number as
+                       in sounddevice (default: the default device); the service reads it itself
 
 Hooks run outside a Bash sandbox; only there are Metal and audio available.
 Errors go to stderr and never abort the session (exit 0). Standard library only.
@@ -104,8 +109,8 @@ Errors go to stderr and never abort the session (exit 0). Standard library only.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -121,10 +126,20 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+# On Windows this device never computes itself: it only plays what another computer delivers
+# over ssh (SPEAK_REMOTE). The hook entries are commands for Git Bash, Python from python.org
+WINDOWS = sys.platform == "win32"
+if WINDOWS:
+    import msvcrt
+else:
+    import fcntl
+
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve()
-# Socket of the speech service, as DEFAULT_SOCKET in speech_service.py (for the prestart)
-SERVICE_SOCKET = Path.home() / "Library" / "Caches" / "voicemill" / "speech_service.sock"
+# Socket of the speech service, as DEFAULT_SOCKET in speech_service.py (for the prestart); on
+# Linux not under XDG_RUNTIME_DIR, reason there
+SERVICE_SOCKET = (Path.home() / "Library" / "Caches" if sys.platform == "darwin"
+                  else Path.home() / ".cache") / "voicemill" / "speech_service.sock"
 # SessionStart: the section of speak.md that /speak without an argument loads, without the
 # confirmation; this way speak.md stays the only source of the rules
 COMMAND = Path(__file__).resolve().parent / "speak.md"
@@ -180,7 +195,7 @@ LOG_TIME = "%Y-%m-%d %H:%M:%S"
 # these hooks reads it there everywhere, and Claude then often adopts it (measured in the
 # opposite direction on 2026-11-29: 20 of 52).
 MARKER = re.compile(r"<!--\s*(?:speak|sprechen)\s*:(.*?)-->", re.DOTALL | re.IGNORECASE)
-VOICE = "marketing"
+VOICE = "colleague"
 TEMPO = "1.1"
 LOUDER = "8"
 TIMEOUT = 30  # seconds; speak.sh returns after accepting the job
@@ -231,6 +246,9 @@ SD_PLAYER_PY = (
     "        stream.write(part[:whole])\n")
 # Python of the app at its default location, for a device that plays over ssh
 APP_PYTHON = "/Applications/voicemill.app/Contents/Resources/python/bin/python3"
+NO_COMPUTER_WINDOWS = ("On Windows voicemill does not compute itself: set SPEAK_REMOTE to a "
+                       "Mac with Apple Silicon or Linux with an NVIDIA card "
+                       "(integrations/claude-code/README.md, \"Windows\")")
 # Device choice: "here" is this device, everything else an ssh target
 HERE = "here"
 IDLE_MAX = 1800
@@ -244,6 +262,16 @@ IDLE = (
     "gdbus call --session --dest org.gnome.Mutter.IdleMonitor "
     "--object-path /org/gnome/Mutter/IdleMonitor/Core "
     "--method org.gnome.Mutter.IdleMonitor.GetIdletime | awk '{print int($2/1000)}'; fi")
+# The same on Windows, only for this device: milliseconds since the last input from
+# GetLastInputInfo. Both counters wrap after 49 days, the mask keeps the difference right
+IDLE_WIN_PY = (
+    "import ctypes\n"
+    "class Info(ctypes.Structure):\n"
+    "    _fields_ = [('size', ctypes.c_uint), ('moment', ctypes.c_uint)]\n"
+    "info = Info(ctypes.sizeof(Info), 0)\n"
+    "ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))\n"
+    "now = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF\n"
+    "print(((now - info.moment) & 0xFFFFFFFF) // 1000)\n")
 # Player on another device; over ssh Homebrew is missing from PATH
 REMOTE_BIN = ":/opt/homebrew/bin:/usr/local/bin"
 REMOTE_PATH = f'PATH="$PATH{REMOTE_BIN}"; '
@@ -416,7 +444,8 @@ HOOKS_REQUIRED = ("Stop", "UserPromptSubmit")
 CONFIG_NAMES = ("SPEAK_VOICE", "SPEAK_VOICES", "SPEAK_ANNOUNCE", "SPEAK_TEMPO",
                 "SPEAK_LOUDER", "SPEAK_INTERRUPT",
                 "SPEAK_REMOTE", "SPEAK_REMOTE_REPO", "SPEAK_PLAYER",
-                "SPEAK_DEVICES", "SPEAK_IDLE", "SPEECH_SERVICE_IDLE")
+                "SPEAK_DEVICES", "SPEAK_IDLE", "SPEECH_SERVICE_IDLE",
+                "SPEAK_OUTPUT")
 # Applies to the speech service, not to the hooks: it reads the file itself (speech_service.py,
 # idle_default); the name stands here only so that config_read accepts the line
 IDLE_SERVICE = "SPEECH_SERVICE_IDLE"
@@ -647,7 +676,8 @@ def in_bundle(dir: Path) -> bool:
 
 def core_python() -> Path | None:
     """Python with which speak.sh starts the service: .venv in the clone, in the bundle the
-    Python next to the core. None if no service can run on this device (say Linux)."""
+    Python next to the core. None if no service can run on this device (no .venv, say
+    Linux without an NVIDIA card in remote mode)."""
     dir = speak_sh().parent
     venv = dir / ".venv" / "bin" / "python"
     if venv.exists():
@@ -672,6 +702,9 @@ def bundle_shield() -> None:
 
 def invoke(args: list[str], text: str | None = None) -> int:
     script = speak_sh()
+    if WINDOWS:
+        log.error(NO_COMPUTER_WINDOWS)
+        return 1
     if not script.is_file():
         log.error("speak.sh missing: %s", script)
         return 1
@@ -705,10 +738,11 @@ def _remote_path(name: str) -> str:
 
 
 def _repo_under_home() -> str:
+    # as_posix: on Windows the path separates with \, the computer there is a Mac or Linux
     try:
-        return "~/" + str(REPO.relative_to(Path.home()))
+        return "~/" + REPO.relative_to(Path.home()).as_posix()
     except ValueError:
-        return str(REPO)
+        return REPO.as_posix()
 
 
 def player_command() -> list[str] | None:
@@ -738,7 +772,9 @@ def devices() -> list[str]:
 
 
 def _idle_command(device: str) -> list[str]:
-    return ["/bin/sh", "-c", IDLE] if device == HERE else ["ssh", *SSH_OPTIONS, device, IDLE]
+    if device != HERE:
+        return ["ssh", *SSH_OPTIONS, device, IDLE]
+    return [sys.executable, "-c", IDLE_WIN_PY] if WINDOWS else ["/bin/sh", "-c", IDLE]
 
 
 def choose_device(candidates: list[str]) -> str | None:
@@ -748,8 +784,8 @@ def choose_device(candidates: list[str]) -> str | None:
     runs = {}
     for device in candidates:
         try:
-            runs[device] = subprocess.Popen(_idle_command(device), stdin=subprocess.DEVNULL,
-                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            runs[device] = _popen(_idle_command(device), stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError as e:
             log.error("Idle time of %s cannot be queried: %s", device, e)
     values: dict[str, int] = {}
@@ -786,6 +822,132 @@ def player_lock() -> Path:
     return Path.home() / ".cache" / "voicemill" / "player.lock"
 
 
+_PIPES = itertools.count()
+
+
+def _pipe(to_child: bool):
+    """Windows only: named pipe whose end at the child is open with FILE_FLAG_OVERLAPPED. Returns
+    the own end as a file and the child's end as a file descriptor. FIRST_PIPE_INSTANCE and
+    a single instance: no other process can connect in between."""
+    import _winapi
+    name = rf"\\.\pipe\voicemill-{os.getpid()}-{next(_PIPES)}"
+    # PIPE_ACCESS_OUTBOUND and FILE_FLAG_FIRST_PIPE_INSTANCE are missing in _winapi
+    direction = 0x2 if to_child else _winapi.PIPE_ACCESS_INBOUND
+    own = _winapi.CreateNamedPipe(name, direction | 0x00080000, 0, 1, 65536, 65536, 0,
+                                  _winapi.NULL)
+    try:
+        child = _winapi.CreateFile(name, _winapi.GENERIC_READ if to_child else _winapi.GENERIC_WRITE,
+                                   0, _winapi.NULL, _winapi.OPEN_EXISTING,
+                                   _winapi.FILE_FLAG_OVERLAPPED, _winapi.NULL)
+    except OSError:
+        _winapi.CloseHandle(own)
+        raise
+    file = os.fdopen(msvcrt.open_osfhandle(own, os.O_WRONLY if to_child else os.O_RDONLY),
+                     "wb" if to_child else "rb")
+    return file, msvcrt.open_osfhandle(child, os.O_RDONLY if to_child else os.O_WRONLY)
+
+
+def _popen(command: list[str], **options) -> subprocess.Popen:
+    """subprocess.Popen, bytes only. On Windows ssh gets named pipes instead of anonymous pipes:
+    the ssh of Windows (OpenSSH 9.5) reads nothing from an anonymous pipe and does not end at
+    it, not in Git Bash either. At a pipe with FILE_FLAG_OVERLAPPED, as sshd creates it, it
+    ends after a tenth of a second (measured on Stimmwerk on 2026-11-30); NUL works as is."""
+    if not (WINDOWS and command and Path(command[0]).stem.lower() == "ssh"):
+        return subprocess.Popen(command, **options)
+    own: dict = {}
+    foreign: list[int] = []
+    try:
+        for name in ("stdin", "stdout", "stderr"):
+            if options.get(name) == subprocess.PIPE:
+                own[name], options[name] = _pipe(name == "stdin")
+                foreign.append(options[name])
+        process = subprocess.Popen(command, **options)
+    except BaseException:
+        for file in own.values():
+            file.close()
+        raise
+    finally:
+        for fd in foreign:
+            os.close(fd)
+    for name, file in own.items():
+        setattr(process, name, file)
+    return process
+
+
+def _execute(command: list[str], payload: bytes | None,
+             deadline: float) -> subprocess.CompletedProcess:
+    """Like subprocess.run with capture_output, via _popen; TimeoutExpired after the deadline."""
+    process = _popen(command, stdin=subprocess.DEVNULL if payload is None else subprocess.PIPE,
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with process:
+        try:
+            out, error = process.communicate(payload, timeout=deadline)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, out, error)
+
+
+def _playing_path() -> Path:
+    """Windows only: PID of the background process that is playing here right now. A holder
+    with player.lock does not exist there (LOCK_PY needs fcntl and signals); the stop word
+    without own output, the keyboard shortcut and the mute switch find the player via this
+    file."""
+    return state_dir() / "playing"
+
+
+def _lock(file) -> None:
+    """Exclusive lock on an open file; waits until it is free. msvcrt locks the first byte,
+    and its LK_LOCK would give up after ten seconds, hence in rounds."""
+    if not WINDOWS:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError:
+            time.sleep(0.2)
+
+
+def _background() -> dict:
+    """Popen options for a process that outlives the hook and can be ended with its children.
+    On Windows without a console window: otherwise one would flash at every answer, also for
+    ssh and ffplay, which inherit the hidden console."""
+    if WINDOWS:
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP
+                | subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
+def _group_end(pid: int) -> None:
+    """End a process with its children (ssh, player). On Windows there is no process group
+    for signals; taskkill /T ends the tree."""
+    if not WINDOWS:
+        os.killpg(pid, signal.SIGTERM)
+        return
+    try:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=STOP_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.error("taskkill for %d failed: %s", pid, e)
+
+
+def _playing_end() -> None:
+    """Windows only: end what is playing here right now (_playing_path). Waiting ones stay."""
+    try:
+        pid, start_time = _playing_path().read_text(encoding="utf-8").split()[:2]
+        if _is_ours(int(pid), start_time):
+            _group_end(int(pid))
+            # taskkill leaves the process no finally; its marker would stay otherwise
+            for marker in state_dir().glob(f"running-*-{pid}"):
+                marker.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        return
+    _playing_path().unlink(missing_ok=True)
+
+
 def _ident(source: str) -> str:
     return hashlib.sha256(source.encode()).hexdigest()[:16] if source else "none"
 
@@ -798,7 +960,7 @@ def playback_start(args: list[str], text: str, source: str) -> None:
     with open(dir / "playback.log", "a", encoding="utf-8") as log_file:
         child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "play"],
                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                 stderr=log_file, start_new_session=True)
+                                 stderr=log_file, **_background())
     child.stdin.write(json.dumps({"args": args, "text": text, "source": source}).encode())
     child.stdin.close()
 
@@ -811,7 +973,10 @@ def play(job: dict) -> int:
     dir = state_dir()
     dir.mkdir(parents=True, exist_ok=True)
     marker = dir / f"running-{_ident(job.get('source', ''))}-{os.getpid()}"
-    marker.touch()
+    if WINDOWS:
+        marker.write_text(_me(), encoding="utf-8")
+    else:
+        marker.touch()
     begin = time.monotonic()
     log.info("Job: %d characters", len(job.get("text", "")))
     try:
@@ -838,22 +1003,31 @@ def play(job: dict) -> int:
                       "SPEAK_PLAYER)")
             return 1
         name = player[0]
-        if device in (None, HERE):
+        if device in (None, HERE) and not WINDOWS:
             # The same lock as REMOTE_PLAYER: if another computer plays over ssh on this
-            # device, both stay in line, and a stop word hits the holder here
+            # device, both stay in line, and a stop word hits the holder here.
+            # Not on Windows: no computer plays there over ssh, REMOTE_PLAYER is sh
             player = [sys.executable, "-c", LOCK_PY, str(player_lock()), *player]
         with open(dir / "playback.lock", "w") as lock:
             # Two sessions on this device: the Mac delivers faster than the player plays,
             # and both answers would otherwise sound over each other
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            _lock(lock)
+            if WINDOWS:
+                _playing_path().write_text(_me(), encoding="utf-8")
             log.info("Playback on %s, computed on %s", device or HERE, target or HERE)
-            ssh = subprocess.Popen(compute_command([*job["args"], "--deliver", "-"]),
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE)
-            player_proc = subprocess.Popen(player, stdin=ssh.stdout, stderr=subprocess.PIPE)
-            ssh.stdout.close()  # only the player reads; if it ends, ssh gets SIGPIPE
-            workers = [_forward(ssh.stderr, f"Compute on {target or HERE}"),
-                       _forward(player_proc.stderr, f"Player on {device or HERE}")]
+            ssh = _popen(compute_command([*job["args"], "--deliver", "-"]),
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            workers = []
+            if WINDOWS and player[0] == "ssh":
+                # The ssh to the device needs a named pipe itself on Windows (_popen); the
+                # end of ssh.stdout here is none. A worker passes the sound on
+                player_proc = _popen(player, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+                workers.append(_pass_through(ssh.stdout, player_proc.stdin))
+            else:
+                player_proc = subprocess.Popen(player, stdin=ssh.stdout, stderr=subprocess.PIPE)
+                ssh.stdout.close()  # only the player reads; if it ends, ssh gets SIGPIPE
+            workers += [_forward(ssh.stderr, f"Compute on {target or HERE}"),
+                        _forward(player_proc.stderr, f"Player on {device or HERE}")]
             try:
                 try:
                     ssh.stdin.write(job["text"].encode())
@@ -887,6 +1061,12 @@ def play(job: dict) -> int:
                     worker.join(timeout=2)
     finally:
         marker.unlink(missing_ok=True)
+        if WINDOWS:
+            try:
+                if _playing_path().read_text(encoding="utf-8") == _me():
+                    _playing_path().unlink()
+            except OSError:
+                pass
     return 0
 
 
@@ -899,6 +1079,26 @@ def _forward(stream, name: str) -> threading.Thread:
                 if text:
                     log.warning("%s: %s", name, text)
     worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    return worker
+
+
+def _pass_through(source, target) -> threading.Thread:
+    """Bytes from source to target until one side ends; closes both."""
+    def pass_on() -> None:
+        try:
+            while block := source.read1(65536):
+                target.write(block)
+                target.flush()
+        except OSError:
+            pass  # the player ended early
+        finally:
+            for file in (source, target):
+                try:
+                    file.close()
+                except OSError:
+                    pass
+    worker = threading.Thread(target=pass_on, daemon=True)
     worker.start()
     return worker
 
@@ -929,17 +1129,47 @@ def playback_stop(source: str) -> int:
     for marker in markers:
         try:
             pid = int(marker.name.rsplit("-", 1)[1])
-            if _is_ours(pid):
-                os.killpg(pid, signal.SIGTERM)
-        except (ValueError, ProcessLookupError, PermissionError):
+            # On Windows the marker also names the start time (_me)
+            start_time = marker.read_text(encoding="utf-8").split()[1:2] if WINDOWS else []
+            if _is_ours(pid, *start_time):
+                _group_end(pid)
+        except (ValueError, OSError):
             pass
         marker.unlink(missing_ok=True)
     return len(markers)
 
 
-def _is_ours(pid: int) -> bool:
+def _start_time(pid: int) -> int | None:
+    """Windows only: start time of a process (FILETIME), None if it does not exist."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(wintypes.HANDLE(handle),
+                                      *(ctypes.byref(t) for t in times)):
+            return None
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+
+
+def _me() -> str:
+    """Windows only: content of marker and _playing_path, PID and start time of this process."""
+    return f"{os.getpid()} {_start_time(os.getpid())}\n"
+
+
+def _is_ours(pid: int, start_time: str = "") -> bool:
     """Protection against a reused PID after a crash: the process must still be this
-    script. Under Linux that is in /proc, otherwise (macOS) ps answers."""
+    script. Under Linux that is in /proc, under macOS ps answers. On Windows the marker
+    names the start time of the process (_me), and it must still have it."""
+    if WINDOWS:
+        return bool(start_time) and start_time == str(_start_time(pid))
     cmdline = Path(f"/proc/{pid}/cmdline")
     if cmdline.exists():
         try:
@@ -1002,7 +1232,9 @@ def stop_others(extra: list[tuple[str, list[str]]] | None = None,
     devices; end is the moment (time.monotonic) by which all must be done. Without here the
     lock on this device stays untouched."""
     commands = [(g, ["ssh", *SSH_OPTIONS, g, REMOTE_STOP]) for g in stop_devices() if g != HERE]
-    if here and player_lock().is_file():
+    if here and WINDOWS:
+        _playing_end()
+    elif here and player_lock().is_file():
         # Also without "here" in the device choice: another session or another computer
         # can play here
         commands.insert(0, (HERE, [sys.executable, "-c", STOP_PY, str(player_lock())]))
@@ -1056,8 +1288,7 @@ def output_stop(session: str, source: list[str], remote: str,
     if not own:
         return
     try:
-        subprocess.run(remote_command(remote, ["--stop", *source]),
-                       capture_output=True, timeout=STOP_TIMEOUT)
+        _execute(remote_command(remote, ["--stop", *source]), None, STOP_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as e:
         log.error("Stop on %s failed: %s", remote, e)
 
@@ -1071,6 +1302,9 @@ def key_stop() -> int:
     # jobs: this way --else-current hits only what the service plays itself. Without a
     # Python for the service (.venv in the clone, Python in the bundle of the app) none runs
     # here, say on a device that only plays
+    if WINDOWS:
+        _playing_end()
+        return 0
     hit = ""
     if core_python() is not None:
         hit = _stop_here(["--source", KEY_SOURCE, "--else-current"], STOP_TIMEOUT)
@@ -1089,9 +1323,13 @@ def key_stop() -> int:
 def replay() -> int:
     """Keyboard shortcut: the last answer this device played, once more, under the same
     lock. Returns at once; the player runs in a session of its own."""
+    if WINDOWS:
+        # The sound is recorded by the holder of player.lock (LOCK_PY), which does not exist there
+        log.error("Replay does not exist on Windows")
+        return 1
     sound = player_lock().with_name(LAST_PCM)
     # A Shortcuts app starts without Homebrew in PATH, like ssh (REMOTE_PATH)
-    os.environ["PATH"] = os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin"
+    os.environ["PATH"] = os.environ.get("PATH", "") + REMOTE_BIN
     player = player_command()
     if not sound.exists():
         log.error("No answer played on this device yet (%s missing)", sound)
@@ -1166,7 +1404,9 @@ def _file_store(pcm: bytes) -> Path:
         except OSError:
             pass  # a second call was faster; an old file does not hold up the new one
     target = dir / f"speak-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.mp3"
-    ffmpeg = shutil.which("ffmpeg", path=os.environ.get("PATH", "") + REMOTE_BIN)
+    # REMOTE_BIN separates with : and is meant for Homebrew; on Windows it would spoil the last entry
+    search_path = os.environ.get("PATH", "") + ("" if WINDOWS else REMOTE_BIN)
+    ffmpeg = shutil.which("ffmpeg", path=search_path)
     if ffmpeg:
         try:
             subprocess.run([ffmpeg, "-v", "error", "-f", "s16le", "-ar", "24000", "-ac", "1",
@@ -1187,7 +1427,7 @@ def _file_store(pcm: bytes) -> Path:
 
 
 def file_command(arguments: list[str]) -> int:
-    """For /speak file on a device without MLX: fetch the sound from the Mac in SPEAK_REMOTE
+    """For /speak file on a device without .venv: fetch the sound from the computer in SPEAK_REMOTE
     (speak.sh --deliver, as in remote mode), store it here as a file and print the path. Not a
     hook but a command that Claude reads: errors as one sentence on stderr, exit 1. speak.sh
     calls it with --file when there is no environment there."""
@@ -1209,17 +1449,18 @@ def file_command(arguments: list[str]) -> int:
         return 1
     target = os.environ.get("SPEAK_REMOTE", "")
     if not target:
-        log.error("No Mac to compute: SPEAK_REMOTE is missing in the environment, in %s and "
-                  "in %s; on a Mac with Apple Silicon run ./setup.sh first",
+        log.error("No computer to compute: SPEAK_REMOTE is missing in the environment, in %s "
+                  "and in %s; on a Mac with Apple Silicon or on Linux with an NVIDIA card run "
+                  "./setup.sh first",
                   config_path(), settings_path())
         return 1
     deadline = LIMIT_BASE + LIMIT_PER_CHAR * len(text)
     try:
-        run = subprocess.run(compute_command(["-v", args.voice, "-t", args.tempo,
-                                              "--louder", args.louder, "--deliver", "-"]),
-                             input=text.encode(), capture_output=True, timeout=deadline)
+        run = _execute(compute_command(["-v", args.voice, "-t", args.tempo,
+                                        "--louder", args.louder, "--deliver", "-"]),
+                       text.encode(), deadline)
     except subprocess.TimeoutExpired:
-        log.error("The Mac %s delivered no complete sound after %d s", target, deadline)
+        log.error("%s delivered no complete sound after %d s", target, deadline)
         return 1
     except OSError as e:
         log.error("ssh to the Mac %s cannot be started: %s", target, e)
@@ -1227,7 +1468,7 @@ def file_command(arguments: list[str]) -> int:
     error = run.stderr.decode("utf-8", "replace").strip().splitlines()
     if run.returncode != 0 or not run.stdout:
         reason = error[-1] if error else f"exit {run.returncode}, no sound"
-        log.error("No sound from the Mac %s: %s", target, reason)
+        log.error("No sound from %s: %s", target, reason)
         return 1
     try:
         path = _file_store(run.stdout)
@@ -1287,7 +1528,9 @@ def mute_set(mute: bool) -> str:
         if mute and target == remote:
             command += f"; {_remote_path('speak.sh')} --stop >/dev/null 2>&1; true"
         commands.append((target, ["ssh", *SSH_OPTIONS, target, command]))
-    if mute and player_lock().exists():
+    if mute and WINDOWS:
+        _playing_end()
+    elif mute and player_lock().exists():
         commands.append(("", [sys.executable, "-c", STOP_PY, str(player_lock())]))
     if mute and core_python() is not None:
         # Without a source --stop hits all jobs, also the waiting ones
@@ -1340,7 +1583,9 @@ def speak_out(payload: dict, text: str) -> None:
              "-t", os.environ.get("SPEAK_TEMPO", TEMPO),
              "--louder", os.environ.get("SPEAK_LOUDER", LOUDER), *source,
              *(["--announce", name] if name else [])]
-    if os.environ.get("SPEAK_REMOTE") or devices():
+    if WINDOWS and not os.environ.get("SPEAK_REMOTE"):
+        log.error(NO_COMPUTER_WINDOWS)
+    elif os.environ.get("SPEAK_REMOTE") or devices():
         try:
             playback_start(speak, text, session)
         except OSError as e:
@@ -1614,14 +1859,17 @@ def _mismatches(environment: dict[str, str], prefixes: dict[str, dict[str, str]]
 def _run(command: list[str], deadline: float) -> tuple[int, str, str]:
     """Command with a deadline; returns exit code (124 on timeout), stdout, last stderr line."""
     try:
-        run = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                             timeout=deadline)
+        run = _execute(command, None, deadline)
     except subprocess.TimeoutExpired:
         return 124, "", f"no answer after {deadline:g} s"
     except OSError as e:
         return 127, "", str(e)
-    error = run.stderr.strip().splitlines()
-    return run.returncode, run.stdout, error[-1] if error else ""
+    # UTF-8 explicitly: on Windows the default would be cp1252, and non-ASCII characters in
+    # messages from the Mac would arrive garbled. Line endings as with text=True
+    out, error = (t.decode("utf-8", "replace").replace("\r\n", "\n")
+                  for t in (run.stdout, run.stderr))
+    lines = error.strip().splitlines()
+    return run.returncode, out, lines[-1] if lines else ""
 
 
 def _version_here() -> str:
@@ -1714,7 +1962,7 @@ def check(as_json: bool = False) -> int:
             # A hook on a deleted Python or script fails with every input; with the guard of
             # register it ends quietly, but then it does not speak either
             missing = [p for p in (e.python, e.script)
-                       if p and "/" in p and not path_in_hook(p).exists()]
+                       if p and ("/" in p or "\\" in p) and not path_in_hook(p).exists()]
             if missing:
                 report("Hooks", f"{e.event} calls {', '.join(missing)}, which does not exist",
                        True)
@@ -1754,6 +2002,8 @@ def check(as_json: bool = False) -> int:
             report("Voice", f"SPEAK_VOICES: there is no {voice} for {name} "
                    f"({', '.join(sorted(available))}), SPEAK_VOICE speaks there", True)
 
+    if WINDOWS and link_state()[0] == "outdated":
+        report("Command", f"{command_link()} is an older copy; register renews it", True)
     here = _version_here()
     report("Version", f"{here} ({'this app' if in_bundle(REPO) else 'this clone'})")
     target = os.environ.get("SPEAK_REMOTE", "")
@@ -1772,6 +2022,8 @@ def check(as_json: bool = False) -> int:
             version = version.strip() if rc_v == 0 and version.strip() else "unknown"
             mismatch = "" if version == here else f", unlike here ({here})"
             report("Compute", f"{target}: ssh ok, {version}{mismatch}, {text}", problem)
+    elif WINDOWS:
+        report("Compute", NO_COMPUTER_WINDOWS, True)
     else:
         rc, out, error = _run(["/bin/bash", str(speak_sh()), "--status"], STOP_TIMEOUT)
         text, problem = _service(rc, out, error)
@@ -1859,7 +2111,7 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 # How a call of this script is recognized: the path in the repo, not only the file name,
 # which another project can carry too, and a Python before it
 SCRIPT_SUFFIX = "integrations/claude-code/claude_speak.py"
-PYTHON_NAME = re.compile(r"python[0-9.]*")
+PYTHON_NAME = re.compile(r"python[0-9.]*(?:\.exe)?")  # .exe: Windows
 OPERATORS = {"&&", "||", ";", "|", "&", "(", ")"}
 # Hook script of Stimmwerk, the German original. It also reads the marker of this script (and
 # this one reads its marker); if both are registered, every answer would speak twice. In the
@@ -2035,18 +2287,23 @@ def hook_python() -> Path:
     return core_python() or Path(sys.executable)
 
 
+def _in_hook(path: Path) -> str:
+    """Path for the hook command, quoted for the shell. On Windows with / instead of \\: Git Bash
+    understands both, and only this way entry_parse recognizes the script by SCRIPT_SUFFIX."""
+    return shlex.quote(path.as_posix() if WINDOWS else str(path))
+
+
 def _call() -> str:
     """Python, options and script of this installation, quoted for the shell."""
     options = " -s -B" if in_bundle(REPO) else ""
-    return f"{shlex.quote(str(hook_python()))}{options} {shlex.quote(str(SCRIPT))}"
+    return f"{_in_hook(hook_python())}{options} {_in_hook(SCRIPT)}"
 
 
 def _guard_text() -> str:
     """The guard before every hook command: if Python or script are missing, say after deleting
     the app or moving the clone, the hook ends quietly. Otherwise Python would end with exit 2,
     and Claude Code would discard every input at UserPromptSubmit."""
-    return (f"[ -x {shlex.quote(str(hook_python()))} ] && [ -f {shlex.quote(str(SCRIPT))} ] "
-            "|| exit 0; ")
+    return f"[ -x {_in_hook(hook_python())} ] && [ -f {_in_hook(SCRIPT)} ] || exit 0; "
 
 
 def hook_command(subcommand: str, prefix: str = "") -> str:
@@ -2159,7 +2416,10 @@ def settings_write(data: dict, raw_old: bytes | None) -> Path | None:
 
 
 def link_state() -> tuple[str, str]:
-    """State of the link commands/speak.md: (present | missing | foreign | file, target)."""
+    """State of the link commands/speak.md: (present | missing | foreign | file | outdated,
+    target). On Windows the command is a copy, not a link: only an administrator or developer
+    mode may create a symlink there. A copy equal to COMMAND is present, another one with the
+    section TURN_ON an older copy (outdated)."""
     link = command_link()
     if link.is_symlink():
         target = Path(os.readlink(link))
@@ -2170,6 +2430,15 @@ def link_state() -> tuple[str, str]:
             own = False
         return ("present" if own else "foreign"), str(target)
     if link.exists():
+        if WINDOWS:
+            try:
+                content = link.read_bytes()
+                if content == COMMAND.read_bytes():
+                    return "present", str(COMMAND)
+                if TURN_ON.encode("utf-8") in content:
+                    return "outdated", str(link)
+            except OSError:
+                pass
         return "file", str(link)
     return "missing", ""
 
@@ -2361,6 +2630,8 @@ def setup(command: str, arguments: list[str]) -> int:
                              "first drag the app into the Applications folder")
         if state == "missing":
             link = {"action": "new", "target": str(COMMAND)}
+        elif state == "outdated":
+            link = {"action": "renewed", "target": str(COMMAND)}
         elif state == "present":
             link = {"action": "present", "target": target}
         elif state == "foreign" and args.switch and Path(target).name == "speak.md":
@@ -2372,13 +2643,13 @@ def setup(command: str, arguments: list[str]) -> int:
                              "installation")
     else:
         new, steps, conflicts = plan_unregister(data)
-        link = ({"action": "removed", "target": target} if state == "present"
+        link = ({"action": "removed", "target": target} if state in ("present", "outdated")
                 else {"action": "kept", "target": target} if state != "missing" else None)
     result.update(steps=steps, conflicts=conflicts)
     if link:
         result["link"] = link
     settings_new = new != data
-    link_new = bool(link) and link["action"] in ("new", "switched", "removed")
+    link_new = bool(link) and link["action"] in ("new", "switched", "renewed", "removed")
     result["change"] = settings_new or link_new
 
     if args.apply is None or conflicts or not result["change"]:
@@ -2396,7 +2667,9 @@ def setup(command: str, arguments: list[str]) -> int:
             target_link = command_link()
             if link["action"] in ("switched", "removed"):
                 target_link.unlink()
-            if link["action"] in ("new", "switched"):
+            if link["action"] in ("new", "switched", "renewed") and WINDOWS:
+                _replace(target_link, COMMAND.read_bytes())
+            elif link["action"] in ("new", "switched"):
                 target_link.parent.mkdir(parents=True, exist_ok=True)
                 target_link.symlink_to(COMMAND)
             result["written"].append(str(target_link))
@@ -2479,7 +2752,7 @@ def config_set(arguments: list[str]) -> int:
 def prestart() -> None:
     """Start the service in the background if it runs here and is still off: the model loads
     while Claude writes, and the first answer comes sooner. Returns at once, the prompt hook
-    has only a few seconds. Not in remote mode, there another Mac computes, and not when the
+    has only a few seconds. Not in remote mode, there another computer computes, and not when the
     device is muted: then the model would occupy memory without speaking."""
     if (os.environ.get("SPEAK_REMOTE") or os.environ.get("SPEAK_PRESTART") == "0"
             or core_python() is None or muted_since() is not None):
@@ -2500,8 +2773,21 @@ def prestart() -> None:
         log.error("Prestart of the service failed: %s", e)
 
 
+def utf8_on_windows() -> None:
+    """On Windows stdin and stdout in a pipe otherwise read and write cp1252: Claude's answer
+    would arrive with garbled characters, and a character outside cp1252 in the output would
+    abort the hook. PYTHONUTF8 applies to the children (play)."""
+    if not WINDOWS:
+        return
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.reconfigure(encoding="utf-8")
+    os.environ.setdefault("PYTHONUTF8", "1")
+
+
 def main() -> int:
     bundle_shield()
+    utf8_on_windows()
     if sys.argv[1:2] == ["file"]:
         # A command with its own options and text, not a hook
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")

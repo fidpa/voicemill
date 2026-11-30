@@ -87,6 +87,25 @@ class Announcement(unittest.TestCase):
         self.assertEqual(voice_pairs(""), ({}, []))
 
 
+class Defaults(unittest.TestCase):
+    """Hook and app name the same default voice, and it lies in the repo. If its recording is
+    missing from the commit, app/build.sh does not take it over (git ls-files), and every answer
+    would stay silent."""
+
+    def test_default_voice_is_in_the_repo_and_applies_in_the_app_too(self):
+        import re
+
+        from claude_speak import LOUDER, TEMPO, VOICE
+        repo = SCRIPT.parent.parent.parent
+        for suffix in (".wav", ".txt"):
+            self.assertTrue((repo / "voices" / f"{VOICE}{suffix}").is_file(), VOICE + suffix)
+        identity = (repo / "app" / "Sources" / "voicemill" / "Identity.swift").read_text(
+            encoding="utf-8")
+        values = dict(re.findall(r'static let (\w+) = "([^"]*)"', identity))
+        self.assertEqual((values.get("defaultVoice"), values.get("sampleTempo"),
+                          values.get("sampleLouder")), (VOICE, TEMPO, LOUDER))
+
+
 class Hook(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="cc"))
@@ -114,7 +133,7 @@ class Hook(unittest.TestCase):
     def test_stop_speaks_the_marked_text(self):
         rc, call = self._run("stop", {"last_assistant_message": "Text\n<!-- speak: Hello. -->"})
         self.assertEqual(rc, 0)
-        self.assertEqual(call, "-v marketing -t 1.1 --louder 8 -\nHello.")
+        self.assertEqual(call, "-v colleague -t 1.1 --louder 8 -\nHello.")
 
     def test_settings_from_the_environment(self):
         rc, call = self._run("stop", {"last_assistant_message": "<!-- speak: Hello. -->"},
@@ -140,7 +159,7 @@ class Hook(unittest.TestCase):
         # Only "1" turns it off, as with SPEAK_INTERRUPT
         rc, call = self._run("stop", {"last_assistant_message": "<!-- speak: Hello. -->"},
                              {"SPEAK_OFF": "0"})
-        self.assertEqual((rc, call), (0, "-v marketing -t 1.1 --louder 8 -\nHello."))
+        self.assertEqual((rc, call), (0, "-v colleague -t 1.1 --louder 8 -\nHello."))
 
     def test_stop_without_marker_calls_nothing(self):
         rc, call = self._run("stop", {"last_assistant_message": "Just text."})
@@ -180,7 +199,7 @@ class Hook(unittest.TestCase):
         rc, call = self._run("stop", {"session_id": "abc", "cwd": "/x/projects/notes",
                                       "last_assistant_message": "<!-- speak: Hello. -->"})
         self.assertEqual(rc, 0)
-        self.assertEqual(call, "-v marketing -t 1.1 --louder 8 --source abc --announce From Notes. -\nHello.")
+        self.assertEqual(call, "-v colleague -t 1.1 --louder 8 --source abc --announce From Notes. -\nHello.")
 
     def _project(self, dir: str, env: dict) -> str:
         rc, call = self._run("stop", {"session_id": "abc", "cwd": f"/x/projects/{dir}",
@@ -208,10 +227,10 @@ class Hook(unittest.TestCase):
     def test_unknown_voice_speaks_with_the_default(self):
         # The service would reject the voice, and the answer would stay silent
         (self.tmp / "voices").mkdir()
-        for name in ("marketing", "lecturer"):
+        for name in ("colleague", "lecturer"):
             (self.tmp / "voices" / f"{name}.wav").write_bytes(b"")
         call = self._project("notes", {"SPEAK_VOICES": "notes=lectrer broken"})
-        self.assertTrue(call.startswith("-v marketing "), call)
+        self.assertTrue(call.startswith("-v colleague "), call)
         self.assertTrue(self._project("notes", {"SPEAK_VOICES": "notes=lecturer"})
                         .startswith("-v lecturer "))
 
@@ -219,10 +238,10 @@ class Hook(unittest.TestCase):
         # An own voice may lie only on the Mac that computes
         from claude_speak import project_voice
         (self.tmp / "voices").mkdir()
-        (self.tmp / "voices" / "marketing.wav").write_bytes(b"")
+        (self.tmp / "voices" / "colleague.wav").write_bytes(b"")
         env = self._env({"SPEAK_VOICES": "notes=own", "CLAUDE_PROJECT_DIR": "/x/notes"})
         with mock.patch.dict(os.environ, env, clear=True):
-            self.assertEqual(project_voice({}), "marketing")
+            self.assertEqual(project_voice({}), "colleague")
             os.environ["SPEAK_REMOTE"] = "mac"
             self.assertEqual(project_voice({}), "own")
 
@@ -268,7 +287,7 @@ class Hook(unittest.TestCase):
 
     def test_approval_speaks_a_fixed_sentence(self):
         self.assertEqual(self._notice(START),
-                         "-v marketing -t 1.1 --louder 8 --source abc -\n"
+                         "-v colleague -t 1.1 --louder 8 --source abc -\n"
                          "Claude is waiting for your approval.")
 
     def test_question_from_claude(self):
@@ -440,7 +459,7 @@ class Hook(unittest.TestCase):
                                                     "transcript_path": self._transcript(START)}),
                          (0, ""))
         mute.unlink()
-        self.assertEqual(self._run("stop", reply), (0, "-v marketing -t 1.1 --louder 8 -\nHello."))
+        self.assertEqual(self._run("stop", reply), (0, "-v colleague -t 1.1 --louder 8 -\nHello."))
 
     def test_other_inputs_record_nothing(self):
         for payload in ("Go on", "/speakx off", "please /speak off", "Shh"):
@@ -548,7 +567,7 @@ class Hook(unittest.TestCase):
         self._start("abc", "startup")
         rc, call = self._run("stop", {"session_id": "abc", "last_assistant_message": "Text."})
         self.assertEqual(rc, 0)
-        self.assertEqual(call, "-v marketing -t 1.1 --louder 8 --source abc -\n"
+        self.assertEqual(call, "-v colleague -t 1.1 --louder 8 --source abc -\n"
                                "Done, the answer is in the text.")
         self.assertRegex(self._log(), r"\d\d:\d\d:\d\d claude_speak: Answer without speech marker")
 
@@ -678,7 +697,7 @@ class FileWithoutMlx(unittest.TestCase):
         run = self._run("Hello.")
         self.assertEqual(run.returncode, 1)
         self.assertEqual(run.stdout, "")
-        self.assertIn("No sound from the Mac mac: ssh: connect to host mac port 22: "
+        self.assertIn("No sound from mac: ssh: connect to host mac port 22: "
                       "Connection refused", run.stderr)
         self.assertFalse(self.dir.exists() and any(self.dir.iterdir()))
 
@@ -687,7 +706,7 @@ class FileWithoutMlx(unittest.TestCase):
         run = subprocess.run([sys.executable, str(SCRIPT), "file", "Hello."], text=True,
                              capture_output=True, timeout=20, env=env)
         self.assertEqual(run.returncode, 1)
-        self.assertIn("No Mac to compute", run.stderr)
+        self.assertIn("No computer to compute", run.stderr)
         self.assertFalse(self.log_file.exists())
 
     def test_mac_from_the_stop_hook_prefix(self):
@@ -752,7 +771,7 @@ class FileWithoutMlx(unittest.TestCase):
         shutil.copy(SCRIPT.parent.parent.parent / "speak.sh", copy / "speak.sh")
         (copy / "integrations").symlink_to(SCRIPT.parent.parent)
         run = self._run(command=["/bin/bash", str(copy / "speak.sh"), "--file", "-v",
-                                 "marketing", "-t", "1.1", "--louder", "8", "Hello."])
+                                 "colleague", "-t", "1.1", "--louder", "8", "Hello."])
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(Path(run.stdout.strip()).suffix, ".mp3")
         # Without --file the notice about the missing environment stays
@@ -1428,7 +1447,7 @@ class SettingsFile(unittest.TestCase):
         self.assertEqual(run.returncode, 0)
         # SPEAK_OFF from the file does not mute, the rest counts
         self.assertEqual(self.log_file.read_text(encoding="utf-8"),
-                         "-v marketing -t 1.3 --louder 8 -\nYes.")
+                         "-v colleague -t 1.3 --louder 8 -\nYes.")
         self.assertIn("Settings: Line 1", run.stderr)
 
     def test_without_file_as_before(self):
@@ -1436,7 +1455,7 @@ class SettingsFile(unittest.TestCase):
         run = self._stop()
         self.assertEqual((run.returncode, run.stderr), (0, ""))
         self.assertEqual(self.log_file.read_text(encoding="utf-8"),
-                         "-v marketing -t 1.1 --louder 8 -\nYes.")
+                         "-v colleague -t 1.1 --louder 8 -\nYes.")
 
     def test_unreadable_file(self):
         import claude_speak
@@ -1468,7 +1487,7 @@ class SettingsFile(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("null character", run.stderr)
         self.assertEqual(self.log_file.read_text(encoding="utf-8"),
-                         "-v marketing -t 1.3 --louder 8 -\nYes.")
+                         "-v colleague -t 1.3 --louder 8 -\nYes.")
 
     def test_stop_word_takes_the_stop_hook_prefix_before_the_file(self):
         import claude_speak
@@ -2462,6 +2481,15 @@ class Setup(unittest.TestCase):
                          f"[ -x /p/python ] && [ -f {script} ] || exit 0; /p/python {script} stop")
         self.assertIsNone(claude_speak.with_guard(
             claude_speak.entry_parse("Stop", 0, 0, claude_speak.with_guard(old))))
+
+    def test_entry_from_windows_is_recognized(self):
+        # This is how register writes on Windows: python.exe and paths with /
+        import claude_speak
+        py = "D:/Programs/Python312/python.exe"
+        script = "D:/clones/voicemill/integrations/claude-code/claude_speak.py"
+        e = claude_speak.entry_parse(
+            "Stop", 0, 0, f"[ -x {py} ] && [ -f {script} ] || exit 0; {py} {script} stop")
+        self.assertEqual((e.python, e.script, e.subcommand, e.simple), (py, script, "stop", True))
 
     def test_exec_form_is_recognized(self):
         self._write({"hooks": {"Stop": [{"hooks": [

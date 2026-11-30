@@ -146,12 +146,23 @@ jobs:
           gh release edit "${TAG}" --draft=false
           # Public means: the API answers without a token. The HTML page answers with 200 even
           # without a release, and with a token one sees drafts too
+          reply="${RUNNER_TEMP}/release.json"
           for _ in 1 2 3 4 5 6; do
-            code=$(env -u GH_TOKEN curl -s -o /dev/null -w '%{http_code}' \
+            code=$(env -u GH_TOKEN curl -s -o "${reply}" -w '%{http_code}' \
               "https://api.github.com/repos/${GH_REPO}/releases/tags/${TAG}")
             [ "${code}" = 200 ] && exit 0
+            # 403 or 429 without a token is the rate limit of the IP the runners share (with
+            # Stimmwerk v0.23.0 a minute of 403). It applies per hour, waiting does not help here
+            case "${code}" in 403|429) break ;; esac
             sleep 10
           done
+          if [ "${code}" = 403 ] || [ "${code}" = 429 ]; then
+            echo "::warning::API without signing in: HTTP ${code}, $(head -c 300 "${reply}")"
+            # Fallback: with a token no longer a draft. Without signing in the job cask checks
+            # afterwards, which downloads the DMG via github.com instead of the API
+            draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft)
+            if [ "${draft}" = false ]; then exit 0; fi
+          fi
           echo "::error::${TAG} is not reachable without signing in (HTTP ${code})"; exit 1
 
   cask:
