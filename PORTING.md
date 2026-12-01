@@ -15,9 +15,9 @@ language requires otherwise. Such places are listed below with a reason.
 | Field | Value |
 |---|---|
 | Repository | `fidpa/stimmwerk` |
-| Tag | `v0.25.0` |
-| Commit | `fd337be0e223f3599450bbf78756c131a071f020` |
-| Read from | the tag (`git show v0.25.0:<path>`), never the working tree |
+| Tag | `v0.28.0` |
+| Commit | `7e002141b193fffb61a0bda1e82d4b38a96a0466` |
+| Read from | the tag (`git show v0.28.0:<path>`), never the working tree |
 
 ## Port status
 
@@ -34,7 +34,7 @@ Update this table at the end of each session; a new session continues from here.
 
 ## File map
 
-Every tracked file of Stimmwerk `v0.25.0` (60 files) and its counterpart.
+Every tracked file of Stimmwerk `v0.28.0` (65 files) and its counterpart.
 
 | Stimmwerk | voicemill | How |
 |---|---|---|
@@ -74,10 +74,14 @@ Every tracked file of Stimmwerk `v0.25.0` (60 files) and its counterpart.
 | `stimmen/dozent.txt`, `.wav` | `voices/lecturer.txt`, `.wav` | new English recording (Phase 4) |
 | `stimmen/erzaehler.txt`, `.wav` | `voices/narrator.txt`, `.wav` | new English recording (Phase 4) |
 | `stimmen/kollege.txt`, `.wav` | `voices/colleague.txt`, `.wav` | new English recording (2026-11-30, see "Voices") |
+| `stimmen/kollegin.txt`, `.wav` | `voices/coworker.txt`, `.wav` | new English recording (2026-11-30, see "Voices"); text the same as `colleague.txt`, as upstream |
 | `stimmen/marketing.txt`, `.wav` | `voices/marketing.txt`, `.wav` | new English recording (Phase 4) |
+| `tests/atem_referenz.py` | `tests/breath_reference.py` | ported |
 | `tests/beispiel_pdf.py` | `tests/sample_pdf.py` | rewritten: English sample text with the English cases |
+| `tests/erwartet/atem_referenz.json` | `tests/expected/breath_reference.json` | copied (one line); only the keys `erzeugt_mit` and `varianz` change |
 | `tests/erwartet/hoerfassung.txt` | `tests/expected/readaloud.txt` | regenerated from the English sample PDF |
 | `tests/erwartet/pruefen.txt` | `tests/expected/check.txt` | regenerated from the English sample PDF |
+| `tests/test_atem.py` | `tests/test_breath.py` | ported |
 | `tests/test_claude_code.py` | `tests/test_claude_code.py` | ported |
 | `tests/test_hoerfassung.py` | `tests/test_readaloud.py` | ported |
 | `tests/test_linux.py` | `tests/test_linux.py` | ported; messages of `setup.sh` English |
@@ -85,7 +89,7 @@ Every tracked file of Stimmwerk `v0.25.0` (60 files) and its counterpart.
 | `tests/test_sprechdienst.py` | `tests/test_speech_service.py` | ported |
 | `tests/test_zeiten.py` | `tests/test_timings.py` | ported; English sample sentences |
 | `vorlesen.sh` | `narrate.sh` | ported |
-| `werkzeuge/atem.py` | `tools/breath.py` | ported |
+| `werkzeuge/atem.py` | `tools/breath.py` | ported (since v0.27.0 numpy and scipy instead of PyTorch) |
 | `werkzeuge/hoerfassung.py` | `tools/readaloud.py` | rewritten for English text (see below); structure kept |
 | `werkzeuge/modelle.py` | `tools/models.py` | ported |
 | `werkzeuge/pdf_zu_text.py` | `tools/pdf_to_text.py` | ported; page and margin-note markers English |
@@ -245,7 +249,7 @@ uses them.
 | speak reply `auftrag` (with `--warten`), `warteschlange` | `job`, `queue` |
 | stop reply `getroffen`: `eigene`, `aktuell`, `nichts`, `alle` | `hit`: `own`, `current`, `none`, `all` |
 | deliver header `format`, `rate`, `kanaele` | `format`, `rate`, `channels` |
-| job result `stuecke`, `ausgelassen`, `erster_ton_s`, `rechenzeit_s`, `atem_s`, `audio_s`, `abgebrochen`, `geliefert` | `chunks`, `skipped`, `first_audio_s`, `compute_s`, `breath_s`, `audio_s`, `aborted`, `delivered` |
+| job result `stuecke`, `ausgelassen`, `erster_ton_s`, `rechenzeit_s`, `atem_s`, `audio_s`, `abgebrochen`, `geliefert`; since v0.27.0 `atemzuege` | `chunks`, `skipped`, `first_audio_s`, `compute_s`, `breath_s`, `audio_s`, `aborted`, `delivered`; `breaths` |
 | status `version`, `kern`, `atem` (values `lädt`, `an`, `fehlt`, `fehler`, `ungeprüft`) | `version`, `core`, `breath` (values `loading`, `on`, `missing`, `error`, `unchecked`) |
 | state file: `zustand` (values `lädt`, `bereit`, `spricht`, `fehler`), `pid`, `version`, `kern` | `state` (values `loading`, `ready`, `speaking`, `error`), `pid`, `version`, `core` |
 
@@ -258,7 +262,7 @@ uses them.
 | step `ereignis`, `aktion`, `befehl`; link `aktion`, `ziel` | `event`, `action`, `command`; `action`, `target` |
 | actions `vorhanden`, `umgestellt`, `neu`, `entfernt`, `bleibt`, `geschützt`, `erneuert` (copy on Windows, since v0.25.0) | `present`, `switched`, `new`, `removed`, `kept`, `guarded`, `renewed` |
 | link states `vorhanden`, `fehlt`, `fremd`, `datei`, `veraltet` (older copy on Windows) | `present`, `missing`, `foreign`, `file`, `outdated` |
-| `einstellen --json`: `datei`, `name`, `wert`, `ueberstimmt`, `fehler` | `set --json`: `file`, `name`, `value`, `overridden`, `error` |
+| `einstellen --json`: `datei`, `name`, `wert`, `ueberstimmt`, `fehler`; since v0.28.0 `gilt` | `set --json`: `file`, `name`, `value`, `overridden`, `error`; `effective` |
 | `modelle.py laden --json`: `ereignis` (`start`, `fortschritt`, `fertig`, `fehler`), `modell`, `gesamt`, `geladen`, `meldung` | `models.py load --json`: `event` (`start`, `progress`, `done`, `error`), `model`, `total`, `loaded`, `message` |
 | `modelle.py pruefen --json`: `vollstaendig`, `cache`, `modelle`; per model `modell`, `vollstaendig`, `geladen` | `models.py check --json`: `complete`, `cache`, `models`; per model `model`, `complete`, `loaded` |
 
@@ -272,7 +276,8 @@ uses them.
 | `tests/erwartet/` | `tests/expected/` |
 | `<name>_hoerfassung.txt` | `<name>_readaloud.txt` |
 | `<name>.stuecke/` | `<name>.chunks/` |
-| voices `erzaehler`, `dozent`, `andacht`, `marketing`, `kollege` (since v0.23.0) | `narrator`, `lecturer`, `devotional`, `marketing`, `colleague` |
+| voices `erzaehler`, `dozent`, `andacht`, `marketing`, `kollege` (since v0.23.0), `kollegin` (since v0.26.0) | `narrator`, `lecturer`, `devotional`, `marketing`, `colleague`, `coworker` (English has no female form of `colleague`) |
+| `tests/atem_referenz.py`, `tests/erwartet/atem_referenz.json`, `tests/test_atem.py` (since v0.27.0) | `tests/breath_reference.py`, `tests/expected/breath_reference.json`, `tests/test_breath.py` |
 | `requirements-linux.txt` | unchanged |
 | `app/Quellen/Stimmwerk/` | `app/Sources/voicemill/` |
 | `bauen.sh`, `signieren.sh`, `bundle_pruefen.py`, `kennung.sh`, `pakete.txt`, `pakete.lock` | `build.sh`, `sign.sh`, `check_bundle.py`, `identity.sh`, `packages.txt`, `packages.lock` |
@@ -296,7 +301,7 @@ uses them.
 | `vertonen()` | `narrate()` |
 | `main()` | `main()` |
 | locals `src`, `ext`, `hoer`, `ziel`, `stimme`, `tempo`, `atem`, `text`, `stuecke`, `opts`, `filter`, `ausgabe`, `eingaben`, `rc`, `py`, `kandidat` | `src`, `ext`, `readaloud`, `target`, `voice`, `tempo`, `breath`, `text`, `chunks`, `opts`, `filter`, `output`, `inputs`, `rc`, `py`, `candidate` |
-| `einrichten.sh` (since v0.24.0): `TORCH_CPU`, `TREIBER_MIN`, `RECHEN_MIN`, `FREI_MIN`, `GLIBC_MIN`, `ANGELEGT`, `SYSTEM`, `PAKETE`, `INDEX`, `PROBE`, `PY_HINWEIS` | `setup.sh`: `TORCH_CPU`, `DRIVER_MIN`, `COMPUTE_MIN`, `FREE_MIN`, `GLIBC_MIN`, `CREATED`, `SYSTEM`, `PACKAGES`, `INDEX`, `PROBE`, `PY_NOTICE` |
+| `einrichten.sh` (since v0.24.0): `TREIBER_MIN`, `RECHEN_MIN`, `FREI_MIN`, `GLIBC_MIN`, `ANGELEGT`, `SYSTEM`, `PAKETE`, `PROBE`, `PY_HINWEIS` (`TORCH_CPU` and `INDEX` up to v0.26.0) | `setup.sh`: `DRIVER_MIN`, `COMPUTE_MIN`, `FREE_MIN`, `GLIBC_MIN`, `CREATED`, `SYSTEM`, `PACKAGES`, `PROBE`, `PY_NOTICE` (`TORCH_CPU`, `INDEX`) |
 | `linux_pruefen()`; locals `ausgabe`, `zeile`, `treiber`, `faehig`, `frei`, `glibc`, `neben`, `libs` | `linux_check()`; `output`, `line`, `driver`, `capability`, `free`, `glibc`, `minor`, `libs` |
 
 ### `tools/qwen.py`
@@ -308,7 +313,34 @@ Already English except: `VOICES_DIR` points to `voices`, `DEFAULT_VOICE = "narra
 ### `tools/breath.py`
 
 Already English except: logger `"atem"` becomes `"breath"`, imports `from atem import attenuate`
-become `from breath import attenuate`, messages English.
+(since v0.27.0 `import atem`) become `from breath import attenuate` (`import breath`), messages
+English. Since v0.27.0 it computes with numpy and scipy; its new names are English already
+except these locals:
+
+| Stimmwerk | voicemill |
+|---|---|
+| in `_rebuild_tensor_v2()`: `erwartet`, `schritt` | `expected`, `step` |
+| in `persistent_load()`: `typ`, `_ort` | `storage_type`, `_location` |
+| in `load_checkpoint()`: `inhalt`, `namen`, `reihenfolge`, `erwartet`, `anders`, `form` | `content`, `names`, `byte_order`, `expected`, `differing`, `shape` |
+| in `_zcr()`: `wechsel`, `summe`; in `features()`: `rahmen`; in `_down()`: `kern` | `changes`, `total`; `frames`; `kernel` |
+
+### `tests/breath_reference.py` and `tests/test_breath.py`
+
+| Stimmwerk | voicemill |
+|---|---|
+| `ZIEL`, `PROBE_SAMPLES`, `NETZ_RAHMEN`, `MIN_STREUUNG` | `TARGET`, `SAMPLE_COUNT`, `NET_FRAMES`, `MIN_SPREAD` |
+| `probe()`, `netz_eingabe()`, `gewichte(formen)`; class `Netz` in `main()` | `sample()`, `net_input()`, `weights(shapes)`; `Net` |
+| locals `form`, `fehlt`, `netz`, `eingabe` | `shape`, `missing`, `net`, `inputs` |
+| JSON keys `erzeugt_mit`, `mel`, `varianz`, `logits` | `generated_with`, `mel`, `variance`, `logits` |
+| `ABHAENGIG`, `REFERENZ`; `_zahl()`, `_tensor(typ)`, `_checkpoint(pfad, eintraege, speicher, ganz)` | `DEPENDENCIES`, `REFERENCE`; `_int()`, `_tensor(storage_type)`, `_checkpoint(path, entries, storage, whole)` |
+| classes `Gewichte`, `WieTorch`, `Erkennung`; helpers `_klein()`, `_laden()` | `Weights`, `AsTorch`, `Detection`; `_small()`, `_load()` |
+| `test_laedt_den_checkpoint_mit_geteiltem_speicher`, `test_weist_ein_fremdes_global_ab`, `test_weist_einen_fremden_speichertyp_ab`, `test_weist_zu_kurzen_speicher_ab` | `test_loads_the_checkpoint_with_shared_storage`, `test_rejects_a_foreign_global`, `test_rejects_a_foreign_storage_type`, `test_rejects_too_short_storage` |
+| `test_weist_nicht_zusammenhaengende_tensoren_ab`, `test_weist_tensoren_ueber_den_speicher_hinaus_ab`, `test_weist_fehlende_schluessel_ab`, `test_weist_eine_fremde_pruefsumme_ab` | `test_rejects_non_contiguous_tensors`, `test_rejects_tensors_beyond_the_storage`, `test_rejects_missing_keys`, `test_rejects_a_foreign_checksum` |
+| `test_faellt_bei_fremder_datei_auf_die_gepruefte_revision_zurueck` | `test_falls_back_to_the_checked_revision_for_a_foreign_file` |
+| `test_merkmale_wie_librosa`, `test_netz_wie_torch` | `test_features_as_librosa`, `test_net_as_torch` |
+| `test_tiefpass_wie_soxr_hq`, `test_resampling_haelt_die_laenge`, `test_kurze_eingabe_ohne_treffer_und_ohne_gewichte`, `test_absenkung_mit_rampen` | `test_lowpass_as_soxr_hq`, `test_resampling_keeps_the_length`, `test_short_input_without_hits_and_without_weights`, `test_attenuation_with_ramps` |
+| locals `roh`, `modul`, `gewichte`, `eintraege`, `speicher`, `gesamt`, `versatz`, `schritt`, `zaehler`, `geladen`, `boese`, `aufrufe`, `herunterladen()`, `laden()`, `schleife`, `antwort`, `nicht_laden()`, `treffer`, `aus`, `rampe` | `raw`, `module`, `weights`, `entries`, `storage`, `total`, `offset`, `stride`, `counter`, `loaded`, `evil`, `calls`, `download()`, `load()`, `loop`, `reply`, `must_not_load()`, `hits`, `out`, `ramp` |
+| file names in the tests `archiv/`, `klein.pt`, `voll.pt`, `boese.pt`, `alt.pt`, `neu.pt`, temp prefix `atem` | `archive/`, `small.pt`, `full.pt`, `evil.pt`, `old.pt`, `new.pt`, `breath` |
 
 ### `tools/check.py`
 
@@ -339,7 +371,7 @@ become `from breath import attenuate`, messages English.
 | `kern_version()` | `core_version()` |
 | `anheben()` | `amplify()` |
 | `_tempo_gemeldet` | `_tempo_reported` |
-| `Dienst.version`, `atem`, `attenuate`, `_kern_ersetzt()`, `_atem_laden()` | `Service.version`, `breath`, `attenuate`, `_core_replaced()`, `_breath_load()` |
+| `Dienst.version`, `atem`, `attenuate`, `_kern_ersetzt()`, `_atem_laden()`; in `_sprechen()` (since v0.27.0) local `atemzuege` | `Service.version`, `breath`, `attenuate`, `_core_replaced()`, `_breath_load()`; `breaths` |
 | `dienst_starten(warten=)` | `service_start(wait=)` |
 | locals of `anheben()`: `noetig`, `voraus`, `breit`, `fenster`, `huelle`, `summe`, `mittel` | `needed`, `lookahead`, `padded`, `window`, `envelope`, `total`, `mean` |
 | `WSOLA_RAHMEN`, `WSOLA_SUCHE`, `wsola()` | `WSOLA_FRAME`, `WSOLA_SEARCH`, `wsola()` |
@@ -540,10 +572,11 @@ become `from breath import attenuate`, messages English.
 | `pruefen()` | `check()` |
 | `melden()` (inner) | `report()` |
 | argparse positional `ereignis` | `event` |
-| `check` report areas `Hooks`, `Datei`, `Variable`, `Stimme`, `Version`, `Rechnen`, `Player`, `Gerät`, `Stumm`, `Ergebnis`, `Command` (Windows, since v0.25.0) | `Hooks`, `File`, `Variable`, `Voice`, `Version`, `Compute`, `Player`, `Device`, `Mute`, `Result`, `Command` |
+| `check` report areas `Hooks`, `Datei`, `Variable`, `Stimme`, `Version`, `Rechnen`, `Player`, `Gerät`, `Stumm`, `Ergebnis`, `Command` (Windows, since v0.25.0), `Tempo` (since v0.28.0) | `Hooks`, `File`, `Variable`, `Voice`, `Version`, `Compute`, `Player`, `Device`, `Mute`, `Result`, `Command`, `Tempo` |
 | state subdirectory `gesprochen/` | `spoken/` |
 | locals of the new functions: `paare`, `falsch`, `gleich`, `standard`, `vorhanden`, `grund`, `texte` | `pairs`, `invalid`, `equals`, `default`, `available`, `reason`, `texts` |
 | `check` levels `FEHLER:`, `Hinweis:` | `ERROR:`, `Notice:` |
+| `TEMPO_BEREICH`, `geltender_wert(name, datei, umgebung, praefixe)`, `tempo_gueltig(wert)`; local `zahl` (since v0.28.0) | `TEMPO_RANGE`, `effective_value(name, file, environment, prefixes)`, `tempo_valid(value)`; `number` |
 | marker file prefix `laeuft-`, key without source `ohne` | `running-`, `none` |
 | inside `LOCK_PY`/`STOP_PY`: `eltern`, `seit`, `ende()`, `wache()`, `ton`, `neu`, `aus`, `kind` | `parent`, `since`, `end()`, `watch()`, `sound`, `new`, `out`, `child` |
 | `SKRIPT`, `DIENST_SOCKET` | `SCRIPT`, `SERVICE_SOCKET` |
@@ -617,6 +650,9 @@ become `from breath import attenuate`, messages English.
 | struct `Lauf` (`rc`, `aus`, `fehler`, `json`, `meldung`), enum `Aufruf` (`starten(_:fertig:)`, `zeilenweise(_:zeile:fertig:)`); locals: pipes `aus`, `fehler`, `fehlerDaten`, `ausDaten`, `gruppe`, `lauf`, `rest`, `griff`, `ende`, `prozess` | `Run` (`rc`, `out`, `error`, `json`, `message`), `Call` (`start(_:done:)`, `lines(_:line:done:)`); pipes `out`, `err` (`error` is taken by the catch clause), `errData`, `outData`, `group`, `run`, `rest`, `handle`, `end`, `proc` |
 | class `Menue`: `zustand`, `einrichtung`, `kern`, `stimme`, `statuszeile`, `stummEintrag`, `stimmenMenue`, `anmeldeEintrag`, `starten()`, `eintrag()`, `menueBauen()`, `symbolSetzen()`, `statuszeileSetzen()`, `kernBestimmen()`, `hook()`, `stummSchalten()`, `stopp()`, `nochmal()`, `stimmeWaehlen()`, `probe()`, `einrichten()`, `pruefen()`, `entfernen()`, `dienstBeenden()`, `anmeldungSchalten()`, `protokoll()`, `ueber()`, `updates()`, `updateMelden()`, `beenden()`, `melden()` | `MenuBar`: `state`, `setup`, `core`, `voice`, `statusLine`, `muteEntry`, `voicesMenu`, `loginEntry`, `start()`, `entry()`, `menuBuild()`, `symbolSet()`, `statusLineSet()`, `coreDetermine()`, `hook()`, `muteToggle()`, `stop()`, `replay()`, `voiceChoose()`, `sample()`, `setUp()`, `check()`, `remove()`, `quitService()`, `loginToggle()`, `openLog()`, `about()`, `updates()`, `updateReport()`, `quit()`, `report()` |
 | locals in `Menue`: `titel`, `aktion`, `taste`, `menue`, `modus`, `modusMenue`, `lage`, `ausApp`, `quellen`, `vorsatz`, `probleme`, `alarm`, `pruefwert`, `datei`, `seite` | `title`, `action`, `key`, `menu`, `mode`, `modeMenu`, `phase`, `fromApp`, `sources`, `lead`, `problems`, `alert`, `checkValue`, `file`, `page` |
+| menu Tempo (since v0.28.0): `Kennung.tempoWerte`, `tempoBereich`; in `Menue` `tempo`, `tempoUngueltig`, `tempoBekannt`, `lesung`, `tempoMenue`, `tempoMenueFuellen()`, `gleich()`, `standardTempo`, `einstellungenLesen()`, `eingestellt(_:gewaehlt:bisher:)` returning `(gilt, wirkt)`, `tempoWaehlen()`, computed `probeTempo` | `Identity.tempoValues`, `tempoArea`; in `MenuBar` `tempo`, `tempoInvalid`, `tempoKnown`, `reading`, `tempoMenu`, `tempoMenuFill()`, `equal()`, `defaultTempo`, `settingsRead()`, `applied(_:chosen:previous:)` returning `(effective, takesEffect)`, `tempoChoose()`, computed `sampleTempo` |
+| locals of the menu Tempo: `tempi`, `geltend`, `getroffen`, `wert`, `standard`, `trifft`, `an`, `zeilen`, `bereich`, `stufe`, `gewaehlt`, `start` | `tempos`, `effective`, `matched`, `value`, `isDefault` (`default` is a keyword in Swift), `matches`, `checked`, `lines`, `area`, `level`, `chosen`, `start` |
+| `Texte.tempo`, `tempoEintrag(_:standard:)`, `tempoVonHand()`, `tempoUngueltig()`, `dieStimme`, `dasTempo`, `ueberstimmtText(_ was:, _ quellen:)`, `ueberstimmtEntferntText()`; local `zahl` | `Texts.tempo`, `tempoEntry(_:isDefault:)`, `tempoByHand()`, `tempoInvalid()`, `theVoice`, `theTempo`, `overriddenText(_ what:, _ sources:)`, `overriddenRemovedText()`; `number` |
 | class `EinrichtungsModell`: `erledigt`, `schritt`, `ortGut`, `freiGB`, `platzGut`, `claudeDa`, `modelleDa`, `laedt`, `geladen`, `gesamt`, `modellFehler`, `ladeProzess`, `probeLaeuft`, `immerAn`, `ansageWarten`, `planUmstellen`, `konflikt`, `meldung`, `arbeitet`, `behalten`, `pruefwert`, `pruefwertUmstellen` | `SetupModel`: `done`, `step`, `placeGood`, `freeGB`, `spaceGood`, `claudePresent`, `modelsPresent`, `loading`, `loaded`, `total`, `modelError`, `loadProcess`, `sampleRunning`, `alwaysOn`, `announceWaiting`, `planSwitch`, `conflict`, `message`, `working`, `keep`, `checkValue`, `checkValueSwitch` |
 | `EinrichtungsModell.macPruefen()`, `macGut`, `modelleLaden()`, `ladenAbbrechen()`, `probe()`, `stimmeSpeichern()`, `optionen`, `planHolen()`, `zeilen()`, `eintragen(umstellen:)`, `behaltenWaehlen()`; locals `werte`, `frei`, `ereignis`, `konflikte` | `macCheck()`, `macGood`, `modelsLoad()`, `loadCancel()`, `sample()`, `voiceSave()`, `options`, `planFetch()`, `lines()`, `register(switching:)` (`switch` is a keyword in Swift), `keepChoose()`; `values`, `free`, `event`, `conflicts` |
 | struct `EinrichtungsAnsicht` (`modell`, `schliessen`, `weiterMoeglich`, `weiter()`, `zeile()`, views `macPruefen`, `modelle`, `hoerprobe`, `gespraechsmodus`, `fertig`), class `EinrichtungsFenster` (`fenster`, `zeigen(erledigt:)`, `schliessen()`) | `SetupView` (`model`, `close`, `nextPossible`, `next()`, `line()`, views `macCheck`, `models`, `listeningTest`, `conversationMode`, `done`), `SetupWindow` (`window`, `show(done:)`, `close()`) |
@@ -644,7 +680,7 @@ become `from breath import attenuate`, messages English.
 |---|---|
 | `REPO`, `ABHAENGIG`, `BASH`, `attrappe()` | `REPO`, `DEPENDENCIES`, `BASH`, `fake()` |
 | class `Einrichten`: `glibc()`, `system()`, `karte()`, `lauf()` | `SetupScript`: `glibc()`, `system()`, `card()`, `run_setup()` (`run` would override `TestCase.run`) |
-| `test_linux_mit_karte_nimmt_linux_pins_und_cpu_index`, `test_mac_ohne_index`, `test_ohne_karte_verweist_auf_fernbetrieb`, `test_alter_treiber`, `test_alte_karte`, `test_wenig_freier_speicher_nur_hinweis` | `test_linux_with_card_takes_linux_pins_and_cpu_index`, `test_mac_without_index`, `test_without_card_points_to_remote_mode`, `test_old_driver`, `test_old_card`, `test_little_free_memory_only_a_notice` |
+| `test_linux_mit_karte_nimmt_linux_pins_ohne_index` (`…_und_cpu_index` up to v0.26.0), `test_mac_ohne_index`, `test_ohne_karte_verweist_auf_fernbetrieb`, `test_alter_treiber`, `test_alte_karte`, `test_wenig_freier_speicher_nur_hinweis` | `test_linux_with_card_takes_linux_pins_without_index`, `test_mac_without_index`, `test_without_card_points_to_remote_mode`, `test_old_driver`, `test_old_card`, `test_little_free_memory_only_a_notice` |
 | `test_alte_glibc`, `test_glibc_genau_an_der_grenze`, `test_ohne_glibc`, `test_ohne_portaudio`, `test_anderes_system`, `test_gescheiterte_installation_raeumt_venv_weg`, `test_falscher_aufruf` | `test_old_glibc`, `test_glibc_exactly_at_the_limit`, `test_without_glibc`, `test_without_portaudio`, `test_other_system`, `test_failed_installation_removes_venv`, `test_wrong_call` |
 | class `Pfade`: `pfade()`, `test_hook_skript`, `test_dienst_gleich_wie_hook_skript`, `test_jit_cache_nur_unter_linux` | `Paths`: `paths()`, `test_hook_script`, `test_service_same_as_hook_script`, `test_jit_cache_only_on_linux` |
 | class `Ausgabe`: `waehlen()`, `test_ohne_wert_bleibt_standard`, `test_nummer`, `test_name`, `test_aus_der_einstellungsdatei` | `Output`: `choose()`, `test_without_value_the_default_stays`, `test_number`, `test_name`, `test_from_the_settings_file` |
@@ -780,6 +816,7 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_ton_kommt_als_pcm_beim_aufrufer_an` | `test_sound_reaches_the_caller_as_pcm` |
 | `test_geschlossener_aufrufer_bricht_den_auftrag_ab` | `test_closed_caller_aborts_the_job` |
 | `test_stopp_loest_ein_haengendes_senden` | `test_stop_releases_a_hung_send` |
+| helper `_atemzuege()`; `test_ergebnis_zaehlt_die_atemzuege`, `test_ohne_absenkung_sind_die_atemzuege_null`, `test_gescheiterte_absenkung_setzt_die_atemzuege_auf_null`, local `kaputt()` (since v0.27.0) | `_breaths()`; `test_result_counts_the_breaths`, `test_without_attenuation_the_breaths_are_null`, `test_failed_attenuation_sets_the_breaths_to_null`, `broken()` |
 | `test_pcm_begrenzt_auf_16_bit` | `test_pcm_clipped_to_16_bit` |
 | class `Protokoll` | `Protocol` |
 | `test_liefern_schickt_kopfzeile_und_ton` | `test_deliver_sends_header_and_sound` |
@@ -796,6 +833,7 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_anheben_mit_einer_probe` | `test_amplify_with_one_sample` |
 | `test_status_nennt_version_kern_und_atem` | `test_status_names_version_core_and_breath` |
 | `test_ohne_atem_py_spricht_der_dienst_mit_atem` | `test_without_breath_py_the_service_speaks_with_breath` |
+| helper `_atem_attrappe()`, `test_ohne_gewichte_spricht_der_dienst_mit_atem`, `test_atem_an_erst_nach_den_gewichten`; locals `attrappe`, `laden()`, `geladen` (since v0.27.0) | `_breath_fake()`, `test_without_weights_the_service_speaks_with_breath`, `test_breath_on_only_after_the_weights`; `fake`, `load()`, `loaded` |
 | `test_ohne_modell_bleibt_der_atem_ungeprueft` (temp prefix `ohnemodell`) | `test_without_model_the_breath_stays_unchecked` (`withoutmodel`) |
 | `test_im_klon_kein_neustart_wegen_des_kerns` | `test_in_the_clone_no_restart_because_of_the_core` |
 | `test_im_bundle_neustart_erst_nach_ruhe` | `test_in_the_bundle_restart_only_after_rest` |
@@ -812,6 +850,9 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | locals of the new tests: `stimmen`, `aufruf`, `frage`, `eingabe`, `alt`, `ohne`, `ergebnis`, `lokal`, `kopie`, `rumpf`, `befehl`, `pfad`, `teil`, `fremd` | `voices`, `call`, `question`, `payload`, `old`, `without`, `result`, `local`, `copy`, `body`, `command`, `path`, `part`, `foreign` |
 | locals `attrappen`, `bedingung`, `beim_spielen`, `dienst_seite`, `ohne_modell`, `ohne_sperre`, `sprecher_attrappe`, `ssh_skript`, `hier_ok`, `marken`, `namen`, `stil`, `wortanfang`, `zwischen` | `fakes`, `condition`, `while_playing`, `service_end`, `without_model`, `without_lock`, `fake_speaker`, `ssh_script`, `here_ok`, `markers`, `names`, `style`, `word_start`, `between` |
 | class `Vorgaben` (since v0.23.0), `test_standardstimme_liegt_im_repo_und_gilt_auch_in_der_app`; locals `endung`, `kennung`, `werte` | `Defaults`, `test_default_voice_is_in_the_repo_and_applies_in_the_app_too`; `suffix`, `identity`, `values` |
+| in `Vorgaben` (since v0.26.0 and v0.28.0): `test_tempo_werte_der_app`, `test_jede_stimme_vollstaendig_und_dokumentiert`; locals `liste`, `abstaende`, `dienst`, `grenzen`, `unten`, `oben`, `lizenzen`, `gespraech`, `namen` | `test_tempo_values_of_the_app`, `test_every_voice_complete_and_documented`; `items`, `gaps`, `service`, `limits`, `low`, `high`, `licenses`, `conversation`, `names` |
+| in `Pruefen` (since v0.28.0): `_pruefen_json()`, `test_ungueltiges_tempo`, `test_geltender_wert_wie_pruefen`; locals `gueltig`, `zeilen`, `variable`, `fehler`, `gezeigt`, `z` | `_check_json()`, `test_invalid_tempo`, `test_effective_value_as_in_check`; `valid`, `lines`, `variable`, `errors`, `shown`, `x` |
+| in `Einrichtung` (since v0.28.0): `test_einstellen_prueft_das_tempo`, `test_einstellen_meldet_was_gilt`; local `eigene` in `setUp` | `test_set_checks_the_tempo`, `test_set_reports_what_applies`; `own` |
 | `test_eintrag_von_windows_wird_erkannt` (in `Einrichtung`, since v0.25.0); locals `py`, `skript` | `test_entry_from_windows_is_recognized`; `py`, `script` |
 | class `Marke` | `Marker` |
 | `test_ohne_marke_nichts` | `test_without_marker_nothing` |
@@ -1122,7 +1163,7 @@ word; where a German word has two meanings, both are listed with their context.
 
 ## Rewritten, not translated
 
-Places in Stimmwerk `v0.25.0` that depend on German and get English replacements instead of a
+Places in Stimmwerk `v0.28.0` that depend on German and get English replacements instead of a
 translation. Line numbers refer to the upstream file at the tag.
 
 | Upstream place | What it does | English replacement |
@@ -1163,33 +1204,38 @@ translation. Line numbers refer to the upstream file at the tag.
 | `hoerfassung.py:123` `ordinal(n, ending)` | ordinal with a case ending | `ordinal(n, written)`: the word from `_ORD`, else the written form unchanged |
 | `hoerfassung.py:754-774` `_drop_english_quotes()` | besides dropping quotes it capitalizes every sentence start | the capitalization stays as `_sentence_case()`; the dropping is gone |
 | `werkzeuge/qwen.py:139` | `lang_code="german"` | `lang_code="english"` |
-| `werkzeuge/sprechdienst.py:287` sentence split | no split after `digit.` (German ordinals: `am 26. November`) | no split after common English abbreviations (`Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `No.`, `vs.`, `e.g.`, `i.e.`); English ordinals have no period |
-| `integrationen/claude-code/claude_sprechen.py:146-161` | headings and preambles quoted from `sprechen.md` | the English headings of `speak.md` |
-| `claude_sprechen.py:170-186` `HINWEISE`, `RUECKFRAGE`, `ERSATZ` | spoken notices | `Claude is waiting for your approval.`, `Claude is waiting for your input.`, `Claude has a question for you.`, `Done, the answer is in the text.` |
-| `claude_sprechen.py:193-195` `MARKE` | reads `sprechen` and, since v0.19.1, `speak`, the marker of voicemill | mirrored: reads `speak` and `sprechen`, the marker of Stimmwerk; the comment says the measurement (20 of 52) was taken in the opposite direction |
-| `claude_sprechen.py:215` `STOPPWORTE` | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
-| `claude_sprechen.py:618` `ansage()` | `Aus <Projekt>.` | `From <Project>.` |
-| `claude_sprechen.py:1554-1560`, `:2917` | replies of the mute switch and stop word | English sentences |
-| `claude_sprechen.py:2088` | `Hinweis`/`Hinweise` plural | `notice`/`notices` |
-| `claude_sprechen.py:244`, `:285`, `:2072`, `:2623` | `Stimmwerk.app` in the app path and the player messages; `Stimmwerk läuft aus …` | `voicemill.app`; `voicemill runs from …, first drag the app into the Applications folder` |
-| `claude_sprechen.py:2359` `pruefwert()` | salt bytes `b"leer"`, `b"datei\0"` | `b"empty"`, `b"file\0"`; the check value is only compared within one installation |
-| `claude_sprechen.py:1493` `_seit()` | mute time as `%d.%m. %H:%M` (German date order, no year) | `%Y-%m-%d %H:%M` (ISO, unambiguous in English) |
-| `claude_sprechen.py:2110-2113` `PORT_SKRIPT`, `:1974-1977` | path of the hook script of voicemill; `auch voicemill ist eingetragen …` | mirrored: `ORIGINAL_SCRIPT` with the path of the hook script of Stimmwerk; `Stimmwerk is registered too …`; the test asserts the mirrored sentence and a path of Stimmwerk |
-| `claude_sprechen.py:2463` comment `vor v0.21.0` | version in which the guard came | `before v0.3.0`, the voicemill release that ported it |
+| `werkzeuge/sprechdienst.py:290` sentence split | no split after `digit.` (German ordinals: `am 26. November`) | no split after common English abbreviations (`Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `No.`, `vs.`, `e.g.`, `i.e.`); English ordinals have no period |
+| `integrationen/claude-code/claude_sprechen.py:148-163` | headings and preambles quoted from `sprechen.md` | the English headings of `speak.md` |
+| `claude_sprechen.py:172-188` `HINWEISE`, `RUECKFRAGE`, `ERSATZ` | spoken notices | `Claude is waiting for your approval.`, `Claude is waiting for your input.`, `Claude has a question for you.`, `Done, the answer is in the text.` |
+| `claude_sprechen.py:195-197` `MARKE` | reads `sprechen` and, since v0.19.1, `speak`, the marker of voicemill | mirrored: reads `speak` and `sprechen`, the marker of Stimmwerk; the comment says the measurement (20 of 52) was taken in the opposite direction |
+| `claude_sprechen.py:219` `STOPPWORTE` | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
+| `claude_sprechen.py:622` `ansage()` | `Aus <Projekt>.` | `From <Project>.` |
+| `claude_sprechen.py:1558-1564`, `:2951` | replies of the mute switch and stop word | English sentences |
+| `claude_sprechen.py:2115` | `Hinweis`/`Hinweise` plural | `notice`/`notices` |
+| `claude_sprechen.py:248`, `:289`, `:2099`, `:2650` | `Stimmwerk.app` in the app path and the player messages; `Stimmwerk läuft aus …` | `voicemill.app`; `voicemill runs from …, first drag the app into the Applications folder` |
+| `claude_sprechen.py:2386` `pruefwert()` | salt bytes `b"leer"`, `b"datei\0"` | `b"empty"`, `b"file\0"`; the check value is only compared within one installation |
+| `claude_sprechen.py:1497` `_seit()` | mute time as `%d.%m. %H:%M` (German date order, no year) | `%Y-%m-%d %H:%M` (ISO, unambiguous in English) |
+| `claude_sprechen.py:2137-2140` `PORT_SKRIPT`, `:1996-1999` | path of the hook script of voicemill; `auch voicemill ist eingetragen …` | mirrored: `ORIGINAL_SCRIPT` with the path of the hook script of Stimmwerk; `Stimmwerk is registered too …`; the test asserts the mirrored sentence and a path of Stimmwerk |
+| `claude_sprechen.py:2490` comment `vor v0.21.0` | version in which the guard came | `before v0.3.0`, the voicemill release that ported it |
 | `integrationen/claude-code/sprechen.md:63-126` | rules for spoken German (`Du-Ansprache`, numbers as spoken German, `Täg`) | rules for spoken English; the rule "write by ear where the voice reads German" is dropped |
 | `stimmen/*.txt` | German reference texts | English reference texts (Phase 4) |
 | `tests/beispiel_pdf.py` | German sample script | English sample script with the English cases |
 | `tests/erwartet/*.txt` | expected German output | regenerated from the English sample |
 | tests asserting German strings (`test_claude_code.py`, `test_sprechdienst.py`) | `Aus Notizen.`, `Fertig, …`, stop words, `Gesprächsmodus: stumm hier …`, check output, markers before a question (`Version null Komma fünfzehn ist draußen.`), messages of `datei` (`Kein Rechner zum Rechnen`, `Kein Ton von`, since v0.24.0), messages of `einrichten.sh` in `test_linux.py` | English strings from the replacements above (`Version zero point fifteen is out.`, `No computer to compute`, `No sound from`), the English messages of `setup.sh` |
 | all scripts and docs | German messages, help texts, comments | English |
-| `app/Quellen/Stimmwerk/Texte.swift:7-114` | menu, messages and setup window, sample sentence | English texts of the same length and tone; sample sentence `This is how voicemill sounds when Claude answers.`; `Lokale deutsche Sprachausgabe` becomes `Local English speech output`, `/sprechen` becomes `/speak`, `vorlesen.sh` becomes `narrate.sh` |
-| `app/Quellen/Stimmwerk/Kern.swift:48` | `LANG` default `de_DE.UTF-8` | `en_US.UTF-8` |
+| `app/Quellen/Stimmwerk/Texte.swift:7-130` | menu, messages and setup window, sample sentence | English texts of the same length and tone; sample sentence `This is how voicemill sounds when Claude answers.`; `Lokale deutsche Sprachausgabe` becomes `Local English speech output`, `/sprechen` becomes `/speak`, `vorlesen.sh` becomes `narrate.sh` |
+| `app/Quellen/Stimmwerk/Kern.swift:49` | `LANG` default `de_DE.UTF-8` | `en_US.UTF-8` |
 | `app/Quellen/Stimmwerk/Einrichtung.swift:118`, `:139` | conflict recognized by `andere Installation` (text of `eintragen`); `Command /sprechen` | `other installation` (text of `register`); `Command /speak` |
-| `app/Quellen/Stimmwerk/Menue.swift:173` | levels shown as `FEHLER: `, `Hinweis: ` | `ERROR: `, `Notice: ` as in `check` |
+| `app/Quellen/Stimmwerk/Menue.swift:292` | levels shown as `FEHLER: `, `Hinweis: ` | `ERROR: `, `Notice: ` as in `check` |
 | `tests/test_zeiten.py:25-39`, `:60-70` | sample texts `Eins.`, `Zwei.`, `Erster Satz. Zweiter Satz.`, `Dritter Satz.` | `One.`, `Two.`, `First sentence. Second sentence.`, `Third sentence.` |
 | `app/Info.plist:6` | `CFBundleDevelopmentRegion` `de` | `en` |
 | `app/signieren.sh:9` | version example `0.19.1-dirty` instead of `0.20.0` | `0.2.0-dirty` instead of `0.3.0` |
 | `werkzeuge/modelle.py` messages | `Keine Verbindung zu Hugging Face …`, `Zu wenig Platz …`, `… wird schon geladen.` | `No connection to Hugging Face …`, `Too little space …`, `… is already being loaded.`; the tests assert the English sentences |
+| `app/Quellen/Stimmwerk/Texte.swift:24-26` `tempoEintrag()` | tempo with a decimal comma (`1,10 (Standard)`) | decimal point (`1.10 (default)`); `Identity.tempoValues` keeps the values as `set` writes them, as upstream |
+| `app/Quellen/Stimmwerk/Menue.swift:201` comment `Ein Kern vor v0.28.0` | version that brought `gilt` | `A core before v0.6.0`, the voicemill release that ports it |
+| `tests/test_claude_code.py:153` | README line starts with `- \`<name>\`: „` (German opening quote) | `- \`<name>\`: "` as in the English README |
+| `tests/test_atem.py:134-149` | error messages matched by `Länge`, `zusammenhängend`, `hinaus`, `Schlüssel` | `length`, `contiguous`, `beyond`, `keys`, words of the English messages in `breath.py` |
+| `tests/atem_referenz.py:86` comment `atem.py in v0.26.0` | last version with the PyTorch rebuild | `breath.py in v0.5.0`, the last voicemill release with it |
 
 Language-neutral (ported by glossary only): `.github/workflows/*.yml`, `.gitignore`, `LICENSE`,
 `requirements.txt`, `ruff.toml`, `einrichten.sh`, `sprechen.sh`, `vorlesen.sh`,
@@ -1200,7 +1246,9 @@ v0.21.0 also the code of `werkzeuge/modelle.py` and of `app/` except `Texte.swif
 in `Info.plist`, the version example in `signieren.sh` and `app/README.md`; since v0.22.1 also
 `werkzeuge/zeiten.py` and the new Swift files except the places listed above; since v0.25.0
 also `requirements-linux.txt`, `einrichten.sh` and `tests/test_linux.py` except their messages,
-and the Windows code of `claude_sprechen.py`.
+and the Windows code of `claude_sprechen.py`; since v0.27.0 the whole new `werkzeuge/atem.py`,
+`tests/atem_referenz.py` and `tests/test_atem.py` except the places listed above, and the
+reference values in `tests/erwartet/atem_referenz.json` (copied, keys translated).
 
 ## Deliberate differences
 
@@ -1226,12 +1274,15 @@ and the Windows code of `claude_sprechen.py`.
 | Volume measurement of `--louder 8` in the README (−14.0 LUFS, −1.3 dBTP, 2026-11-29) | not taken over | it was measured on the German `marketing.wav`; the English voices are not measured yet |
 | Test of the Mac app in two virtual machines (README, "How it was tested") and the measured deviation of the timings (0.02 s) | taken over, marked as tested on Stimmwerk | the app of voicemill has the same shell and core but has not been tested as an app on its own |
 | Linux and Windows (Stimmwerk v0.24.0 and v0.25.0): speed on the RTX 2000 Ada, memory on the card, the first sentence after a restart, the Windows test on 2026-11-30 | taken over, marked as measured or tested on Stimmwerk; README says that voicemill has not run on Linux or Windows yet | the code is the same, but voicemill was never run there |
-| Voice `colleague` (`kollege` upstream) | three runs with one description, run 2 discarded (it dropped "I'm" in the reference), the operator chose run 1 of the remaining two by ear; pitch range and the comparison with `marketing` not measured | upstream chose from six runs with three descriptions and measured pitch range and duration; the English voice was made like the other four voicemill voices (two valid candidates) |
+| Voice `colleague` (`kollege` upstream) | three runs with one description, run 2 discarded (it dropped "I'm" in the reference), the operator chose run 1 of the remaining two by ear; pitch range measured on 2026-11-30 (12.4 semitones), the comparison with `marketing` not | upstream chose from six runs with three descriptions and measured pitch range and duration; the English voice was made like the other four voicemill voices (two valid candidates) |
+| Voice `coworker` (`kollegin` upstream) | one English description, three runs, all three female and word for word; the operator chose run 3 by ear; raised by 3.0 dB to the loudness of `colleague.wav` (−20.8 LUFS); fundamental frequency and pitch range measured, the loudness of answers and the breath count not | upstream chose from nine runs with three descriptions (its two German descriptions gave male voices) and lowered its recording by 2.9 dB to the loudness of `kollege.wav`; the English description of upstream worked at once, so one description was enough |
+| Name `coworker` for `kollegin` | its own word | English has no female form of `colleague`; the operator chose the name on 2026-11-30 |
+| Measurements of the breath detection without PyTorch (25 files, blind listening comparison, Linux) and the size of the `.venv` (0.5 GB, Linux 3.4 GB) | taken over, marked as measured on Stimmwerk | the code is the same; voicemill compared old and new detection only on four English files (same breaths, same boundaries, 2026-11-30), and its `.venv` has not been rebuilt yet |
 | Package list date in `THIRD_PARTY_LICENSES.md` ("Included in the Mac app") | marked as read from the Stimmwerk bundle | `packages.lock` is the same; the package list of the voicemill bundle has not been read out yet |
 
 ## Voices
 
-Made on 2026-11-28 (`colleague` on 2026-11-30) with `mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit`
+Made on 2026-11-28 (`colleague` and `coworker` on 2026-11-30) with `mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit`
 (`lang_code="english"`, at most 400 tokens), two candidates per role, each cloned with the
 same sample text at tempo 1.2. The operator chose by ear. Every reference was transcribed back
 with Whisper large-v3 and matched its text word for word ("one" written as "1").
@@ -1245,9 +1296,12 @@ Every description includes "clear pronunciation in a neutral American accent".
 | `devotional` | candidate 1 | 14.9 s | 21.9 s | An American male speaker, older, deep, warm and gentle voice. Calm, reflective delivery like a pastor leading a quiet devotional: slow pace, relaxed intonation, thoughtful pauses, quiet intensity, never rushed and never theatrical. |
 | `marketing` | candidate 2 | 14.3 s | 21.8 s | An American male speaker, middle-aged, warm, natural voice. Calm conversational tone, close to the listener, like someone showing a colleague a tool at their desk: friendly, confident and low-key. |
 | `colleague` | candidate 1 of 3 (run 2 dropped "I'm" in the reference) | 12.9 s | 18.1 s | An American male speaker, middle-aged, calm, deep and dry voice. Matter-of-fact, focused tone like an experienced developer who briefly tells a colleague where things stand: even, relaxed, little pitch variation, no suspense pauses, questions sound like questions. |
+| `coworker` | candidate 3 of 3 (all three valid), raised by 3.0 dB to −20.8 LUFS | 13.8 s | 19.5 s | An American woman in her late thirties, calm, natural female voice in a low to medium pitch. Matter-of-fact, focused conversational tone, like an experienced software developer briefly telling a colleague the status: even, relaxed, little pitch variation, no dramatic pauses, questions sound like questions. |
 
 The reference texts are in `voices/<name>.txt`; `narrator` and `lecturer` share one, as in
-Stimmwerk. The sample text was two paragraphs, 64 words; for `colleague` two other paragraphs,
+Stimmwerk, and so do `colleague` and `coworker`, as `kollege` and `kollegin` upstream. The
+description of `coworker` follows the English description upstream gave `kollegin` (made with
+`.claude/sync/make_voice.py`); fundamental frequency 186 Hz against 94 Hz for `colleague`. The sample text was two paragraphs, 64 words; for `colleague` two other paragraphs,
 72 words, also transcribed back word for word. The reference of `colleague` sounds like an answer
 in Claude Code, as upstream: technical words (hook, release, commit) and a question at the end,
 because the cloned voice takes over the intonation of the recording. The recommended tempo of
@@ -1266,3 +1320,4 @@ One line per run: date, Stimmwerk tag from and to, voicemill version.
 | 2026-11-29 | v0.19.0 | v0.21.0 | 0.3.0 |
 | 2026-11-30 | v0.21.0 | v0.22.1 | 0.4.0 |
 | 2026-11-30 | v0.22.1 | v0.25.0 | 0.5.0 |
+| 2026-11-30 | v0.25.0 | v0.28.0 | 0.6.0 |

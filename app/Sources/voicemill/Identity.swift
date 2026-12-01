@@ -18,10 +18,17 @@ enum Identity {
     static let voicesDir = "voices"
 
     /// Defaults of the stop hook (VOICE, TEMPO, LOUDER in claude_speak.py); the sample sounds
-    /// like an answer
+    /// like an answer. sampleTempo applies to the sample of the setup, to the sample in the menu
+    /// as long as no valid tempo has been read, and marks the default in the menu Tempo
     static let defaultVoice = "colleague"
     static let sampleTempo = "1.1"
     static let sampleLouder = "8"
+
+    /// Choice in the menu Tempo; the core takes 0.5 to 2.0 (TEMPO_RANGE). Written the way set
+    /// writes them into the settings file
+    static let tempoValues = ["0.85", "0.9", "0.95", "1.0", "1.05", "1.1", "1.15", "1.2", "1.25"]
+    /// Area of the line with which check --json reports an invalid tempo
+    static let tempoArea = "Tempo"
 
     private static let home = FileManager.default.homeDirectoryForCurrentUser
     /// Directory of socket and state file (DEFAULT_SOCKET in speech_service.py)

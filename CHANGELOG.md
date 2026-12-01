@@ -5,6 +5,68 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-11-30: Voice coworker, tempo menu, breath detection without PyTorch
+
+Ported from Stimmwerk v0.25.0 to v0.28.0.
+
+### Added
+
+- **Voice `coworker`.** The counterpart of `colleague` with a female voice: the same
+  matter-of-fact conversational tone, the same reference text. Selectable in conversation mode
+  with `SPEAK_VOICE=coworker`, per project via `SPEAK_VOICES` or in the menu of the Mac app;
+  `colleague` stays the default. The description is in the README under "Your own voice".
+- **Test for every voice.** Each recording in `voices/` needs its text, mono 24 kHz and 10 to
+  20 seconds, and stands in the README under "Your own voice", in `THIRD_PARTY_LICENSES.md` and
+  in the list of voices in the README of the conversation mode.
+- **Menu "Tempo" in the Mac app.** Nine values from 0.85 to 1.25 in steps of 0.05, the one that
+  applies with a check mark. The choice writes `SPEAK_TEMPO` into the settings file, like `set`
+  in the terminal; "1.10 (default)" removes the line, so that the device follows a later change
+  of the default. A value set by hand outside the list stands as an entry of its own below, an
+  invalid one without a check mark and with a pointer to "Check".
+- **Field `effective` in `set --json`:** the value the Stop hook runs with after writing
+  (settings file, above it `env` from `settings.json`, above that the prefix before the Stop
+  hook), `null` if none sets it.
+- **Field `breaths` in the result of a job** (`--wait`, `last_job` in the status, log): the
+  number of attenuated breaths, `null` if nothing was attenuated.
+- **Tests of the breath detection** (`tests/test_breath.py`): unpickler with shared storage and
+  foreign content, features and network against values from the rebuild with PyTorch and
+  librosa (`tests/expected/breath_reference.json`, made with `tests/breath_reference.py`),
+  low-pass, short inputs, attenuation.
+
+### Changed
+
+- **The breath detection computes with numpy and scipy instead of PyTorch.** Network and
+  features of Respiro-en are rebuilt, a restricted unpickler reads the weights from the same
+  file, only after a verified checksum; if the file changes on Hugging Face, `breath.py` loads
+  the checked state. The Mac app now lowers the breath too; so far it spoke with breath,
+  because its bundle brings no PyTorch.
+- **Smaller setup.** torch, torchaudio and librosa drop out of `requirements.txt` and
+  `requirements-linux.txt`, scipy comes in. On Stimmwerk the `.venv` takes about 0.5 instead of
+  1.3 GB on the Mac, 3.4 instead of 4.5 GB on Linux; `setup.sh` no longer needs the CPU index
+  of PyTorch. An existing `.venv` keeps running; to get the space back, delete it and run
+  `./setup.sh` again.
+- **The speech service loads the weights of the breath detection at start** and reports
+  `"breath": "on"` only afterwards. If they are missing, say on the first start without
+  network, it speaks with breath and reports `"error"`. In the Mac app the first start after the
+  update loads 34 MB once for it.
+- **`models.py` always includes Respiro-en**, also in the app.
+- **The sample in the menu speaks at the tempo that applies** and plays once after a tempo is
+  chosen. So far it always spoke at 1.1. The listening test of the setup stays at 1.1.
+- **The check mark at voice and tempo follows the value that applies.** If `env` or the prefix
+  before the Stop hook overrides the choice, it stays on the value that applies, and the message
+  names the source. So far the check mark at the voice jumped to the chosen one, even when it
+  did not apply. If the value stands only before another hook, the app no longer reports an
+  override.
+
+### Fixed
+
+- **An invalid tempo made every answer fail silently.** `SPEAK_TEMPO=1,0` with a comma was
+  accepted by `set`, and an empty line `SPEAK_TEMPO=` in the file had the same effect: the speech
+  service then rejected every job. `set` now rejects every value outside 0.5 to 2.0, and `check`
+  reports an invalid tempo as an error in the area `Tempo`.
+- **Inputs under 30 ms** (480 samples at 16 kHz) aborted the detection with an error and turned
+  the attenuation off in the service until a restart. They now give no hits.
+
 ## [0.5.0] - 2026-11-30: Linux with an NVIDIA card, Windows in remote mode
 
 Ported from Stimmwerk v0.22.1 to v0.25.0.
@@ -267,6 +329,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.6.0]: https://github.com/fidpa/voicemill/releases/tag/v0.6.0
 [0.5.0]: https://github.com/fidpa/voicemill/releases/tag/v0.5.0
 [0.4.0]: https://github.com/fidpa/voicemill/releases/tag/v0.4.0
 [0.3.0]: https://github.com/fidpa/voicemill/releases/tag/v0.3.0

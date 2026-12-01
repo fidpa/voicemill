@@ -7,9 +7,9 @@ the repo or is fetched only during setup.
 
 ## Included in the repo
 
-### The voices `narrator`, `lecturer`, `devotional`, `marketing` and `colleague`
+### The voices `narrator`, `lecturer`, `devotional`, `marketing`, `colleague` and `coworker`
 
-`voices/narrator.wav`, `voices/lecturer.wav`, `voices/devotional.wav`, `voices/marketing.wav` and `voices/colleague.wav` are synthetic, made on 2026-11-28 (`colleague` on 2026-11-30) with the model
+`voices/narrator.wav`, `voices/lecturer.wav`, `voices/devotional.wav`, `voices/marketing.wav`, `voices/colleague.wav` and `voices/coworker.wav` are synthetic, made on 2026-11-28 (`colleague` and `coworker` on 2026-11-30) with the model
 [`mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit)
 (Qwen3-TTS, Apache 2.0) from a text description. They imitate no real person.
 The descriptions are in the README under "Your own voice". The German voices of Stimmwerk are
@@ -46,6 +46,34 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+`breath.py` computes the features in numpy the way librosa computes them: mel filters after
+Slaney, spectrum and level in dB. The computations follow librosa 1.0.0:
+
+```
+librosa, https://github.com/librosa/librosa
+
+ISC License
+
+Copyright (c) 2013--2026, librosa development team.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+`breath.py` rebuilds the Conformer after the structure of `torchaudio.models.Conformer`
+(torchaudio, BSD-2-Clause), without taking over its code. `tests/breath_reference.py` makes the
+reference values of the tests with PyTorch, torchaudio and librosa, which are installed by hand
+for that; `requirements.txt` does not contain them.
+
 ## Fetched during setup or on the first run
 
 These components are not in the repo and are not distributed with it. The terms of the
@@ -65,17 +93,15 @@ respective source apply.
 | [mlx-audio](https://github.com/Blaizzy/mlx-audio) | Qwen3-TTS on MLX | MIT |
 | [MLX](https://github.com/ml-explore/mlx) | computing on the Mac's GPU | MIT |
 | [PyMuPDF](https://github.com/pymupdf/PyMuPDF) | text from PDFs | AGPL-3.0 or commercial |
-| [PyTorch](https://github.com/pytorch/pytorch) | breath detection | Apache 2.0, with parts under BSD and other free licenses |
-| [torchaudio](https://github.com/pytorch/audio) | breath detection | BSD |
-| [librosa](https://github.com/librosa/librosa) | features for the breath detection | ISC |
+| [SciPy](https://github.com/scipy/scipy) | breath detection (resampling, filters) | BSD-3-Clause, with parts under other free licenses |
 | [transformers](https://github.com/huggingface/transformers), huggingface-hub | load models | Apache 2.0 |
 | [NumPy](https://github.com/numpy/numpy) | audio data | BSD-3-Clause, with parts under other free licenses |
 | [soundfile](https://github.com/bastibe/python-soundfile) | read and write WAV | BSD-3-Clause |
 | [sounddevice](https://github.com/spatialaudio/python-sounddevice) | playback of the speech service, brings PortAudio along | MIT; PortAudio also MIT |
 
 PyMuPDF is the reason for the AGPL of this repo. The license details come from the package
-data of the tested versions (checked for Stimmwerk on 2026-10-24, sounddevice on 2026-11-26;
-voicemill pins the same versions).
+data of the tested versions (checked for Stimmwerk on 2026-10-24, sounddevice on 2026-11-26,
+SciPy on 2026-11-30; voicemill pins the same versions).
 
 ### Additionally on Linux (from `requirements-linux.txt`)
 
@@ -84,8 +110,7 @@ voicemill pins the same versions).
 | [mlx-cuda-13](https://pypi.org/project/mlx-cuda-13/) | MLX via CUDA on an NVIDIA card | MIT |
 | nvidia-cublas, -cuda-runtime, -cuda-nvrtc, -cudnn-cu13, -cufft, -cusolver, -cusparse, -nccl-cu13, -nvjitlink | CUDA libraries that mlx-cuda-13 loads | proprietary (NVIDIA, `LicenseRef-NVIDIA-Proprietary`) |
 
-On Linux PyTorch and torchaudio come as a version without CUDA from the CPU index of PyTorch,
-with the same licenses as above. pip or uv installs the NVIDIA libraries from PyPI during setup;
+pip or uv installs the NVIDIA libraries from PyPI during setup;
 this repo neither contains nor distributes them. Details from the package data of the tested
 versions (checked for Stimmwerk on 2026-11-30; voicemill pins the same versions). On Linux
 ffmpeg, pandoc, tesseract and PortAudio (`libportaudio2`, MIT) come from the package manager of
@@ -99,7 +124,7 @@ the system.
 ## Included in the Mac app
 
 The DMG of the Mac app (`app/`) passes on what above is only fetched: its own Python and the
-packages from `app/packages.lock`, without PyTorch, torchaudio, librosa and PyMuPDF.
+packages from `app/packages.lock`, without PyMuPDF.
 `app/build.sh` puts the license files of all packages into
 `voicemill.app/Contents/Resources/Licenses/`. The app, too, loads the models only on the first
 start. The source code of the app is the tag of the respective release, including

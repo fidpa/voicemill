@@ -30,9 +30,10 @@ Design:
       come from qwen.py, so that there is only one Qwen path.
     - Tempo as in narrate.sh via ffmpeg atempo (pitch stays the same); without ffmpeg
       wsola computes it in numpy. Breath attenuated as there via breath.py; --keep-breath leaves
-      it unchanged. If breath.py or its model is missing (say without PyTorch in the
-      bundle of the app), the service speaks with breath, and the status reports
-      "breath": "missing" or "error".
+      it unchanged. The service loads the weights of the detection at start after the model
+      (load_time_s includes them). If they are missing (say without network and without
+      cache), the service speaks with breath, and the status reports "breath": "missing" or
+      "error".
     - --louder DB raises the voice, say against music in the background; a limiter in
       numpy keeps the peaks below LIMIT_DB (amplify, without ffmpeg). Without the option
       the level stays as produced.
@@ -66,6 +67,8 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     The reply to status names state, error, load_time_s, speaking, queue, last_job, plus
     version (VERSION in the bundle, empty in a clone), core (path of this file) and breath
     ("loading", "on", "missing", "error"; "unchecked" if the model did not load at all).
+    last_job (like the result with wait) names under breaths the attenuated breaths; null
+    means nothing was attenuated (keep_breath, attenuation off or failed).
     Next to the socket, as long as the service runs, lies speech_service.state with one JSON
     line {"state": "loading" | "ready" | "speaking" | "error", "pid": ..., "version": ...,
     "core": ...}, replaced with every change and deleted at the end. The Mac app watches it;
@@ -823,19 +826,27 @@ class Service:
                 self._state_report()
 
     def _breath_load(self):
-        """attenuate from breath.py, or None if the detection is missing (say without PyTorch in
-        the bundle of the app). The service then speaks without attenuation; the status names it."""
+        """attenuate from breath.py with its weights loaded, or None if the detection is missing.
+        It loads here and not with the first sentence: after an update the start thus fetches the
+        download, and the status says "on" only once the weights are there."""
         try:
-            from breath import attenuate
-        # Broad, because behind breath.py stand torch, torchaudio and librosa, which fail on import
-        # in many ways; each of these errors should cost only the attenuation, not the service.
-        # The status and check in the hook script name it
+            import breath
+        # Broad, because the import of numpy and scipy can fail in many ways; each of these
+        # errors should cost only the attenuation, not the service. The status and check in
+        # the hook script name it
         except Exception as e:
             log.warning("Breath attenuation not available, speaking with breath: %s", e)
             self.breath = "missing"
             return None
-        self.breath = "on" if attenuate is not None else "missing"
-        return attenuate
+        try:
+            breath.load()
+        # Just as broad: no network, nothing in the cache, a foreign file; the service speaks on
+        except Exception as e:
+            log.warning("Weights of the breath detection not loadable, speaking with breath: %s", e)
+            self.breath = "error"
+            return None
+        self.breath = "on"
+        return breath.attenuate
 
     def _speak(self, model, job: Job, ref_audio, ref_text: str, attenuate) -> None:
         # The lock is taken before the first chunk: if the job waits, the computing after it
@@ -894,6 +905,7 @@ class Service:
         first_audio = None
         compute = breath = audio_s = 0.0
         skipped = 0
+        breaths = None if attenuate is None else 0  # None: not attenuated
         for sentence, paragraph_end in plan:
             if job.target is None and LAST_PCM.with_name(MUTE).exists():
                 # Also for a job that arrived after the stop of the mute switch
@@ -915,7 +927,8 @@ class Service:
             if attenuate is not None:
                 t = time.monotonic()
                 try:
-                    audio, _ = attenuate(audio, qwen.SAMPLE_RATE)
+                    audio, n = attenuate(audio, qwen.SAMPLE_RATE)
+                    breaths += n
                 except Exception:
                     # Say the model of the detection cannot be loaded because the network is
                     # missing: the sentence then sounds with breath instead of the whole job
@@ -925,6 +938,7 @@ class Service:
                     log.exception("Breath not attenuated, off until the service restarts")
                     self.breath = "error"
                     self.attenuate = attenuate = None
+                    breaths = None
                 breath += time.monotonic() - t
             audio = postprocess(audio, job.tempo, job.louder)
             pause = PAUSE_PARAGRAPH if paragraph_end else PAUSE_SENTENCE
@@ -962,7 +976,7 @@ class Service:
         job.result = self.last = {
             "chunks": len(plan), "skipped": skipped,
             "first_audio_s": round(first_audio or 0.0, 2),
-            "compute_s": round(compute, 2), "breath_s": round(breath, 2),
+            "compute_s": round(compute, 2), "breath_s": round(breath, 2), "breaths": breaths,
             "audio_s": round(audio_s, 1), "aborted": job.over(self.round),
             "delivered": job.target is not None}
         log.info("Job: %s", json.dumps(self.last, ensure_ascii=False))

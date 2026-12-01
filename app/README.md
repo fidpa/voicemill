@@ -15,8 +15,9 @@ and what applies when both are on one Mac is described under [Clone and app](#cl
 Both use the same speech service via `~/Library/Caches/voicemill/speech_service.sock`. Only one
 runs at a time; whoever speaks first starts it from their core, and it then serves everyone.
 `speak.sh --status` names it in the field `core`. The service from the app knows no voices that
-exist only in the `voices/` of the clone, and without PyTorch it does not lower the breath;
-`check` reports that. It uses ffmpeg like the clone when it lies under `/opt/homebrew/bin`,
+exist only in the `voices/` of the clone. It lowers the breath like the clone; if the weights of
+the breath detection are missing (34 MB, loaded when the service starts), `check` reports that.
+It uses ffmpeg like the clone when it lies under `/opt/homebrew/bin`,
 otherwise it computes the tempo itself (WSOLA in numpy).
 
 ## Building
@@ -53,13 +54,30 @@ of the setup calls a command of the core and reads its JSON:
 | Setup, listening test; menu "Speak a sample", "Quit service" | `speak.sh` |
 | Setup, conversation mode; menu "Remove …" | `claude_speak.py register`, `unregister`, each with `--json` |
 | Menu "Voice" | `claude_speak.py set SPEAK_VOICE=… --json` |
+| Menu "Tempo" | `claude_speak.py set SPEAK_TEMPO=… --json` |
 | Menu "Mute", "Stop", "Replay" | `claude_speak.py key-mute`, `key-stop`, `replay` |
-| Menu "Check", choice of the core at start | `claude_speak.py check --json` |
+| Menu "Check"; at start the choice of the core, voice and tempo | `claude_speak.py check --json` |
 
 **Which core speaks:** if the hooks point to a clone (`hooks_core` from `check --json`), the app
-calls that one for sample, mute, stop, replay and voice, otherwise the core in the bundle. Set up
-and remove always concern the entries of the app. It starts the core with a `PATH` without
+calls that one for sample, mute, stop, replay, voice and tempo, otherwise the core in the bundle.
+Set up and remove always concern the entries of the app. It starts the core with a `PATH` without
 Homebrew (`/usr/bin:/bin:/usr/sbin:/sbin`) and only the variables it needs.
+
+**Voice and tempo:** the app reads both at start from the lines of `check --json` (area
+`Variable`). The check mark stands on the value the Stop hook runs with; after a choice the app
+takes it from `effective` of `set --json`. If `env` or a prefix in `settings.json` overrides the
+choice, the check mark stays, and a message names the source.
+
+The menu "Tempo" offers nine values from 0.85 to 1.25 (`Identity.tempoValues`). "1.10 (default)"
+removes the line from the settings file. Another value stands as an entry of its own below, an
+invalid one without a check mark and with a pointer to "Check". The sample in the menu speaks
+with the voice and tempo that apply, and plays once after a tempo is chosen. The listening test
+of the setup speaks at 1.1.
+
+Limits: what is changed in the terminal with `set` shows in the menu only after the app restarts.
+The app reads the settings file under its own `XDG_CONFIG_HOME`, and it does not see `SPEAK_TEMPO`
+or `SPEAK_VOICE` in the environment of the terminal Claude Code starts from. In remote mode the
+tempo of the device the session runs on applies, not that of the Mac with the app.
 
 **State at the symbol:** with every change the service writes `speech_service.state` next to its
 socket (docstring of `tools/speech_service.py`); the app watches this directory and

@@ -1,0 +1,1 @@
+I'm done, the tests pass. Two things are still missing: the hook for the start and a quick look at the release notes. The bug was in the configuration, not in the code. Should I prepare the commit?

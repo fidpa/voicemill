@@ -1,8 +1,8 @@
 // MenuBar.swift - symbol and menu in the menu bar
 //
 // Every entry calls a command of the core (plan, section 10). Which core, the hooks decide: if
-// they point to a clone, sample, mute, stop, replay and voice go there, otherwise into the
-// bundle. Set up and remove always concern the entries of the app.
+// they point to a clone, sample, mute, stop, replay, voice and tempo go there, otherwise into
+// the bundle. Set up and remove always concern the entries of the app.
 import AppKit
 import ServiceManagement
 
@@ -12,10 +12,21 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private let setup = SetupWindow()
     private var core = Core.bundle
     private var voice = Identity.defaultVoice
+    /// SPEAK_TEMPO as it applies to the Stop hook; nil: not set, the default applies
+    private var tempo: String?
+    /// check reports the tempo that applies as invalid (area Identity.tempoArea)
+    private var tempoInvalid = false
+    /// Whether the tempo has been read; otherwise the menu Tempo sets no check mark instead of
+    /// silently showing the default
+    private var tempoKnown = false
+    /// Counts the choices in the menu: a check that started before the last choice is outdated
+    /// (with ssh in the device choice it takes a few seconds)
+    private var reading = 0
 
     private let statusLine = NSMenuItem(title: Texts.serviceOff, action: nil, keyEquivalent: "")
     private lazy var muteEntry = entry(Texts.mute, #selector(muteToggle))
     private let voicesMenu = NSMenu()
+    private let tempoMenu = NSMenu()
     private lazy var loginEntry = entry(Texts.startAtLogin, #selector(loginToggle))
 
     func start() {
@@ -49,6 +60,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
         let voices = NSMenuItem(title: Texts.voice, action: nil, keyEquivalent: "")
         voices.submenu = voicesMenu
         menu.addItem(voices)
+        let tempos = NSMenuItem(title: Texts.tempo, action: nil, keyEquivalent: "")
+        tempos.submenu = tempoMenu
+        menu.addItem(tempos)
         menu.addItem(entry(Texts.speakSample, #selector(sample), "p"))
         menu.addItem(.separator())
         let mode = NSMenuItem(title: Texts.conversationMode, action: nil, keyEquivalent: "")
@@ -86,7 +100,39 @@ final class MenuBar: NSObject, NSMenuDelegate {
             e.state = name == voice ? .on : .off
             voicesMenu.addItem(e)
         }
+        tempoMenuFill()
         ServiceState.status { [weak self] status in self?.statusLineSet(status) }
+    }
+
+    private static func equal(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 0.001 }
+    private static let defaultTempo = Double(Identity.sampleTempo) ?? 1.1
+
+    /// Nine values from Identity.tempoValues; a value outside the list as an entry of its own
+    /// below, not clickable (without an action NSMenu disables it)
+    private func tempoMenuFill() {
+        tempoMenu.removeAllItems()
+        // nil: not set, so the default; set but not a number: no entry matches
+        let effective: Double? = tempo.map { Double($0) } ?? MenuBar.defaultTempo
+        var matched = false
+        for text in Identity.tempoValues {
+            let value = Double(text) ?? 0
+            let isDefault = MenuBar.equal(value, MenuBar.defaultTempo)
+            let e = entry(Texts.tempoEntry(value, isDefault: isDefault),
+                          #selector(tempoChoose(_:)))
+            e.representedObject = text
+            let matches = effective.map { MenuBar.equal($0, value) } ?? false
+            let checked = tempoKnown && !tempoInvalid && matches
+            e.state = checked ? .on : .off
+            matched = matched || checked
+            tempoMenu.addItem(e)
+        }
+        if tempoKnown, let tempo, tempoInvalid || !matched {
+            tempoMenu.addItem(.separator())
+            let title = tempoInvalid ? Texts.tempoInvalid(tempo) : Texts.tempoByHand(tempo)
+            let e = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            e.state = tempoInvalid ? .off : .on
+            tempoMenu.addItem(e)
+        }
     }
 
     private func statusLineSet(_ status: [String: Any]?) {
@@ -108,22 +154,58 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     /// Which core speaks: the one the hooks point to (check --json, hooks_core), else the
-    /// bundle. Plus the configured voice from the lines of check
+    /// bundle. Plus voice and tempo from the lines of check
     private func coreDetermine(done: @escaping ([String]) -> Void = { _ in }) {
         let bundle = Core.bundle
+        let start = reading
         Call.start(bundle.process(bundle.hookScript, ["check", "--json"])) { run in
             let json = run.json
             let hooks = json["hooks_core"] as? [String] ?? []
             self.core = hooks.count == 1 ? (Core.forScript(hooks[0]) ?? bundle) : bundle
-            self.voice = Identity.defaultVoice
-            for line in json["lines"] as? [[String: Any]] ?? [] {
-                let text = line["text"] as? String ?? ""
-                if line["area"] as? String == "Variable", text.hasPrefix("SPEAK_VOICE=") {
-                    self.voice = String(text.dropFirst("SPEAK_VOICE=".count))
-                }
+            // After a choice in the menu this result shows an old state
+            if self.reading == start {
+                self.settingsRead(json)
             }
             done(hooks)
         }
+    }
+
+    /// Voice and tempo from the lines under Variable; only lines of level ok, errors about the
+    /// tempo are in the area Identity.tempoArea
+    private func settingsRead(_ json: [String: Any]) {
+        voice = Identity.defaultVoice
+        tempo = nil
+        tempoInvalid = false
+        guard let lines = json["lines"] as? [[String: Any]] else {
+            tempoKnown = false
+            return
+        }
+        tempoKnown = true
+        for line in lines {
+            let text = line["text"] as? String ?? ""
+            let area = line["area"] as? String
+            let level = line["level"] as? String
+            if area == Identity.tempoArea, level == "error" {
+                tempoInvalid = true
+            }
+            guard area == "Variable", level == "ok" else { continue }
+            if text.hasPrefix("SPEAK_VOICE=") {
+                voice = String(text.dropFirst("SPEAK_VOICE=".count))
+            } else if text.hasPrefix("SPEAK_TEMPO=") {
+                tempo = String(text.dropFirst("SPEAK_TEMPO=".count))
+            }
+        }
+    }
+
+    /// Result of set --json: the value that applies to the Stop hook afterwards (nil: not set),
+    /// and whether it is the chosen one. A core before v0.6.0 returns no effective; then the
+    /// chosen value applies if nothing overrides, else the previous one stays
+    private static func applied(_ json: [String: Any], chosen: String?,
+                                previous: String?) -> (effective: String?, takesEffect: Bool) {
+        let sources = json["overridden"] as? [String] ?? []
+        let effective = json.keys.contains("effective") ? json["effective"] as? String
+            : (sources.isEmpty ? chosen : previous)
+        return (effective, effective == chosen)
     }
 
     // MARK: Entries
@@ -144,18 +226,55 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     @objc private func voiceChoose(_ sender: NSMenuItem) {
         let name = sender.title
+        reading += 1
         hook(["set", "SPEAK_VOICE=\(name)", "--json"]) { run in
             guard run.rc == 0 else { return self.report(Texts.errorTitle, run.message) }
-            self.voice = name
-            let sources = run.json["overridden"] as? [String] ?? []
-            if !sources.isEmpty {
-                self.report(Texts.overridden, Texts.overriddenText(sources))
+            let json = run.json
+            let (effective, takesEffect) = MenuBar.applied(json, chosen: name, previous: self.voice)
+            self.voice = effective ?? Identity.defaultVoice
+            let sources = json["overridden"] as? [String] ?? []
+            if !takesEffect && !sources.isEmpty {
+                self.report(Texts.overridden, Texts.overriddenText(Texts.theVoice, sources))
             }
         }
     }
 
+    /// The default removes the line, so that the device follows a later change of the default.
+    /// If the new tempo applies, the sample plays: whoever chooses a tempo wants to hear it
+    @objc private func tempoChoose(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        let isDefault = Double(text).map { MenuBar.equal($0, MenuBar.defaultTempo) } ?? false
+        if isDefault && tempoKnown && tempo == nil { return }  // applies already
+        let chosen: String? = isDefault ? nil : text
+        reading += 1
+        hook(["set", "SPEAK_TEMPO=\(chosen ?? "")", "--json"]) { run in
+            guard run.rc == 0 else { return self.report(Texts.errorTitle, run.message) }
+            let json = run.json
+            let (effective, takesEffect) = MenuBar.applied(json, chosen: chosen, previous: self.tempo)
+            self.tempo = effective
+            if takesEffect {
+                self.tempoKnown = true
+                self.tempoInvalid = false
+                self.sample()
+                return
+            }
+            let sources = json["overridden"] as? [String] ?? []
+            if !sources.isEmpty {
+                self.report(Texts.overridden, chosen == nil
+                    ? Texts.overriddenRemovedText(Texts.theTempo, sources)
+                    : Texts.overriddenText(Texts.theTempo, sources))
+            }
+        }
+    }
+
+    /// Tempo of the sample: the one that applies, as long as it has been read and is valid
+    private var sampleTempo: String {
+        guard tempoKnown, !tempoInvalid, let tempo else { return Identity.sampleTempo }
+        return tempo
+    }
+
     @objc private func sample() {
-        Call.start(core.speak(["-v", voice, "-t", Identity.sampleTempo,
+        Call.start(core.speak(["-v", voice, "-t", sampleTempo,
                                "--louder", Identity.sampleLouder, Texts.sampleSentence])) { run in
             if run.rc != 0 { self.report(Texts.errorTitle, run.message) }
         }

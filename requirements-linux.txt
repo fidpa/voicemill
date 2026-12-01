@@ -1,8 +1,6 @@
 # Linux x86_64 with an NVIDIA card (driver 580 or newer), MLX computes via CUDA 13. Tested with
 # these versions (2026-11-30 on Stimmwerk, Ubuntu, Python 3.12, RTX 2000 Ada). Same pins as in
-# requirements.txt, only mlx with CUDA and torch without CUDA: the breath model computes on the
-# CPU, and torch with CUDA would bring a second set of CUDA libraries. torch and torchaudio come
-# therefore from the CPU index of PyTorch, which setup.sh passes.
+# requirements.txt, only mlx with CUDA; the breath detection computes with numpy and scipy on the CPU.
 mlx-audio==0.6.1
 mlx[cuda13]==0.32.4
 transformers==5.20.2
@@ -11,7 +9,6 @@ numpy==2.5.4
 soundfile==0.14.0
 # Playback of the speech service; needs PortAudio from the system (libportaudio2)
 sounddevice==0.5.6
-torch==2.14.1+cpu
-torchaudio==2.11.0+cpu
-librosa==1.0.0
+# Breath detection (breath.py, resampling)
+scipy==1.18.1
 pymupdf==1.26.6

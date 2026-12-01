@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import importlib.util
 import json
 import os
 import shutil
@@ -38,8 +37,7 @@ from pathlib import Path
 
 import qwen
 
-# breath.py loads Respiro-en by itself with the first sentence; it belongs only when the
-# detection can run (torch and librosa are present)
+# Respiro-en for the breath detection; breath.py also loads it itself when the service starts
 BREATH_MODEL = ("DongYANG/Respiro-en", ["respiro-en.pt"])
 RESERVE = 500 * 1024 * 1024  # bytes that should stay free after the download
 TICK = 0.5  # seconds between two progress messages
@@ -49,10 +47,7 @@ HUB = ("huggingface.co", 443)
 def models() -> list[tuple[str, list[str]]]:
     """(repo, file patterns) for every model the service needs."""
     from mlx_audio.utils import DEFAULT_ALLOW_PATTERNS  # the same patterns as load_model
-    entries = [(qwen.MODEL, list(DEFAULT_ALLOW_PATTERNS))]
-    if importlib.util.find_spec("torch") and importlib.util.find_spec("librosa"):
-        entries.append(BREATH_MODEL)
-    return entries
+    return [(qwen.MODEL, list(DEFAULT_ALLOW_PATTERNS)), BREATH_MODEL]
 
 
 def cache_dir(repo: str) -> Path:

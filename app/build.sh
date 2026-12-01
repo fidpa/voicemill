@@ -149,7 +149,7 @@ sed -e "s/@NAME@/${NAME}/g" -e "s/@IDENTIFIER@/${IDENTIFIER}/g" -e "s/@VERSION@/
 plutil -lint -s "${BUNDLE}/Contents/Info.plist" || error "Info.plist invalid"
 
 step "Check"
-"${PY}" -I -c "import mlx.core, mlx_audio, sounddevice, soundfile, numpy, transformers" \
+"${PY}" -I -c "import mlx.core, mlx_audio, sounddevice, soundfile, numpy, scipy.signal, transformers" \
     || error "Packages in the bundle cannot be imported"
 python3 -I "${APP_DIR}/check_bundle.py" check "${BUNDLE}" "${MACOS_MIN}" \
     || error "Bundle does not meet the requirements (findings above)"

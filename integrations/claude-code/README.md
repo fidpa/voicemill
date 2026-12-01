@@ -260,7 +260,9 @@ notification hook read the same values. A variable in the environment or as a pr
 before the file. `SPEAK_OFF` does not belong in the file, it would mute the whole device; it
 stays in the environment of the service without a user. Lines that do not count (unknown name,
 open quotation mark, `export` in front) the hook reports on stderr and `check` as an error; the
-rest still counts.
+rest still counts. A tempo that is not a number from 0.5 to 2.0 (say `1,0` with a comma) the
+speech service rejects, and every answer would stay silent; `check` reports it in the area
+`Tempo`.
 
 No shell reads the file: `~` and `$HOME` stay as they are written. For `SPEAK_REMOTE_REPO`
 that is right, `~/` there means the home on the Mac. Give your own player in `SPEAK_PLAYER` with
@@ -268,10 +270,10 @@ the full path, the hook would not find `~/bin/player`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SPEAK_VOICE` | `colleague` | voice from `voices/`, matter-of-fact conversational tone |
+| `SPEAK_VOICE` | `colleague` | voice from `voices/`, matter-of-fact conversational tone; `coworker` sounds the same with a female voice |
 | `SPEAK_VOICES` | empty | voice per project, pairs `project=voice`, see below |
 | `SPEAK_ANNOUNCE` | empty | `0`: no "From <Project>." when the speaking session changes |
-| `SPEAK_TEMPO` | `1.1` | speaking tempo, 0.5 to 2.0 |
+| `SPEAK_TEMPO` | `1.1` | speaking tempo, 0.5 to 2.0; in the Mac app selectable in the menu "Tempo" |
 | `SPEAK_LOUDER` | `8` | gain in dB, 0 to 15, with limiter |
 | `SPEAK_INTERRUPT` | empty | `1`: every new input aborts the running output, as up to Stimmwerk v0.6.1 |
 | `SPEAK_OFF` | empty | `1`: all hooks do nothing, for services without a user: no mode from the start, no sound, no stop word |
@@ -281,14 +283,14 @@ the full path, the hook would not find `~/bin/player`.
 
 **Voice per project:** `SPEAK_VOICES='voicemill=lecturer notes=narrator'` lets every named
 project speak with its voice, all others with `SPEAK_VOICE`. Project is the directory name that
-the announcement also names (last part of `CLAUDE_PROJECT_DIR`), in upper or lower case. Five
-voices come with the repo, `colleague`, `devotional`, `lecturer`, `narrator` and `marketing`; your own go
+the announcement also names (last part of `CLAUDE_PROJECT_DIR`), in upper or lower case. Six
+voices come with the repo, `colleague`, `coworker`, `devotional`, `lecturer`, `narrator` and `marketing`; your own go
 into `voices/`. The announcement "From <Project>." stays unless `SPEAK_ANNOUNCE=0` turns it off.
 `check` reports a part without `=` or a voice that does not exist in `voices/` as an error; the
 hook then speaks with `SPEAK_VOICE` instead of staying silent. In remote mode neither of the two
 checks the voice, because it lies in `voices/` on the Mac from `SPEAK_REMOTE`. The line belongs
 on every device the sessions run on, because the stop hook there chooses the voice. File mode
-keeps using the voice that `speak.md` names.
+keeps using the voice and the tempo that `speak.md` names.
 
 **Keep the service warm longer:** After the end of the service the next job loads the model
 again. In the log of a Mac running Stimmwerk the first sound then came after about 6 seconds
@@ -573,6 +575,7 @@ under `env`, over that those before the command of the stop hook. Per line it re
 | `Hooks` | which events call this script, Stop and UserPromptSubmit are required; plus variables that differ between the hooks (see below), hooks whose Python or script does not exist, several registered installations, duplicate entries and hooks of Stimmwerk next to it (then every answer would speak twice) |
 | `Command` | only on Windows and only as an error: `/speak` is an older copy, `register` renews it |
 | `Variable` | the settings the stop hook runs with |
+| `Tempo` | only as an error: `SPEAK_TEMPO` is not a number from 0.5 to 2.0, every answer fails |
 | `Version` | state of this clone (`git describe`), in the Mac app from the file `VERSION` |
 | `Compute` | with `SPEAK_REMOTE`: whether ssh answers, state of the clone there and state of the service; otherwise the service here. `off` is not an error, the first job starts it |
 | `Player` | in remote mode the player here |
@@ -594,7 +597,10 @@ reports them as missing.
 **Setting values:** `claude_speak.py set NAME=VALUE` writes a line into the settings file (see
 "Settings"), leaves comments and other lines alone and reports when `env` or a prefix in
 `settings.json` overrides the value; `NAME=` without a value removes the line. If the file is a
-symlink, the command writes its target.
+symlink, the command writes its target. It rejects a voice that does not exist and a tempo outside
+0.5 to 2.0 with exit 1. With `--json`, `effective` names the value the stop hook runs with
+afterwards (file, above it `env`, above that the prefix before the stop hook; `null` if none sets
+it); the Mac app sets its check mark from it.
 
 ## Symptoms
 

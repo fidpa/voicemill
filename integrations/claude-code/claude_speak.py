@@ -53,7 +53,8 @@ together is in README.md next to this file; here only what is needed to read the
   this script stays untouched and is a conflict. Before writing a backup is made; a symlink
   settings.json stays a symlink.
 - set writes a line into the settings file and reports when settings.json overrides the
-  value.
+  value, with --json also the value that applies to the Stop hook (effective). It rejects a
+  voice that does not exist and a tempo outside TEMPO_RANGE.
 - The SessionStart and the prompt hook prestart the service in mode on or file
   (speak.sh --prestart) if it runs here and is not started yet: the model loads while
   Claude writes.
@@ -75,7 +76,8 @@ comes before the file (config_apply):
                      ("voicemill=lecturer notes=narrator"); project is the directory name as
                      in the announcement, without a pair SPEAK_VOICE applies (project_voice)
     SPEAK_ANNOUNCE   0: no "From <Project>." when the session changes (default: announcement on)
-    SPEAK_TEMPO      speaking tempo 0.5 to 2.0 (default: 1.1)
+    SPEAK_TEMPO      speaking tempo 0.5 to 2.0 (default: 1.1); the menu of the app offers a
+                     choice from it (Identity.tempoValues)
     SPEAK_LOUDER     gain in dB, 0 to 15 (default: 8). The voices are at about
                      -21 LUFS; 8 dB with limiter bring them to about -14 LUFS, as loud as
                      music on streaming services, so that they stay audible next to it.
@@ -197,6 +199,8 @@ LOG_TIME = "%Y-%m-%d %H:%M:%S"
 MARKER = re.compile(r"<!--\s*(?:speak|sprechen)\s*:(.*?)-->", re.DOTALL | re.IGNORECASE)
 VOICE = "colleague"
 TEMPO = "1.1"
+# As in speech_service.py; a test keeps both equal. Outside it the service rejects every job
+TEMPO_RANGE = (0.5, 2.0)
 LOUDER = "8"
 TIMEOUT = 30  # seconds; speak.sh returns after accepting the job
 # Remote mode: the prompt hook has 10 s; ssh must not use them up when the Mac sleeps
@@ -1839,6 +1843,24 @@ def hooks_read(data: dict) -> tuple[dict[str, str], dict[str, list[str]],
     return environment, registered, prefixes
 
 
+def effective_value(name: str, file: dict[str, str], environment: dict[str, str],
+                    prefixes: dict[str, dict[str, str]]) -> str | None:
+    """Value the Stop hook runs with: the settings file, above it env from settings.json, above
+    that the prefix before the Stop hook; None if none sets it. The same order as in check, a
+    test keeps both equal. Only Claude Code knows the environment of the terminal."""
+    return {**file, **environment, **prefixes.get("Stop", {})}.get(name)
+
+
+def tempo_valid(value: str) -> bool:
+    """Whether the speech service accepts the tempo: a number in TEMPO_RANGE. nan and inf fail
+    the comparison."""
+    try:
+        number = float(value)
+    except ValueError:
+        return False
+    return TEMPO_RANGE[0] <= number <= TEMPO_RANGE[1]
+
+
 def _mismatches(environment: dict[str, str], prefixes: dict[str, dict[str, str]],
                 file: dict[str, str] | None = None) -> list[tuple[str, bool]]:
     """Variables that differ between the hooks that use them, as text and whether that is a
@@ -1993,6 +2015,11 @@ def check(as_json: bool = False) -> int:
     if off:
         report("Variable", "SPEAK_OFF=1: all hooks do nothing, meant for services without a user",
                notice=True)
+    # An area of its own: the Mac app reads the tempo from the lines under Variable
+    tempo = os.environ.get("SPEAK_TEMPO")
+    if tempo is not None and not tempo_valid(tempo):
+        report("Tempo", f"SPEAK_TEMPO={tempo!r} is not a number from {TEMPO_RANGE[0]} to "
+               f"{TEMPO_RANGE[1]}, every answer fails", True)
     pairs, invalid = voice_pairs(os.environ.get("SPEAK_VOICES", ""))
     available = available_voices()
     for part in invalid:
@@ -2688,8 +2715,10 @@ def setup(command: str, arguments: list[str]) -> int:
 
 def config_set(arguments: list[str]) -> int:
     """Set a line NAME=VALUE in the settings file, without VALUE remove it; other lines and
-    comments stay. Reports when settings.json overrides the value. Exit 0 written, 1 error,
-    2 wrong call."""
+    comments stay. Reports when settings.json overrides the value, and under effective the value
+    the Stop hook runs with afterwards (None: not set); the Mac app sets its check mark from it.
+    Rejects a voice that does not exist and an invalid tempo. Exit 0 written, 1 error, 2 wrong
+    call."""
     parser = argparse.ArgumentParser(prog="claude_speak.py set")
     parser.add_argument("assignment", metavar="NAME=VALUE")
     parser.add_argument("--json", action="store_true", help="result as JSON")
@@ -2721,6 +2750,9 @@ def config_set(arguments: list[str]) -> int:
     if name == "SPEAK_VOICE" and value and available_voices() \
             and value not in available_voices():
         return end(1, f"There is no voice {value} ({', '.join(sorted(available_voices()))})")
+    if name == "SPEAK_TEMPO" and value and not tempo_valid(value):
+        return end(1, f"Tempo {value} is not a number from {TEMPO_RANGE[0]} to "
+                      f"{TEMPO_RANGE[1]}")
     try:
         old = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
     except (OSError, UnicodeDecodeError) as e:
@@ -2746,6 +2778,8 @@ def config_set(arguments: list[str]) -> int:
     overridden = (["env in settings.json"] if name in environment else []) + \
         [f"the prefix before the {e} hook" for e, p in prefixes.items() if name in p]
     result["overridden"] = overridden
+    # The file read fresh, as the next hook reads it
+    result["effective"] = effective_value(name, config_read(path)[0], environment, prefixes)
     return end(0)
 
 

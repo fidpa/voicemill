@@ -46,13 +46,15 @@ jobs:
 
       # The read-aloud text needs only PyMuPDF, narration (MLX) stays out.
       # numpy and soundfile let the tests of the speech service (sentence splitting,
-      # protocol, stop per source) run along; without them they skip themselves. The
-      # versions come from requirements.txt, so that they stand only there.
-      - name: Install PyMuPDF, numpy, soundfile
+      # protocol, stop per source) run along, scipy those of the breath detection; without
+      # them they skip themselves. The versions come from requirements.txt, so that they
+      # stand only there.
+      - name: Install PyMuPDF, numpy, soundfile, scipy
         run: |
           pip install "$(grep -E '^pymupdf==' requirements.txt)" \
                       "$(grep -E '^numpy==' requirements.txt)" \
-                      "$(grep -E '^soundfile==' requirements.txt)"
+                      "$(grep -E '^soundfile==' requirements.txt)" \
+                      "$(grep -E '^scipy==' requirements.txt)"
 
       # Two tests always skip themselves here (one needs mlx-audio). More means: a test
       # silently lost a dependency, and the CI checks less than it shows.
@@ -91,8 +93,8 @@ jobs:
 
       # The README promises tested package versions. An entry without == would
       # silently break that promise. Extras ([cuda13]) and local versions
-      # (+cpu) are allowed, options such as --extra-index-url are not: setup.sh
-      # passes the index.
+      # (+cpu) are allowed, options such as --extra-index-url are not: only the
+      # index of PyPI is needed.
       - name: Every requirement must be pinned with ==
         run: |
           for file in requirements.txt requirements-linux.txt; do

@@ -728,7 +728,7 @@ class SpeakerSurvives(unittest.TestCase):
             "mlx_audio.tts.utils": module("mlx_audio.tts.utils", load_model=lambda _: object()),
             "mlx_audio.utils": module("mlx_audio.utils",
                                       load_audio=lambda *_, **__: np.zeros(10, np.float32)),
-            "breath": module("breath", attenuate=None),
+            "breath": module("breath", attenuate=None, load=lambda: None),
         }
         service = speech_service.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
         spoken: list[str] = []
@@ -874,6 +874,30 @@ class Deliver(unittest.TestCase):
                 self.assertLogs("speech_service", "INFO"):
             self.service._speak(None, job, None, "", None)
         self.assertTrue(job.result["aborted"])
+
+    def _breaths(self, attenuate):
+        # Closed caller: after the first chunk the job ends, and by then it is attenuated
+        self.caller.close()
+        chunk = self.np.zeros(self.rate // 10, self.np.float32)
+        job = self._job()
+        with unittest.mock.patch.object(self.s.qwen, "synthesize_chunk", return_value=chunk), \
+                self.assertLogs("speech_service", "INFO"):
+            self.service._speak(None, job, None, "", attenuate)
+        return job.result["breaths"]
+
+    def test_result_counts_the_breaths(self):
+        self.assertEqual(self._breaths(lambda audio, sr: (audio, 2)), 2)
+
+    def test_without_attenuation_the_breaths_are_null(self):
+        # null, not 0: "not searched" is something else than "nothing found"
+        self.assertIsNone(self._breaths(None))
+
+    def test_failed_attenuation_sets_the_breaths_to_null(self):
+        def broken(audio, sr):
+            raise RuntimeError("weights not loadable")
+
+        self.assertIsNone(self._breaths(broken))
+        self.assertEqual(self.service.breath, "error")
 
     def test_stop_releases_a_hung_send(self):
         # If the caller no longer reads (network gone, player hangs), sendall waited until
@@ -1100,11 +1124,35 @@ class Bundle(unittest.TestCase):
         self.assertIn("version", reply)
 
     def test_without_breath_py_the_service_speaks_with_breath(self):
-        # None in sys.modules makes the import fail, like a missing torch in the bundle
+        # None in sys.modules makes the import fail, like a broken scipy in the bundle
         with unittest.mock.patch.dict(sys.modules, {"breath": None}), \
                 self.assertLogs("speech_service", "WARNING"):
             self.assertIsNone(self.service._breath_load())
         self.assertEqual(self.service.breath, "missing")
+
+    def _breath_fake(self, load):
+        import types
+        fake = types.ModuleType("breath")
+        fake.load = load
+        fake.attenuate = lambda audio, sr: (audio, 0)
+        return fake
+
+    def test_without_weights_the_service_speaks_with_breath(self):
+        # Say after an update without network: the weights are missing from the cache
+        def load():
+            raise OSError("no connection to Hugging Face")
+
+        with unittest.mock.patch.dict(sys.modules, {"breath": self._breath_fake(load)}), \
+                self.assertLogs("speech_service", "WARNING"):
+            self.assertIsNone(self.service._breath_load())
+        self.assertEqual(self.service.breath, "error")
+
+    def test_breath_on_only_after_the_weights(self):
+        loaded: list[bool] = []
+        fake = self._breath_fake(lambda: loaded.append(True))
+        with unittest.mock.patch.dict(sys.modules, {"breath": fake}):
+            self.assertIs(self.service._breath_load(), fake.attenuate)
+        self.assertEqual((loaded, self.service.breath), ([True], "on"))
 
     def test_without_model_the_breath_stays_unchecked(self):
         # breath.py loads only after the model; "missing" would claim something nobody checked

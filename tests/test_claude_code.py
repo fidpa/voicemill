@@ -105,6 +105,56 @@ class Defaults(unittest.TestCase):
         self.assertEqual((values.get("defaultVoice"), values.get("sampleTempo"),
                           values.get("sampleLouder")), (VOICE, TEMPO, LOUDER))
 
+    def test_tempo_values_of_the_app(self):
+        # The menu Tempo of the app: nine values 0.05 apart, each valid, the default among them
+        # (otherwise the entry "(default)" would be missing), and TEMPO_RANGE as in the service
+        import re
+        from decimal import Decimal
+        from itertools import pairwise
+
+        from claude_speak import TEMPO, TEMPO_RANGE, tempo_valid
+        repo = SCRIPT.parent.parent.parent
+        identity = (repo / "app" / "Sources" / "voicemill" / "Identity.swift").read_text(
+            encoding="utf-8")
+        items = re.search(r"static let tempoValues = \[([^\]]*)\]", identity)
+        self.assertIsNotNone(items)
+        values = re.findall(r'"([^"]*)"', items.group(1))
+        self.assertEqual(len(values), 9, values)
+        self.assertTrue(all(tempo_valid(v) for v in values), values)
+        gaps = {Decimal(b) - Decimal(a) for a, b in pairwise(values)}
+        self.assertEqual(gaps, {Decimal("0.05")}, values)
+        self.assertIn(TEMPO, values)
+        service = (repo / "tools" / "speech_service.py").read_text(encoding="utf-8")
+        limits = re.findall(r"if not (\S+) <= (?:args\.)?tempo <= (\S+):", service)
+        self.assertEqual(len(limits), 2, limits)
+        for low, high in limits:
+            self.assertEqual((float(low), float(high)), TEMPO_RANGE)
+
+    def test_every_voice_complete_and_documented(self):
+        # Every voice needs recording and text, mono 24 kHz, 10 to 20 seconds (README, "Your
+        # own voice"), and stands with its description in the README, in the list of licenses
+        # and in the list of included voices in the README of the conversation mode
+        import wave
+
+        repo = SCRIPT.parent.parent.parent
+        readme = (repo / "README.md").read_text(encoding="utf-8")
+        licenses = (repo / "THIRD_PARTY_LICENSES.md").read_text(encoding="utf-8")
+        conversation = (repo / "integrations" / "claude-code" / "README.md").read_text(
+            encoding="utf-8")
+        names = sorted(p.stem for p in (repo / "voices").glob("*.wav"))
+        self.assertIn("coworker", names)
+        for name in names:
+            with self.subTest(voice=name):
+                text = (repo / "voices" / f"{name}.txt").read_text(encoding="utf-8").strip()
+                self.assertTrue(text)
+                with wave.open(str(repo / "voices" / f"{name}.wav"), "rb") as w:
+                    self.assertEqual((w.getnchannels(), w.getframerate()), (1, 24000))
+                    self.assertTrue(10 <= w.getnframes() / w.getframerate() <= 20)
+                # assertTrue instead of assertIn: the message would otherwise print the whole file
+                self.assertTrue(f'- `{name}`: "' in readme, "README.md, Your own voice")
+                self.assertTrue(f"`voices/{name}.wav`" in licenses, "THIRD_PARTY_LICENSES.md")
+                self.assertTrue(f"`{name}`" in conversation, "integrations/claude-code/README.md")
+
 
 class Hook(unittest.TestCase):
     def setUp(self):
@@ -2081,6 +2131,61 @@ class Check(unittest.TestCase):
         self.assertNotIn("asleep", out)
         self.assertNotIn("terminal", out)
 
+    def _check_json(self) -> tuple[int, dict]:
+        run = subprocess.run([sys.executable, str(SCRIPT), "check", "--json"],
+                             stdin=subprocess.DEVNULL, text=True, capture_output=True,
+                             env=self.env, timeout=30)
+        return run.returncode, json.loads(run.stdout.splitlines()[-1])
+
+    def test_invalid_tempo(self):
+        # The Mac app reads the tempo from the line under Variable; the error line stands in an
+        # area of its own, otherwise the app would read it as the tempo
+        self._default()
+        file = self.tmp / ".config" / "voicemill" / "speak.conf"
+        file.parent.mkdir(parents=True)
+        for value, valid in (("1,0", False), ("''", False), ("1.0", True), ("2.0", True)):
+            with self.subTest(value=value):
+                file.write_text(f"SPEAK_TEMPO={value}\n", encoding="utf-8")
+                rc, result = self._check_json()
+                lines = result["lines"]
+                variable = [x for x in lines if x["area"] == "Variable"
+                            and x["text"].startswith("SPEAK_TEMPO=")]
+                self.assertEqual(len(variable), 1, lines)
+                self.assertEqual(variable[0]["level"], "ok")
+                errors = [x for x in lines if x["area"] == "Tempo"]
+                self.assertEqual(len(errors), 0 if valid else 1, lines)
+                self.assertEqual(rc, 0 if valid else 1, lines)
+                if not valid:
+                    self.assertEqual(errors[0]["level"], "error")
+
+    def test_effective_value_as_in_check(self):
+        # set --json reports under effective the same value that check shows as Variable
+        import claude_speak
+        script = "python3 $HOME/vm/integrations/claude-code/claude_speak.py"
+        settings = {
+            "env": {"SPEAK_TEMPO": "1.15", "SPEAK_LOUDER": "5"},
+            "hooks": {"Stop": self._hook(f"SPEAK_REMOTE=mac SPEAK_TEMPO=1.2 {script} stop"),
+                      "UserPromptSubmit": self._hook(f"SPEAK_REMOTE=mac {script} prompt"),
+                      "Notification": self._hook(f"SPEAK_VOICE=lecturer {script} notification")}}
+        (self.tmp / ".claude").mkdir(exist_ok=True)
+        (self.tmp / ".claude" / "settings.json").write_text(json.dumps(settings),
+                                                            encoding="utf-8")
+        file = self.tmp / ".config" / "voicemill" / "speak.conf"
+        file.parent.mkdir(parents=True)
+        file.write_text("SPEAK_TEMPO=1.05\nSPEAK_LOUDER=7\nSPEAK_VOICE=devotional\n",
+                        encoding="utf-8")
+        _, result = self._check_json()
+        shown = dict(x["text"].split("=", 1) for x in result["lines"]
+                     if x["area"] == "Variable")
+        environment, _, prefixes = claude_speak.hooks_read(settings)
+        values, _ = claude_speak.config_read(file)
+        for name in ("SPEAK_TEMPO", "SPEAK_LOUDER", "SPEAK_VOICE", "SPEAK_ANNOUNCE"):
+            with self.subTest(name=name):
+                self.assertEqual(claude_speak.effective_value(name, values, environment, prefixes),
+                                 shown.get(name))
+        self.assertEqual(shown["SPEAK_TEMPO"], "1.2")
+        self.assertEqual(shown["SPEAK_VOICE"], "devotional")  # prefix only before Notification
+
     def test_hooks_read(self):
         import claude_speak
         environment, registered, prefixes = claude_speak.hooks_read({
@@ -2198,7 +2303,10 @@ class Setup(unittest.TestCase):
         self.config = self.tmp / "claude"
         self.config.mkdir()
         self.settings = self.config / "settings.json"
-        self.env = {**os.environ, "CLAUDE_CONFIG_DIR": str(self.config), "HOME": str(self.tmp),
+        # Without SPEAK_* from the environment of the developer: it would come before the
+        # settings file, and a device choice or remote mode would make check ask real devices
+        own = {k: v for k, v in os.environ.items() if not k.startswith("SPEAK_")}
+        self.env = {**own, "CLAUDE_CONFIG_DIR": str(self.config), "HOME": str(self.tmp),
                     "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
 
     def _run(self, *arguments: str) -> subprocess.CompletedProcess:
@@ -2345,6 +2453,45 @@ class Setup(unittest.TestCase):
         self.assertEqual(self._run("set", "DOES_NOT_EXIST=1").returncode, 2)
         self.assertEqual(self._run("set", "SPEAK_VOICE=nobody").returncode, 1)
         self.assertEqual(self._run("set").returncode, 2)
+
+    def test_set_checks_the_tempo(self):
+        # A tempo the service rejects would make every answer fail
+        conf = self.tmp / "xdg" / "voicemill" / "speak.conf"
+        for value in ("0.5", "0.85", "1.0", "2.0"):
+            with self.subTest(value=value):
+                rc, result = self._json("set", f"SPEAK_TEMPO={value}")
+                self.assertEqual(rc, 0, result)
+                self.assertEqual(conf.read_text(encoding="utf-8"), f"SPEAK_TEMPO={value}\n")
+        for value in ("1,0", "abc", "0.49", "2.01", "nan", "inf"):
+            with self.subTest(value=value):
+                rc, result = self._json("set", f"SPEAK_TEMPO={value}")
+                self.assertEqual(rc, 1, result)
+                self.assertIn("not a number", result["error"])
+                self.assertEqual(conf.read_text(encoding="utf-8"), "SPEAK_TEMPO=2.0\n")
+
+    def test_set_reports_what_applies(self):
+        # The Mac app sets its check mark from it: file, above it env, above that the prefix
+        # before Stop
+        rc, result = self._json("set", "SPEAK_TEMPO=1.2")
+        self.assertEqual((rc, result["effective"], result["overridden"]), (0, "1.2", []))
+        self._write({"env": {"SPEAK_TEMPO": "1.0"}})
+        rc, result = self._json("set", "SPEAK_TEMPO=1.25")
+        self.assertEqual((rc, result["effective"]), (0, "1.0"))
+        self.assertEqual(result["overridden"], ["env in settings.json"])
+        rc, result = self._json("set", "SPEAK_TEMPO=")
+        self.assertEqual((rc, result["effective"]), (0, "1.0"))
+        # A prefix only before the Notification hook does not override the answers
+        def hook(command: str) -> list:
+            return [{"hooks": [{"type": "command", "command": command}]}]
+
+        self._write({"hooks": {
+            "Stop": hook(f"{sys.executable} {SCRIPT} stop"),
+            "Notification": hook(f"SPEAK_TEMPO=0.9 {sys.executable} {SCRIPT} notification")}})
+        rc, result = self._json("set", "SPEAK_TEMPO=1.15")
+        self.assertEqual((rc, result["effective"]), (0, "1.15"))
+        self.assertEqual(result["overridden"], ["the prefix before the Notification hook"])
+        rc, result = self._json("set", "SPEAK_TEMPO=")
+        self.assertEqual((rc, result["effective"]), (0, None))
 
     def test_check_reports_double_installation_and_missing_script(self):
         own = f"{sys.executable} {SCRIPT} stop"

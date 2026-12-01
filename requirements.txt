@@ -7,7 +7,6 @@ numpy==2.5.4
 soundfile==0.14.0
 # Playback of the speech service (speak.sh), tested on 2026-11-26
 sounddevice==0.5.6
-torch==2.14.1
-torchaudio==2.11.0
-librosa==1.0.0
+# Breath detection (breath.py, resampling), tested on 2026-11-30
+scipy==1.18.1
 pymupdf==1.26.6

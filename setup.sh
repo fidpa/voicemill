@@ -6,15 +6,14 @@
 #
 # Needs: a Mac with Apple Silicon or Linux x86_64 with an NVIDIA card (driver 580 or newer,
 # compute capability 7.5 or higher), Python 3.10 to 3.12 (or uv), ffmpeg; on Linux also PortAudio
-# (libportaudio2). The .venv takes about 1.5 GB on the Mac. The speech models (about 3 GB) are
-# downloaded by the first call of narrate.sh or speak.sh.
+# (libportaudio2). The .venv takes about 0.5 GB on the Mac (measured on Stimmwerk, 2026-11-30).
+# The speech models (about 3 GB) are downloaded by the first call of narrate.sh or speak.sh.
 
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly DIR
 readonly VENV="${DIR}/.venv"
-readonly TORCH_CPU="https://download.pytorch.org/whl/cpu"
 readonly DRIVER_MIN=580
 readonly COMPUTE_MIN=75  # compute capability 7.5 times 10, lower limit of MLX via CUDA
 readonly FREE_MIN=6000  # MiB on the card, measured 7.2 GB at the peak (audiobook, Stimmwerk, 2026-11-30)
@@ -74,8 +73,7 @@ SYSTEM="$(uname -s)/$(uname -m)"
 case "${SYSTEM}" in
     Darwin/arm64)
         PACKAGES="${DIR}/requirements.txt"
-        INDEX=()
-        PROBE='import mlx_audio, torch, librosa, soundfile, fitz'
+        PROBE='import mlx_audio, scipy.signal, soundfile, fitz'
         command -v ffmpeg >/dev/null 2>&1 || error "ffmpeg missing: brew install ffmpeg"
         command -v pandoc >/dev/null 2>&1 || echo "Note: pandoc missing (brew install pandoc), only needed for .md, .docx, .odt, .epub" >&2
         PY_NOTICE="brew install python@3.12 (or uv: brew install uv)"
@@ -83,9 +81,8 @@ case "${SYSTEM}" in
     Linux/x86_64)
         linux_check
         PACKAGES="${DIR}/requirements-linux.txt"
-        INDEX=(--extra-index-url "${TORCH_CPU}")
         # Computes once for real on the card: import mlx_audio alone does not load mlx yet
-        PROBE='import mlx.core as mx, mlx_audio, torch, librosa, soundfile, fitz, sounddevice; mx.eval(mx.ones(4).sum())'
+        PROBE='import mlx.core as mx, mlx_audio, scipy.signal, soundfile, fitz, sounddevice; mx.eval(mx.ones(4).sum())'
         PY_NOTICE="sudo apt install python3.12 python3.12-venv (Fedora: sudo dnf install python3.12), or uv"
         ;;
     *)
@@ -97,10 +94,7 @@ if command -v uv >/dev/null 2>&1; then
     echo "Creating ${VENV} with uv ..."
     uv venv -q --python 3.12 "${VENV}" || error "uv venv failed"
     CREATED=1
-    # Otherwise uv takes every package only from the first index that has it; the CPU index of
-    # PyTorch also has requests, numpy and others in older versions
-    uv pip install -q --python "${VENV}/bin/python" ${INDEX[@]+"${INDEX[@]}"} \
-        ${INDEX[@]+--index-strategy unsafe-best-match} -r "${PACKAGES}" || error "Installation failed"
+    uv pip install -q --python "${VENV}/bin/python" -r "${PACKAGES}" || error "Installation failed"
 else
     py=""
     for candidate in python3.12 python3.11 python3.10; do
@@ -111,7 +105,7 @@ else
     "${py}" -m venv "${VENV}" || error "venv failed (on Linux the package ${py}-venv is often missing)"
     CREATED=1
     "${VENV}/bin/pip" install -q --upgrade pip \
-        && "${VENV}/bin/pip" install -q ${INDEX[@]+"${INDEX[@]}"} -r "${PACKAGES}" \
+        && "${VENV}/bin/pip" install -q -r "${PACKAGES}" \
         || error "Installation failed"
 fi
 

@@ -1,6 +1,6 @@
 # Packages of the app: names only. The versions come from ../requirements.txt, so that they stand
 # only there; app/packages.lock also pins the dependencies (uv pip compile).
-# Without torch, torchaudio, librosa (breath detection) and pymupdf (read-aloud text, stays in the clone).
+# Without pymupdf (read-aloud text, stays in the clone).
 mlx-audio
 mlx
 transformers
@@ -8,3 +8,4 @@ huggingface-hub
 numpy
 soundfile
 sounddevice
+scipy

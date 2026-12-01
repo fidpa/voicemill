@@ -19,6 +19,16 @@ enum Texts {
     static let stop = "Stop"
     static let replay = "Replay"
     static let voice = "Voice"
+    static let tempo = "Tempo"
+    /// Entry in the menu Tempo: decimal point, two places
+    static func tempoEntry(_ value: Double, isDefault: Bool) -> String {
+        let number = String(format: "%.2f", value)
+        return isDefault ? "\(number) (default)" : number
+    }
+    static func tempoByHand(_ text: String) -> String { "\(text) (set by hand)" }
+    static func tempoInvalid(_ text: String) -> String {
+        "\(text.isEmpty ? "empty" : text) (invalid, see Check)"
+    }
     static let speakSample = "Speak a sample"
     static let sampleSentence = "This is how voicemill sounds when Claude answers."
     static let conversationMode = "Conversation mode"
@@ -36,8 +46,14 @@ enum Texts {
     static let ok = "OK"
     static let cancel = "Cancel"
     static let overridden = "Saved, but not in effect yet"
-    static func overriddenText(_ sources: [String]) -> String {
-        "The voice is in the settings file. \(sources.joined(separator: ", ")) takes precedence."
+    static let theVoice = "The voice"
+    static let theTempo = "The tempo"
+    static func overriddenText(_ what: String, _ sources: [String]) -> String {
+        "\(what) is in the settings file. \(sources.joined(separator: ", ")) takes precedence."
+    }
+    static func overriddenRemovedText(_ what: String, _ sources: [String]) -> String {
+        "\(what) is no longer in the settings file. "
+            + "\(sources.joined(separator: ", ")) takes precedence."
     }
     static let checkTitle = "Check of the conversation mode"
     static let checkAllPresent = "All present."
@@ -104,8 +120,8 @@ enum Texts {
         + "voicemill, say a clone of the repo. Both at once would speak every answer twice."
     static let keep = "Keep"
     static let switchToApp = "Switch to the app"
-    static let keepText = "The app uses the registered installation for sample, mute and "
-        + "replay."
+    static let keepText = "The app uses the registered installation for sample, mute, stop, "
+        + "replay, voice and tempo."
     static let registered = "Registered."
 
     static let doneAlwaysOn = "Open Claude Code and ask a question. The first answer takes a "
