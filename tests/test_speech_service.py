@@ -757,6 +757,71 @@ class SpeakerSurvives(unittest.TestCase):
 
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
+class ForeignHistory(unittest.TestCase):
+    """Jobs of other devices (over ssh, with source) are written by the call with --deliver into
+    the history of this computer, via history_note from the hook script. HOME in the test dir."""
+
+    def setUp(self):
+        import speech_service
+        self.s = speech_service
+        self.tmp = Path(tempfile.mkdtemp(prefix="foreign"))
+        self.dir = self.tmp / ".cache" / "voicemill" / "history"
+        environment = {k: v for k, v in os.environ.items() if k != speech_service.HISTORY_NOTED}
+        self.env = unittest.mock.patch.dict(os.environ, {**environment, "HOME": str(self.tmp),
+                                                         "SSH_CONNECTION": "192.0.2.2 5 192.0.2.1 22"},
+                                            clear=True)
+        self.env.start()
+        # As in the real call: the hook script is not imported yet (on 2026-12-01 it worked
+        # upstream only in the test, because test_claude_code had loaded it already)
+        self.modules = unittest.mock.patch.dict(sys.modules)
+        self.modules.start()
+        sys.modules.pop("claude_speak", None)
+
+    def tearDown(self):
+        self.modules.stop()
+        self.env.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _entries(self) -> list[dict]:
+        return [json.loads(p.read_text(encoding="utf-8")) for p in self.dir.glob("*.json")]
+
+    def test_job_of_another_device(self):
+        self.s.note_foreign_job(" Hello. ", "lecturer", "session-b", "From My Project.")
+        [entry] = self._entries()
+        self.assertEqual({k: entry[k] for k in ("project", "voice", "source", "text", "silent")},
+                         {"project": "My Project", "voice": "lecturer", "source": "session-b",
+                          "text": "Hello.", "silent": ""})
+        # Without announcement (SPEAK_ANNOUNCE=0 there) only the project is missing
+        self.s.note_foreign_job("Two.", "colleague", "session-b", "")
+        self.assertEqual(sorted(e["project"] for e in self._entries()), ["", "My Project"])
+
+    def test_only_over_ssh_with_source_and_not_from_own_hook(self):
+        self.s.note_foreign_job("Sample.", "colleague", "", "")
+        with unittest.mock.patch.dict(os.environ, {self.s.HISTORY_NOTED: "1"}):
+            self.s.note_foreign_job("Hook.", "colleague", "abc", "From X.")
+        del os.environ["SSH_CONNECTION"]
+        self.s.note_foreign_job("Local.", "colleague", "abc", "From X.")
+        self.assertEqual(self._entries(), [])
+
+    def test_missing_hook_script_costs_only_the_entry(self):
+        with unittest.mock.patch.object(self.s, "HISTORY_SCRIPT", self.tmp / "missing.py"), \
+                self.assertLogs("speech_service", "WARNING"):
+            self.s.note_foreign_job("Hello.", "colleague", "abc", "From X.")
+        self.assertEqual(self._entries(), [])
+
+    def test_deliver_writes_before_the_audio(self):
+        argv = ["speech_service.py", "--deliver", "--source", "abc", "--announce", "From Notes.",
+                "Hello."]
+        with unittest.mock.patch.object(sys, "argv", argv), \
+                unittest.mock.patch.object(self.s, "service_start", return_value=True), \
+                unittest.mock.patch.object(self.s, "receive", return_value=0) as receive:
+            self.assertEqual(self.s.main(), 0)
+        receive.assert_called_once()
+        self.assertEqual([(e["project"], e["text"]) for e in self._entries()],
+                         [("Notes", "Hello.")])
+
+
+@unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
 class File(unittest.TestCase):
     """--file: the delivered sound lands as MP3 (via soundfile, without MP3 there as WAV) in the
     fixed directory, old files disappear. receive is replaced, no service runs."""

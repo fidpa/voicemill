@@ -93,16 +93,16 @@ class Models(unittest.TestCase):
 
     def _load(self, **replacement) -> tuple[int, list[dict]]:
         out = io.StringIO()
-        default = {"models": lambda: [("a/b", ["*.json"])],
+        default = {"models": lambda: [("a/b", ["*.json"], "abc123")],
                    "cache_dir": lambda repo: self.dir,
-                   "complete": lambda repo, patterns: False}
+                   "complete": lambda repo, patterns, revision=None: False}
         with unittest.mock.patch.multiple(self.m, **{**default, **replacement}), \
                 redirect_stdout(out):
             rc = self.m.load(True)
         return rc, [json.loads(line) for line in out.getvalue().splitlines()]
 
     def test_without_network_one_sentence_and_exit_1(self):
-        def no_network(repo, patterns):
+        def no_network(repo, patterns, revision=None):
             raise OSError("getaddrinfo failed")
         rc, events = self._load(total=no_network, hub_reachable=lambda deadline=5: False)
         self.assertEqual(rc, 1)
@@ -110,7 +110,7 @@ class Models(unittest.TestCase):
         self.assertIn("No connection", events[-1]["message"])
 
     def test_too_little_space(self):
-        rc, events = self._load(total=lambda repo, patterns: (10 ** 15, 0))
+        rc, events = self._load(total=lambda repo, patterns, revision=None: (10 ** 15, 0))
         self.assertEqual(rc, 1)
         self.assertIn("Too little space", events[-1]["message"])
 
@@ -122,24 +122,29 @@ class Models(unittest.TestCase):
 
     def test_progress_starts_at_what_is_already_there(self):
         # Wait briefly, so that the first message comes while the download is still running
-        rc, events = self._with_hub(lambda repo, allow_patterns, tqdm_class: time.sleep(0.2),
-                                    total=lambda repo, patterns: (100, 60))
+        revisions = []
+
+        def fetch(repo, revision, allow_patterns, tqdm_class):
+            revisions.append(revision)
+            time.sleep(0.2)
+        rc, events = self._with_hub(fetch, total=lambda repo, patterns, revision=None: (100, 60))
         self.assertEqual(rc, 0)
+        self.assertEqual(revisions, ["abc123"])  # the pinned revision arrives at the hub
         progress = [e["loaded"] for e in events if e["event"] == "progress"]
         self.assertEqual(progress[0], 60)
         self.assertEqual(progress[-1], 100)
         self.assertEqual(events[-1], {"event": "done"})
 
     def test_failed_download_one_sentence(self):
-        def fails(repo, allow_patterns, tqdm_class):
+        def fails(repo, revision, allow_patterns, tqdm_class):
             raise RuntimeError("checksum wrong")
-        rc, events = self._with_hub(fails, total=lambda repo, patterns: (100, 0),
+        rc, events = self._with_hub(fails, total=lambda repo, patterns, revision=None: (100, 0),
                                     hub_reachable=lambda deadline=5: True)
         self.assertEqual(rc, 1)
         self.assertIn("failed: checksum wrong", events[-1]["message"])
 
     def test_complete_loads_nothing(self):
-        rc, events = self._load(complete=lambda repo, patterns: True)
+        rc, events = self._load(complete=lambda repo, patterns, revision=None: True)
         self.assertEqual(rc, 0)
         self.assertEqual(events, [{"event": "done"}])
 

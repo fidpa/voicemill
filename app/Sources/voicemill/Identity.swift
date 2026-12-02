@@ -29,6 +29,28 @@ enum Identity {
     static let tempoValues = ["0.85", "0.9", "0.95", "1.0", "1.05", "1.1", "1.15", "1.2", "1.25"]
     /// Area of the line with which check --json reports an invalid tempo
     static let tempoArea = "Tempo"
+    /// Entries in the menu History; older ones are listed by history in the terminal
+    static let historyInMenu = 25
+
+    /// SF Symbols of the menu entries, all present since macOS 13 (minimum macOS is 15)
+    static let symbolStatus = "waveform"
+    static let symbolMute = "speaker.slash"
+    static let symbolStop = "stop"
+    static let symbolReplay = "arrow.counterclockwise"
+    static let symbolHistory = "clock.arrow.circlepath"
+    static let symbolVoice = "person.wave.2"
+    static let symbolTempo = "metronome"
+    static let symbolSample = "play"
+    static let symbolConversationMode = "bubble.left.and.bubble.right"
+    static let symbolSetUp = "gearshape"
+    static let symbolCheck = "checkmark.circle"
+    static let symbolRemove = "trash"
+    static let symbolQuitService = "power"
+    static let symbolLogin = "person.crop.circle.badge.checkmark"
+    static let symbolLog = "doc.text"
+    static let symbolAbout = "info.circle"
+    static let symbolUpdates = "arrow.down.circle"
+    static let symbolQuit = "xmark.circle"
 
     private static let home = FileManager.default.homeDirectoryForCurrentUser
     /// Directory of socket and state file (DEFAULT_SOCKET in speech_service.py)

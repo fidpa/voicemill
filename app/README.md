@@ -51,15 +51,17 @@ of the setup calls a command of the core and reads its JSON:
 | Shell | Command of the core |
 |---|---|
 | Setup, models | `tools/models.py check --json`, `load --json` |
-| Setup, listening test; menu "Speak a sample", "Quit service" | `speak.sh` |
+| Setup, listening test; menu "Speak a sample", "Quit service" (only with ⌥ when opening, like "Open log") | `speak.sh` |
 | Setup, conversation mode; menu "Remove …" | `claude_speak.py register`, `unregister`, each with `--json` |
 | Menu "Voice" | `claude_speak.py set SPEAK_VOICE=… --json` |
 | Menu "Tempo" | `claude_speak.py set SPEAK_TEMPO=… --json` |
 | Menu "Mute", "Stop", "Replay" | `claude_speak.py key-mute`, `key-stop`, `replay` |
+| Menu "History" | `claude_speak.py history --json --count 25`, a click `replay --id …`, "Delete history …" `history --delete --json` |
 | Menu "Check"; at start the choice of the core, voice and tempo | `claude_speak.py check --json` |
 
 **Which core speaks:** if the hooks point to a clone (`hooks_core` from `check --json`), the app
-calls that one for sample, mute, stop, replay, voice and tempo, otherwise the core in the bundle.
+calls that one for sample, mute, stop, replay, history, voice and tempo, otherwise the core in
+the bundle.
 Set up and remove always concern the entries of the app. It starts the core with a `PATH` without
 Homebrew (`/usr/bin:/bin:/usr/sbin:/sbin`) and only the variables it needs.
 

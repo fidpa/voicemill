@@ -74,6 +74,43 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 reference values of the tests with PyTorch, torchaudio and librosa, which are installed by hand
 for that; `requirements.txt` does not contain them.
 
+### Compute path for Windows (`tools/qwen3_tts_gguf/`)
+
+The directory is taken over from [Qwen3-TTS-GGUF](https://github.com/HaujetZhao/Qwen3-TTS-GGUF)
+(commit `74feb581`, only `qwen3_tts_gguf/inference/` without the parts for playback, recording,
+batch operation and PyTorch) and adapted, first by Stimmwerk; which differences there are is in
+the docstring of `tools/qwen3_tts_gguf/__init__.py`. The license lies next to it as `LICENSE`:
+
+```
+Qwen3-TTS-GGUF, https://github.com/HaujetZhao/Qwen3-TTS-GGUF
+
+MIT License
+
+Copyright (c) 2026 HaujetZhao
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+`inference/utils/mel.py` in it computes mel filters and spectrum like librosa by its own
+account; whether code was taken over is not checked. The license of librosa (ISC) is above with
+the breath detection.
+
 ## Fetched during setup or on the first run
 
 These components are not in the repo and are not distributed with it. The terms of the
@@ -85,6 +122,7 @@ respective source apply.
 |--------|-------|--------|
 | [`mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit) | speech with voice cloning | Apache 2.0 |
 | [`DongYANG/Respiro-en`](https://huggingface.co/DongYANG/Respiro-en) | detect breaths | MIT |
+| [`fidpa/stimmwerk-qwen3-tts-1.7b-base-gguf`](https://huggingface.co/fidpa/stimmwerk-qwen3-tts-1.7b-base-gguf) (only on Windows; the repo of Stimmwerk, the model files do not depend on the language) | speech with voice cloning via llama.cpp; converted from `Qwen/Qwen3-TTS-12Hz-1.7B-Base` (GGUF and ONNX), origin and checksums in the model card | Apache 2.0 (Copyright 2026 Alibaba Cloud) |
 
 ### Python packages (from `requirements.txt`, via pip or uv)
 
@@ -115,6 +153,21 @@ this repo neither contains nor distributes them. Details from the package data o
 versions (checked for Stimmwerk on 2026-11-30; voicemill pins the same versions). On Linux
 ffmpeg, pandoc, tesseract and PortAudio (`libportaudio2`, MIT) come from the package manager of
 the system.
+
+### Additionally on Windows (from `requirements-windows.txt` and from GitHub)
+
+| Component | Purpose | License |
+|-------------|-------|--------|
+| [ONNX Runtime](https://github.com/microsoft/onnxruntime) | decoder and encoders on the CPU | MIT |
+| [gguf](https://pypi.org/project/gguf/) | read GGUF files | MIT |
+| [tokenizers](https://github.com/huggingface/tokenizers) | text to tokens | Apache 2.0 |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) b10621 (`llama-b10621-bin-win-vulkan-x64.zip`, only the DLLs, to `.venv/llama/`) | talker and predictor on the graphics card via Vulkan | MIT |
+| LLVM OpenMP (`libomp.dll`, in the same ZIP) | computing on several CPU cores | Apache 2.0 with LLVM exception |
+
+`setup.sh` fetches the ZIP from the release page of llama.cpp and checks its SHA-256. The other
+packages of `requirements.txt` apply on Windows as above, without mlx, mlx-audio, transformers
+and sounddevice. Programs come there via winget: ffmpeg with ffplay (build by Gyan, GPL) and the
+Visual C++ runtime by Microsoft.
 
 ### Programs (via Homebrew)
 

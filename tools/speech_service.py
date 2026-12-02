@@ -45,7 +45,9 @@ Design:
       nothing but writes the audio sentence by sentence as 16-bit PCM (24 kHz, mono) to
       stdout. Called over ssh, a Mac or a Linux computer with an NVIDIA card computes this way
       for another device that plays the audio itself; queue and stop per source still
-      apply.
+      apply. If such a call comes over ssh and with --source, it writes the text into the
+      history of this computer (note_foreign_job), so that the answers of the other devices
+      also stand here in the menu of the app.
       With --file the call stores the audio as MP3 (via soundfile, else as WAV) in FILE_DIR
       and prints the path, for interfaces that play an audio file inside the answer
       (such as T3 Code on a phone). What the service plays itself it stores as PCM in
@@ -59,6 +61,12 @@ Design:
       sandbox (say from an agent tool) gets an error message instead of speech; hooks
       or a terminal start it outside. On Linux MLX computes via CUDA; without a card the
       loading aborts with a message instead of computing on the CPU.
+    - On Windows (WINDOWS) qwen_gguf.py computes via Vulkan, and there are no Unix sockets:
+      the service listens on 127.0.0.1 at a free port and writes port, token and PID into
+      the file address_path() next to the socket path. Every request carries the token;
+      without a matching one it rejects it. It plays nothing itself there, jobs come only
+      with deliver (or --file), the hook script plays the audio with ffplay as in remote
+      mode. A stop ends the generation there already in the middle of a sentence.
 
 Protocol: one JSON line per connection, one JSON line as the reply.
     {"cmd": "speak", "text": "...", "voice": "narrator", "tempo": 1.2, "louder": 0,
@@ -69,6 +77,7 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     ("loading", "on", "missing", "error"; "unchecked" if the model did not load at all).
     last_job (like the result with wait) names under breaths the attenuated breaths; null
     means nothing was attenuated (keep_breath, attenuation off or failed).
+    On Windows every request also carries "token" from the address file.
     Next to the socket, as long as the service runs, lies speech_service.state with one JSON
     line {"state": "loading" | "ready" | "speaking" | "error", "pid": ..., "version": ...,
     "core": ...}, replaced with every change and deleted at the end. The Mac app watches it;
@@ -86,7 +95,8 @@ Protocol: one JSON line per connection, one JSON line as the reply.
 """
 
 import argparse
-import fcntl
+import hmac
+import importlib.util
 import io
 import json
 import logging
@@ -94,6 +104,7 @@ import math
 import os
 import queue
 import re
+import secrets
 import shlex
 import signal
 import socket
@@ -105,10 +116,14 @@ import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import file_lock
 import numpy as np
 import qwen
 
 SCRIPT = Path(__file__).resolve()
+# Windows: TCP on 127.0.0.1 with a token instead of a Unix socket, playback only via deliver
+WINDOWS = sys.platform == "win32"
+ADDRESS_ATTEMPTS = 20  # Windows: attempts to replace the address file while it is open
 # Location per system. On Linux not under XDG_RUNTIME_DIR: the lock against a second service
 # lies next to the socket, and over ssh, cron or after logging out the variable or its
 # directory is missing; then two services would run with several GB each on the graphics card
@@ -153,6 +168,12 @@ FILE_AGE = 7 * 24 * 3600  # seconds; the next call deletes older files
 # Audio of the last own output, for "Replay" (claude_speak.py replay). The same place where a
 # player under the lock of the hook script records, therefore ~/.cache
 LAST_PCM = Path.home() / ".cache" / "voicemill" / "last.pcm"
+# History (note_foreign_job): written with history_note from the hook script, so that format
+# and place stand only there. In the bundle it lies at the same place (app/build.sh)
+HISTORY_SCRIPT = SCRIPT.parents[1] / "integrations" / "claude-code" / "claude_speak.py"
+HISTORY_NOTED = "SPEAK_HISTORY_NOTED"  # as in the hook script
+# Announcement of the hooks (announcement in the hook script): "From <Project>."
+ANNOUNCE_PROJECT = re.compile(r"From (.+?)\.?")
 # Mute switch of the hook script (/speak mute), in the same directory as LAST_PCM: while the
 # file lies there, the service plays nothing itself. Delivery goes on, the device that
 # plays then decides about the sound
@@ -173,6 +194,62 @@ log = logging.getLogger("speech_service")
 
 def socket_path() -> Path:
     return Path(os.environ.get("SPEECH_SERVICE_SOCKET") or DEFAULT_SOCKET)
+
+
+def address_path() -> Path:
+    """Windows: file with port, token and PID of the service, next to the socket path."""
+    return socket_path().with_suffix(".address")
+
+
+def _address_read() -> dict | None:
+    try:
+        address = json.loads(address_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(address, dict) or not isinstance(address.get("port"), int):
+        return None
+    return address
+
+
+def _address_write(address: dict) -> None:
+    """Atomically via an intermediate file. Windows replaces no file that a caller is reading
+    right now (PermissionError), hence in rounds."""
+    target = address_path()
+    new = target.with_name(f".{target.name}.{os.getpid()}")
+    new.write_text(json.dumps(address) + "\n", encoding="utf-8")
+    for _ in range(ADDRESS_ATTEMPTS):
+        try:
+            os.replace(new, target)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    new.unlink(missing_ok=True)
+    raise PermissionError(f"Address file cannot be replaced: {target}")
+
+
+def connect(timeout: float | None) -> socket.socket:
+    """Connection to the service; raises OSError if it does not listen. On Windows over TCP
+    to the port from the address file, otherwise over the Unix socket."""
+    if WINDOWS:
+        address = _address_read()
+        if address is None:
+            raise ConnectionRefusedError(f"No address in {address_path()}")
+        return socket.create_connection(("127.0.0.1", address["port"]), timeout=timeout)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect(str(socket_path()))
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+def _request_line(request: dict) -> bytes:
+    """Request as a JSON line; on Windows with the token from the address file."""
+    if WINDOWS:
+        request = {**request, "token": (_address_read() or {}).get("token", "")}
+    return (json.dumps(request, ensure_ascii=False) + "\n").encode()
 
 
 def core_version() -> str:
@@ -491,6 +568,9 @@ class Service:
         self.version = core_version()
         self.breath = "loading"  # "on", "missing", after an error "error", without model "unchecked"
         self.attenuate = None  # from breath.py, set after the model is loaded
+        self.model = None  # set by the speaker thread after loading
+        # Windows: every request must carry it (address file); otherwise unused
+        self.token = secrets.token_hex(16)
 
     # Network
     def run(self) -> int:
@@ -500,9 +580,7 @@ class Service:
         # without the lock is safely orphaned. The file hangs on self, because CPython would
         # otherwise close the descriptor by refcount and lose the lock.
         self._lock = open(self.path.with_suffix(".lock"), "w")
-        try:
-            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not file_lock.try_lock(self._lock):
             self._lock.close()
             log.info("Service already running: %s", self.path)
             return 0
@@ -510,21 +588,15 @@ class Service:
         try:
             # Inside try, so that an error while setting up (path too long, sandbox) also
             # frees socket and lock
-            self.path.unlink(missing_ok=True)
-            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            old = os.umask(0o077)
-            try:
-                server.bind(str(self.path))
-            finally:
-                os.umask(old)
-            server.listen(8)
+            server = self._server_open()
             server.settimeout(1.0)
             # signal.signal works only in the main thread; embedded in a thread (say in the
             # tests) the caller ends the service via end.set() or {"cmd": "quit"}
             if threading.current_thread() is threading.main_thread():
                 signal.signal(signal.SIGTERM, lambda *_: self.end.set())
-            log.info("Service listening on %s, ends after %g s without a job", self.path,
-                     self.idle)
+            place = (f"127.0.0.1:{server.getsockname()[1]} ({address_path()})" if WINDOWS
+                     else str(self.path))
+            log.info("Service listening on %s, ends after %g s without a job", place, self.idle)
             self._state_report()
 
             threading.Thread(target=self._speaker, daemon=True).start()
@@ -544,14 +616,52 @@ class Service:
         finally:
             if server is not None:
                 server.close()
-            self.path.unlink(missing_ok=True)
+            if WINDOWS:
+                address_path().unlink(missing_ok=True)
+            else:
+                self.path.unlink(missing_ok=True)
             self.state_file().unlink(missing_ok=True)
             if self.player is not None:
                 self.player.flush()
+            if self.model is not None and hasattr(self.model, "release"):
+                # Windows: ends the decoder process and frees the graphics card
+                self.model.release()
             # Only after removing the socket: as long as the lock holds, no second service
             # starts that would still find the socket
             self._lock.close()
         return 0
+
+    def _server_open(self) -> socket.socket:
+        """Listening Unix socket under self.path, only for the owner. On Windows TCP on
+        127.0.0.1 at a free port, bound exclusively; the address file with port and token only
+        once it listens."""
+        if WINDOWS:
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                # Otherwise another process could bind the same port as well. The option
+                # exists only on Windows; the tests run this path on Mac and Linux too
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                server.bind(("127.0.0.1", 0))
+                server.listen(8)
+                _address_write({"port": server.getsockname()[1], "token": self.token,
+                                "pid": os.getpid()})
+            except OSError:
+                server.close()
+                raise
+            return server
+        self.path.unlink(missing_ok=True)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o077)
+        try:
+            server.bind(str(self.path))
+            server.listen(8)
+        except OSError:
+            server.close()
+            raise
+        finally:
+            os.umask(old)
+        return server
 
     def state_file(self) -> Path:
         """File next to the socket with the state as a JSON line, for the Mac app: it watches
@@ -592,7 +702,10 @@ class Service:
             conn.settimeout(10)
             try:
                 request = json.loads(_read_line(conn))
-                reply = self._handle(request, conn)
+                if WINDOWS and not self._token_matches(request):
+                    reply = {"ok": False, "error": "Token missing or does not match"}
+                else:
+                    reply = self._handle(request, conn)
                 if reply is None:  # --deliver: header line and audio are already sent
                     return
             except (ValueError, OSError) as e:
@@ -604,6 +717,12 @@ class Service:
                 conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode())
             except OSError:
                 pass
+
+    def _token_matches(self, request) -> bool:
+        """Windows: on 127.0.0.1 every process of every user can connect; the token from the
+        address file (readable only in the profile of the user) shows it as authorized."""
+        token = request.get("token") if isinstance(request, dict) else None
+        return isinstance(token, str) and hmac.compare_digest(token.encode(), self.token.encode())
 
     def _handle(self, request: dict, conn: socket.socket | None = None) -> dict | None:
         if not isinstance(request, dict):
@@ -645,6 +764,9 @@ class Service:
             return {"ok": False, "error": str(e)}
         if deliver and (wait or conn is None):
             return {"ok": False, "error": "deliver does not work together with wait"}
+        if WINDOWS and not deliver:
+            return {"ok": False, "error": "On Windows the service does not play itself; "
+                                          "jobs only with deliver or --file"}
         if not text:
             return {"ok": False, "error": "No text"}
         if voice not in voices():
@@ -732,6 +854,9 @@ class Service:
                     except queue.Empty:
                         break
                 current = self.current
+                if current is not None:
+                    # On Windows this aborts the generation already in the middle of a sentence
+                    current.abort.set()
                 hit = "all"
             if current is not None and current.target is not None:
                 # With --deliver the speaker may hang in sendall if the caller no longer
@@ -763,12 +888,11 @@ class Service:
         start = time.monotonic()
         try:
             # Heavy imports only here: the socket is already up, and the caller does not
-            # have to wait for loading
-            from mlx_audio.tts.audio_player import AudioPlayer
-            from mlx_audio.tts.utils import load_model
-            from mlx_audio.utils import load_audio
+            # have to wait for loading. On Windows the service does not play itself
+            if not WINDOWS:
+                from mlx_audio.tts.audio_player import AudioPlayer
 
-            model = load_model(qwen.MODEL)
+            model = self.model = qwen.load_tts_model()
         except Exception as e:  # every loading error should reach the caller
             self.state, self.error = "error", f"Model cannot be loaded: {e}"
             # breath.py loads only after the model; whether it is there the service does not
@@ -780,8 +904,9 @@ class Service:
             return
         self.attenuate = self._breath_load()
         self.load_time = time.monotonic() - start
-        choose_output()
-        self.player = AudioPlayer(sample_rate=qwen.SAMPLE_RATE)
+        if not WINDOWS:
+            choose_output()
+            self.player = AudioPlayer(sample_rate=qwen.SAMPLE_RATE)
         self.state = "ready"
         self._state_report()
         log.info("Model loaded in %.1f s", self.load_time)
@@ -798,11 +923,7 @@ class Service:
             self._state_report()
             try:
                 if job.voice not in refs:
-                    refs[job.voice] = (
-                        load_audio(str(qwen.VOICES_DIR / f"{job.voice}.wav"),
-                                   sample_rate=qwen.SAMPLE_RATE),
-                        (qwen.VOICES_DIR / f"{job.voice}.txt").read_text(
-                            encoding="utf-8").strip())
+                    refs[job.voice] = qwen.load_reference(model, job.voice)
                 job.text = text_with_announcement(job, self.last_source)
                 self._speak(model, job, *refs[job.voice],
                             None if job.keep_breath else self.attenuate)
@@ -813,9 +934,12 @@ class Service:
                 # and the service would keep accepting jobs without ever speaking
                 log.exception("Job failed")
                 job.result = {"aborted": True, "error": str(e)}
+                if self._compute_path_dead():
+                    break
                 with self._player_lock:
                     try:
-                        self.player.flush()
+                        if self.player is not None:
+                            self.player.flush()
                     except Exception:
                         log.exception("Player not reset")
             finally:
@@ -824,6 +948,23 @@ class Service:
                 self.active = time.monotonic()
                 job.done.set()
                 self._state_report()
+
+    def _compute_path_dead(self) -> bool:
+        """Windows: if the decoder process is no longer alive, every further sentence fails.
+        Then the service reports error and ends; the next job starts a new one. Otherwise
+        False."""
+        if not WINDOWS or self.model is None:
+            return False
+        try:
+            self.model.engine.decoder.check_alive()
+            return False
+        except RuntimeError as e:  # DecoderError from the adopted package
+            self.state, self.error = "error", f"Compute path failed: {e}"
+            log.error("%s, service ends", self.error)
+            self._state_report()
+            self._stop()
+            self.end.set()
+            return True
 
     def _breath_load(self):
         """attenuate from breath.py with its weights loaded, or None if the detection is missing.
@@ -872,11 +1013,8 @@ class Service:
         begin = time.monotonic()
         try:
             while True:
-                try:
-                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if file_lock.try_lock(file):
                     break
-                except BlockingIOError:
-                    pass
                 if self.end.is_set():
                     job.abort.set()
                 if job.over(self.round):
@@ -915,10 +1053,16 @@ class Service:
                 break
             t = time.monotonic()
             audio = None
-            for _ in range(qwen.MAX_ATTEMPTS):
-                audio = qwen.synthesize_chunk(model, sentence, ref_audio, ref_text)
-                if audio is not None:
-                    break
+            try:
+                for _ in range(qwen.MAX_ATTEMPTS):
+                    audio = qwen.synthesize_chunk(model, sentence, ref_audio, ref_text,
+                                                  abort=job.abort)
+                    if audio is not None:
+                        break
+            except Exception:  # on Windows a stop in the middle of a sentence ends with an exception
+                if not job.over(self.round):
+                    raise
+                break
             compute += time.monotonic() - t
             if audio is None:
                 skipped += 1
@@ -987,6 +1131,31 @@ def pcm(audio: np.ndarray) -> bytes:
     return (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
 
 
+def note_foreign_job(text: str, voice: str, source: str, announce: str) -> None:
+    """Job of another device into the history of this computer (HISTORY_SCRIPT,
+    history_note): the session runs there, its hook writes the history there, and it would
+    otherwise be missing in the menu of the app here. Only over ssh (SSH_CONNECTION), only with
+    a source (an answer, not a sample) and not when a hook of this computer calls
+    (HISTORY_NOTED): that one has the entry already. The project comes from the announcement
+    ("From Notes."), which the hooks sent along before this state as well; so the other device
+    needs no update. An error costs only the entry."""
+    if not source or not os.environ.get("SSH_CONNECTION") or os.environ.get(HISTORY_NOTED):
+        return
+    project = ANNOUNCE_PROJECT.fullmatch(announce.strip())
+    try:
+        spec = importlib.util.spec_from_file_location("claude_speak", HISTORY_SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        # Register before executing: @dataclass looks for the module of its classes in sys.modules
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        module.history_note({"session_id": source}, text.strip(), voice,
+                            project.group(1) if project else "")
+    # Broad, because the hook script can be missing or of another state; the answer should
+    # sound anyway
+    except Exception as e:
+        log.warning("Job not in the history: %s", e)
+
+
 def last_write(data: bytes) -> None:
     """Audio of the last own output to LAST_PCM, also when aborted; nothing without audio."""
     if not data:
@@ -1037,6 +1206,13 @@ def _read_line(conn: socket.socket) -> str:
 
 
 def _reachable(path: Path) -> bool:
+    """Is the service listening? On Windows only once it also accepts the token: a leftover
+    address file can point to a port that another process has taken in the meantime."""
+    if WINDOWS:
+        try:
+            return bool(send({"cmd": "status"}, timeout=1.0).get("ok"))
+        except (OSError, ValueError):
+            return False
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(1.0)
@@ -1055,11 +1231,9 @@ def await_end(path: Path, deadline: float = QUIT_WAIT) -> bool:
     end = time.monotonic() + deadline
     while True:
         try:
-            with open(path.with_suffix(".lock"), "a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            pass
+            with open(path.with_suffix(".lock"), "a") as file:
+                if file_lock.try_lock(file):
+                    return True
         except OSError:
             return not path.exists()
         if time.monotonic() > end:
@@ -1068,19 +1242,16 @@ def await_end(path: Path, deadline: float = QUIT_WAIT) -> bool:
 
 
 def send(request: dict, timeout: float | None = 10.0) -> dict:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(timeout)
-        s.connect(str(socket_path()))
-        s.sendall((json.dumps(request, ensure_ascii=False) + "\n").encode())
+    with connect(timeout) as s:
+        s.sendall(_request_line(request))
         return json.loads(_read_line(s) or "{}")
 
 
 def receive(request: dict, output) -> int:
     """Send a job with deliver and write the audio to output until the service closes the
     connection. Meant for a call over ssh whose stdout a player on another device reads."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.connect(str(socket_path()))
-        s.sendall((json.dumps({**request, "deliver": True}, ensure_ascii=False) + "\n").encode())
+    with connect(None) as s:
+        s.sendall(_request_line({**request, "deliver": True}))
         # Read the header line by hand: _read_line reads in large pieces and would otherwise
         # swallow the start of the audio that follows right after the line end
         buffer = b""
@@ -1159,6 +1330,28 @@ def file_write(request: dict) -> Path | None:
     return target
 
 
+def _service_process(log_file) -> None:
+    """Start the service as a process of its own, without inherited input and output of the
+    caller (otherwise Claude Code, say, waits for the end of the pipe). On Windows without a
+    console window, in a process group of its own, with UTF-8 and if possible outside the job
+    object of the caller, which would otherwise end the service together with the hook; if the
+    job does not allow that, without this breakaway."""
+    command = [sys.executable, str(SCRIPT), "--serve"]
+    env = {**os.environ, "HF_HUB_VERBOSITY": "error"}
+    if not WINDOWS:
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
+                         start_new_session=True, env=env)
+        return
+    env["PYTHONUTF8"] = "1"
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
+                         creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, env=env)
+    except PermissionError:  # the job of the caller allows no breakaway
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
+                         creationflags=flags, env=env)
+
+
 def service_start(wait: bool = True) -> bool:
     """Start the service in the background if it is not running; True as soon as it is
     reachable. Without wait the call returns right after the start (--prestart)."""
@@ -1167,9 +1360,7 @@ def service_start(wait: bool = True) -> bool:
         return True
     DEFAULT_LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(DEFAULT_LOG, "a", encoding="utf-8") as log_file:
-        subprocess.Popen([sys.executable, str(SCRIPT), "--serve"], stdin=subprocess.DEVNULL,
-                         stdout=log_file, stderr=log_file, start_new_session=True,
-                         env={**os.environ, "HF_HUB_VERBOSITY": "error"})
+        _service_process(log_file)
     if not wait:
         return True
     deadline = time.monotonic() + START_WAIT
@@ -1291,6 +1482,7 @@ def main() -> int:
                "louder": args.louder, "source": args.source, "announce": args.announce,
                "keep_breath": args.keep_breath}
     if args.deliver:
+        note_foreign_job(text, args.voice, args.source, args.announce)
         try:
             return receive(request, sys.stdout.buffer)
         except (OSError, ValueError) as e:

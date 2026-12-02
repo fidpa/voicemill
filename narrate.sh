@@ -1,5 +1,6 @@
 #!/bin/bash
-# narrate.sh - text to audiobook (MP3) with Qwen3-TTS, locally (Mac with Apple Silicon, Linux with NVIDIA)
+# narrate.sh - text to audiobook (MP3) with Qwen3-TTS, locally (Mac with Apple Silicon, Linux with NVIDIA,
+# Windows 11 with a Vulkan graphics card in Git Bash)
 #
 # Usage:
 #   ./narrate.sh text.txt                  # -> text.mp3 next to it
@@ -14,8 +15,16 @@
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PY_REL=".venv/bin/python"
+if [[ "$(uname -s)" == MINGW* ]]; then
+    # Windows Python does not understand /c/..., C:/... is understood by Git Bash as well. Other
+    # paths (inputs, temp directory) are rewritten by Git Bash itself on the call
+    DIR="$(cygpath -m "${DIR}")"
+    PY_REL=".venv/Scripts/python.exe"
+    export PYTHONUTF8=1
+fi
 readonly DIR
-readonly PY="${DIR}/.venv/bin/python"
+readonly PY="${DIR}/${PY_REL}"
 readonly DEFAULT_VOICE="narrator"
 # Qwen speaks about 125 words per minute; 1.20 gives about 150 (pitch stays the same)
 readonly DEFAULT_TEMPO="1.20"

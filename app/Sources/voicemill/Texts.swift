@@ -18,13 +18,46 @@ enum Texts {
     static let mute = "Mute"
     static let stop = "Stop"
     static let replay = "Replay"
+    static let history = "History"
+    static let historyLoading = "Loading …"
+    static let historyEmpty = "Nothing spoken yet"
+    static let historyUnreadable = "History not readable"
+    static let historyNoReply = "The registered installation does not know a history yet. "
+        + "Update it or switch to the app in the conversation mode."
+    /// Entry in the menu History: time, project and beginning of the text; silent means the
+    /// answer did not sound (muted, no device in use). As plain text for VoiceOver, the menu
+    /// shows the same parts formatted (MenuBar.historyTitle)
+    static let historyGap = "   "
+    static let notPlayed = "(not played)"
+    static func historyEntry(when: String, project: String, preview: String,
+                             silent: Bool) -> String {
+        [when, project, silent ? "\(notPlayed) \(preview)" : preview]
+            .filter { !$0.isEmpty }.joined(separator: historyGap)
+    }
+    static func historyMore(_ n: Int) -> String {
+        "\(n) older in the terminal: claude_speak.py history"
+    }
+    static let historyDelete = "Delete history …"
+    static let historyDeleteTitle = "Delete history?"
+    static let historyDeleteText = "voicemill deletes the texts of all spoken answers "
+        + "on this Mac. This cannot be undone."
+    static let delete = "Delete"
     static let voice = "Voice"
     static let tempo = "Tempo"
-    /// Entry in the menu Tempo: decimal point, two places
-    static func tempoEntry(_ value: Double, isDefault: Bool) -> String {
-        let number = String(format: "%.2f", value)
-        return isDefault ? "\(number) (default)" : number
+    /// Tempo with decimal point and two places
+    static func tempoNumber(_ value: Double) -> String {
+        String(format: "%.2f", value)
     }
+    /// Entry in the menu Tempo
+    static func tempoEntry(_ value: Double, isDefault: Bool) -> String {
+        isDefault ? "\(tempoNumber(value)) (default)" : tempoNumber(value)
+    }
+    /// Title of a submenu with the value that applies: "Voice: coworker"
+    static func withValue(_ name: String, _ value: String) -> String {
+        value.isEmpty ? name : "\(name): \(value)"
+    }
+    static let invalid = "invalid"
+    static func serviceStatus(_ state: String) -> String { "Speech service: \(state)" }
     static func tempoByHand(_ text: String) -> String { "\(text) (set by hand)" }
     static func tempoInvalid(_ text: String) -> String {
         "\(text.isEmpty ? "empty" : text) (invalid, see Check)"
@@ -121,7 +154,7 @@ enum Texts {
     static let keep = "Keep"
     static let switchToApp = "Switch to the app"
     static let keepText = "The app uses the registered installation for sample, mute, stop, "
-        + "replay, voice and tempo."
+        + "replay, history, voice and tempo."
     static let registered = "Registered."
 
     static let doneAlwaysOn = "Open Claude Code and ask a question. The first answer takes a "

@@ -1,8 +1,8 @@
 // MenuBar.swift - symbol and menu in the menu bar
 //
 // Every entry calls a command of the core (plan, section 10). Which core, the hooks decide: if
-// they point to a clone, sample, mute, stop, replay, voice and tempo go there, otherwise into
-// the bundle. Set up and remove always concern the entries of the app.
+// they point to a clone, sample, mute, stop, replay, history, voice and tempo go there,
+// otherwise into the bundle. Set up and remove always concern the entries of the app.
 import AppKit
 import ServiceManagement
 
@@ -22,12 +22,31 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// Counts the choices in the menu: a check that started before the last choice is outdated
     /// (with ssh in the device choice it takes a few seconds)
     private var reading = 0
+    /// State and origin of the core from the last status of the service, for "About"
+    private var coreState = ""
 
     private let statusLine = NSMenuItem(title: Texts.serviceOff, action: nil, keyEquivalent: "")
-    private lazy var muteEntry = entry(Texts.mute, #selector(muteToggle))
+    private lazy var muteEntry = entry(Texts.mute, #selector(muteToggle), Identity.symbolMute)
     private let voicesMenu = NSMenu()
     private let tempoMenu = NSMenu()
-    private lazy var loginEntry = entry(Texts.startAtLogin, #selector(loginToggle))
+    /// Entries whose title shows the value that applies ("Voice: coworker")
+    private let voicesEntry = NSMenuItem(title: Texts.voice, action: nil, keyEquivalent: "")
+    private let tempoEntry = NSMenuItem(title: Texts.tempo, action: nil, keyEquivalent: "")
+    /// Visible only when the menu opens with the Option key held, as with Wi-Fi and Sound
+    private lazy var quitServiceEntry = entry(Texts.quitService, #selector(quitService),
+                                              Identity.symbolQuitService)
+    private lazy var logEntry = entry(Texts.openLog, #selector(openLog), Identity.symbolLog)
+    private let historyMenu = NSMenu()
+    /// History read last (history --json): the menu shows it right away and rebuilds the
+    /// submenu only when something changed; otherwise the entries would jump under the mouse
+    /// pointer. nil: not read yet
+    private var history: [[String: Any]]?
+    private var historyMore = 0
+    /// Reason why the history was not readable; nil if the last reading worked
+    private var historyError: String?
+    private var historyReading = false
+    private lazy var loginEntry = entry(Texts.startAtLogin, #selector(loginToggle),
+                                        Identity.symbolLogin)
 
     func start() {
         state.changed = { [weak self] in self?.symbolSet() }
@@ -42,44 +61,67 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
     }
 
-    private func entry(_ title: String, _ action: Selector, _ key: String = "") -> NSMenuItem {
+    private func entry(_ title: String, _ action: Selector, _ symbol: String? = nil,
+                       _ key: String = "") -> NSMenuItem {
         let e = NSMenuItem(title: title, action: action, keyEquivalent: key)
         e.target = self
+        if let symbol { MenuBar.symbol(e, symbol) }
         return e
     }
 
+    /// Entry with a submenu
+    private func submenu(_ e: NSMenuItem, _ menu: NSMenu, _ symbol: String) -> NSMenuItem {
+        e.submenu = menu
+        MenuBar.symbol(e, symbol)
+        return e
+    }
+
+    /// SF Symbol at the entry. macOS 27 hides symbols in menus unless the entry asks for them
+    /// with preferredImageVisibility .visible (1). Via KVC, because the CI on macos-15 builds
+    /// with an SDK that does not know the property; older systems show the symbol anyway
+    private static func symbol(_ e: NSMenuItem, _ name: String) {
+        e.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        if e.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
+            e.setValue(1, forKey: "preferredImageVisibility")
+        }
+    }
+
+    /// Three groups: playback, sound, setup and app. In the main menu and in the submenu
+    /// Conversation mode every entry carries a symbol; mixed it looked restless. The lists in
+    /// Voice, Tempo and History stay without
     private func menuBuild() -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
         statusLine.isEnabled = false
+        MenuBar.symbol(statusLine, Identity.symbolStatus)
         menu.addItem(statusLine)
         menu.addItem(.separator())
         menu.addItem(muteEntry)
-        menu.addItem(entry(Texts.stop, #selector(stop)))
-        menu.addItem(entry(Texts.replay, #selector(replay)))
-        let voices = NSMenuItem(title: Texts.voice, action: nil, keyEquivalent: "")
-        voices.submenu = voicesMenu
-        menu.addItem(voices)
-        let tempos = NSMenuItem(title: Texts.tempo, action: nil, keyEquivalent: "")
-        tempos.submenu = tempoMenu
-        menu.addItem(tempos)
-        menu.addItem(entry(Texts.speakSample, #selector(sample), "p"))
+        menu.addItem(entry(Texts.stop, #selector(stop), Identity.symbolStop))
+        menu.addItem(entry(Texts.replay, #selector(replay), Identity.symbolReplay))
+        menu.addItem(submenu(NSMenuItem(title: Texts.history, action: nil, keyEquivalent: ""),
+                             historyMenu, Identity.symbolHistory))
+        historyFill()
         menu.addItem(.separator())
-        let mode = NSMenuItem(title: Texts.conversationMode, action: nil, keyEquivalent: "")
+        menu.addItem(submenu(voicesEntry, voicesMenu, Identity.symbolVoice))
+        menu.addItem(submenu(tempoEntry, tempoMenu, Identity.symbolTempo))
+        menu.addItem(entry(Texts.speakSample, #selector(sample), Identity.symbolSample, "p"))
+        menu.addItem(.separator())
         let modeMenu = NSMenu()
-        modeMenu.addItem(entry(Texts.setUp, #selector(setUp)))
-        modeMenu.addItem(entry(Texts.check, #selector(check)))
-        modeMenu.addItem(entry(Texts.remove, #selector(remove)))
-        mode.submenu = modeMenu
-        menu.addItem(mode)
-        menu.addItem(entry(Texts.quitService, #selector(quitService)))
-        menu.addItem(.separator())
+        modeMenu.addItem(entry(Texts.setUp, #selector(setUp), Identity.symbolSetUp))
+        modeMenu.addItem(entry(Texts.check, #selector(check), Identity.symbolCheck))
+        modeMenu.addItem(entry(Texts.remove, #selector(remove), Identity.symbolRemove))
+        menu.addItem(submenu(NSMenuItem(title: Texts.conversationMode, action: nil,
+                                        keyEquivalent: ""),
+                             modeMenu, Identity.symbolConversationMode))
+        menu.addItem(quitServiceEntry)
         menu.addItem(loginEntry)
-        menu.addItem(entry(Texts.openLog, #selector(openLog)))
-        menu.addItem(entry(Texts.about, #selector(about)))
-        menu.addItem(entry(Texts.updates, #selector(updates)))
+        menu.addItem(logEntry)
         menu.addItem(.separator())
-        menu.addItem(entry(Texts.quitApp, #selector(quit), "q"))
+        menu.addItem(entry(Texts.about, #selector(about), Identity.symbolAbout))
+        menu.addItem(entry(Texts.updates, #selector(updates), Identity.symbolUpdates))
+        menu.addItem(.separator())
+        menu.addItem(entry(Texts.quitApp, #selector(quit), Identity.symbolQuit, "q"))
         return menu
     }
 
@@ -94,6 +136,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
         state.read()
         muteEntry.state = state.mute ? .on : .off
         loginEntry.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        let option = NSEvent.modifierFlags.contains(.option)
+        quitServiceEntry.isHidden = !option
+        logEntry.isHidden = !option
+        valuesInTitle()
         voicesMenu.removeAllItems()
         for name in core.voices {
             let e = entry(name, #selector(voiceChoose(_:)))
@@ -101,7 +147,143 @@ final class MenuBar: NSObject, NSMenuDelegate {
             voicesMenu.addItem(e)
         }
         tempoMenuFill()
+        historyRead()
         ServiceState.status { [weak self] status in self?.statusLineSet(status) }
+    }
+
+    // MARK: History
+
+    /// Reads the history in the background; the result comes on the main thread. Empty and
+    /// broken are told apart by the field entries: if it is missing (error, core without
+    /// history), the history counts as not readable
+    private func historyRead() {
+        guard !historyReading else { return }
+        historyReading = true
+        hook(["history", "--json", "--count", String(Identity.historyInMenu)]) { run in
+            self.historyReading = false
+            let json = run.json
+            let new = json["entries"] as? [[String: Any]]
+            let error: String? = new == nil
+                ? (json.isEmpty && run.rc == 0 ? Texts.historyNoReply : run.message) : nil
+            let more = json["more"] as? Int ?? 0
+            let changed = error != self.historyError || more != self.historyMore
+                || MenuBar.historyKey(new) != MenuBar.historyKey(self.history)
+            guard changed else { return }
+            self.history = new ?? self.history
+            self.historyError = error
+            self.historyMore = more
+            self.historyFill()
+        }
+    }
+
+    /// What makes up an entry in the menu: ID, time and whether it stayed silent
+    private static func historyKey(_ entries: [[String: Any]]?) -> [String]? {
+        entries?.map { e in
+            [e["id"], e["when"], e["silent"]].map { "\($0 ?? "")" }.joined(separator: "|")
+        }
+    }
+
+    /// Project bold, "not played" italic, otherwise the font of the menu. No color: gray
+    /// would be hard to read on the highlight under the mouse pointer
+    private static func historyTitle(when: String, project: String, preview: String,
+                                     silent: Bool) -> NSAttributedString {
+        let font = NSFont.menuFont(ofSize: 0)
+        let bold = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+        let italic = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+        let title = NSMutableAttributedString()
+        func part(_ text: String, _ partFont: NSFont) {
+            title.append(NSAttributedString(string: text, attributes: [.font: partFont]))
+        }
+        part(when, font)
+        if !project.isEmpty {
+            part(Texts.historyGap, font)
+            part(project, bold)
+        }
+        part(Texts.historyGap, font)
+        if silent { part("\(Texts.notPlayed) ", italic) }
+        part(preview, font)
+        return title
+    }
+
+    /// Never empty: an empty submenu closes at once
+    private func historyFill() {
+        historyMenu.removeAllItems()
+        func gray(_ title: String, _ tip: String? = nil) {
+            let e = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            e.toolTip = tip
+            historyMenu.addItem(e)
+        }
+        if let historyError {
+            gray(Texts.historyUnreadable, historyError)
+        }
+        if let history {
+            if history.isEmpty && historyError == nil { gray(Texts.historyEmpty) }
+            for e in history {
+                let when = e["when"] as? String ?? "", project = e["project"] as? String ?? ""
+                let preview = e["preview"] as? String ?? ""
+                let silent = !(e["silent"] as? String ?? "").isEmpty
+                let item = entry(Texts.historyEntry(when: when, project: project,
+                                                    preview: preview, silent: silent),
+                                 #selector(historyPlay(_:)))
+                item.attributedTitle = MenuBar.historyTitle(when: when, project: project,
+                                                            preview: preview, silent: silent)
+                item.representedObject = e["id"] as? String
+                item.toolTip = e["text"] as? String
+                historyMenu.addItem(item)
+            }
+            if historyMore > 0 { gray(Texts.historyMore(historyMore)) }
+        } else if historyError == nil {
+            gray(Texts.historyLoading)
+        }
+        historyMenu.addItem(.separator())
+        historyMenu.addItem(entry(Texts.historyDelete, #selector(historyDelete)))
+    }
+
+    @objc private func historyPlay(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        hook(["replay", "--id", id])
+    }
+
+    @objc private func historyDelete() {
+        let alert = NSAlert()
+        alert.messageText = Texts.historyDeleteTitle
+        alert.informativeText = Texts.historyDeleteText
+        alert.addButton(withTitle: Texts.delete)
+        alert.addButton(withTitle: Texts.cancel)
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        hook(["history", "--delete", "--json"]) { run in
+            // Success only with deleted: a core without history would otherwise end silently with 0
+            guard run.json["deleted"] != nil else {
+                return self.report(Texts.errorTitle,
+                                   run.json.isEmpty && run.rc == 0 ? Texts.historyNoReply
+                                                                   : run.message)
+            }
+            self.history = []
+            self.historyMore = 0
+            self.historyError = nil
+            self.historyFill()
+        }
+    }
+
+    /// Voice and tempo that apply in the title; without settings read only the name, instead
+    /// of silently showing the default
+    private func valuesInTitle() {
+        guard tempoKnown else {
+            voicesEntry.title = Texts.voice
+            tempoEntry.title = Texts.tempo
+            return
+        }
+        voicesEntry.title = Texts.withValue(Texts.voice, voice)
+        let value: String
+        if tempoInvalid {
+            value = Texts.invalid
+        } else if let number = Double(tempo ?? Identity.sampleTempo) {
+            value = Texts.tempoNumber(number)
+        } else {
+            value = tempo ?? ""
+        }
+        tempoEntry.title = Texts.withValue(Texts.tempo, value)
     }
 
     private static func equal(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 0.001 }
@@ -138,6 +320,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private func statusLineSet(_ status: [String: Any]?) {
         guard let status, status["ok"] as? Bool == true else {
             statusLine.title = Texts.serviceOff
+            statusLine.toolTip = nil
             return
         }
         let phase: String
@@ -149,8 +332,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
         let version = status["version"] as? String ?? ""
         let fromApp = (status["core"] as? String ?? "").contains(".app/Contents/Resources/")
-        statusLine.title = [phase, version, fromApp ? Texts.fromTheApp : Texts.fromTheClone]
+        // Visible only the state; version and origin of the core for troubleshooting in the tooltip
+        statusLine.title = phase
+        statusLine.toolTip = [version, fromApp ? Texts.fromTheApp : Texts.fromTheClone]
             .filter { !$0.isEmpty }.joined(separator: " · ")
+        coreState = statusLine.toolTip ?? ""
     }
 
     /// Which core speaks: the one the hooks point to (check --json, hooks_core), else the
@@ -354,7 +540,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
     @objc private func about() {
         let alert = NSAlert()
         alert.messageText = "voicemill \(version)"
-        alert.informativeText = Texts.aboutText
+        alert.informativeText = coreState.isEmpty ? Texts.aboutText
+            : "\(Texts.aboutText)\n\n\(Texts.serviceStatus(coreState))"
         alert.addButton(withTitle: Texts.ok)
         alert.addButton(withTitle: Texts.sourceCode)
         NSApp.activate(ignoringOtherApps: true)

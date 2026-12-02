@@ -5,6 +5,74 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-02: History of spoken answers, Windows with Vulkan (experimental)
+
+Ported from Stimmwerk v0.28.0 to v0.30.0.
+
+### Added
+
+- **History of the spoken answers.** The Stop and Notification hooks write the text of every
+  speech marker to `~/.cache/voicemill/history/` before a device is chosen. It also lists what
+  did not sound because the device was muted, none was in use or the answer ran on another
+  device; such entries carry the note "not played". Fixed sentences such as "Claude is waiting
+  for your approval." and the fallback without a marker do not go in. One file per answer with
+  mode 600, the directory with 700; the next write deletes what is older than seven days.
+- **`claude_speak.py history`** lists the entries, newest first; with `--json` and `--count N`
+  as one JSON line with `ok`, `entries` and `more`, with `--delete` it deletes the history. An
+  unreadable history ends with exit 1 and `ok: false`, a missing one is empty.
+- **`replay N` and `replay --id ID`** render an entry anew: with the voice of the entry, tempo
+  and volume as set, without announcement, through the device choice like an answer. The
+  repetition is the same in content but not stressed word for word the same; an aborted answer
+  comes complete this way. `replay` without an argument still plays the sound of the last
+  output of this device.
+- **Answers of other devices in the history of the computer.** If a Mac computes in remote mode
+  for another device, the call of `speak.sh --deliver` over ssh with `--source` writes the text
+  into the history of this Mac, the project from the announcement "From …". The other device
+  needs no update for that.
+- **Menu "History" in the Mac app** with the last 25 entries: time, project in bold and the
+  beginning of the text, "(not played)" in italics, the whole text in the tooltip. A click
+  renders anew, "Delete history …" asks first. The list is there at once when the menu opens
+  and is rebuilt only when something changed; if the history is not readable, the menu says so
+  instead of showing an empty list.
+- **Windows 11 computes itself (experimental)**, with any graphics card that supports Vulkan.
+  Talker and predictor of Qwen3-TTS run via llama.cpp on the card, the decoder via ONNX Runtime
+  on the CPU in a process of its own (`tools/qwen_gguf.py`). The code for it is taken over from
+  Qwen3-TTS-GGUF and adapted (`tools/qwen3_tts_gguf/`, MIT). Untested with voicemill so far;
+  Stimmwerk measured 0.83 seconds of sound per second of computing on an Intel Arc A310 (4 GB),
+  enough for audiobooks, with pauses between the sentences in conversation mode.
+- **`setup.sh` on Windows** (Git Bash): installs `requirements-windows.txt`, fetches llama.cpp
+  b10621 and checks its SHA-256, checks the card without a model, downloads the model files
+  (about 3 GB from `fidpa/stimmwerk-qwen3-tts-1.7b-base-gguf`, the repo of Stimmwerk, because
+  the files do not depend on the language; revision pinned) and at the end measures how fast
+  the card speaks. Without a Vulkan card it ends with exit 1 and names the remote mode.
+- **Speech service on Windows:** listens on 127.0.0.1 with a token from an address file instead
+  of on a Unix socket and only delivers (`--deliver`, `--file`); the hook script plays with
+  ffplay as in remote mode. `/speak file` computes locally there as well. `check` shows the
+  measured factor in the line `Tempo`.
+- **`tools/file_lock.py`:** one file lock for macOS, Linux and Windows (fcntl or msvcrt), used
+  by the service and `models.py`.
+- **Windows job in the CI:** 47 tests (`tests/test_windows.py` new, plus breath and timings)
+  and a real run of `setup.sh` without a graphics card, which must end with the notice of the
+  remote mode.
+
+### Changed
+
+- **The menu of the Mac app is regrouped.** Voice and tempo show their value in the title
+  ("Voice: coworker", "Tempo: 1.00"), a separator stands between playback and sound, and every
+  entry carries an SF Symbol. "Quit service" and "Open log" appear only when the menu opens
+  with the Option key held. The status line shows only the state; version and core are in the
+  tooltip and under "About voicemill".
+- **`models.py` loads with a revision.** Every model carries a revision or `None`; on Windows
+  the file list is fixed, because a missing table would silently shift the others.
+- **A stop without a source also marks the running job as aborted.** On Mac and Linux nothing
+  audible changes; on Windows this ends the generation in the middle of a sentence.
+
+### Fixed
+
+- **A second run of `setup.sh` failed with newer uv versions.** They replace an existing
+  `.venv` only with `--clear` and aborted otherwise, so no update worked either. `setup.sh` now
+  sets `UV_VENV_CLEAR=1`; older uv versions pass over the variable.
+
 ## [0.6.0] - 2026-11-30: Voice coworker, tempo menu, breath detection without PyTorch
 
 Ported from Stimmwerk v0.25.0 to v0.28.0.
@@ -329,6 +397,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.7.0]: https://github.com/fidpa/voicemill/releases/tag/v0.7.0
 [0.6.0]: https://github.com/fidpa/voicemill/releases/tag/v0.6.0
 [0.5.0]: https://github.com/fidpa/voicemill/releases/tag/v0.5.0
 [0.4.0]: https://github.com/fidpa/voicemill/releases/tag/v0.4.0

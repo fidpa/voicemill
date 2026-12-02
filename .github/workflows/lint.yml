@@ -27,6 +27,11 @@ jobs:
       - name: Run ruff
         run: ruff check .
 
+      # The adopted compute path for Windows is excluded in ruff.toml (foreign code, close to
+      # the original); here only real errors: syntax, comparisons, undefined names
+      - name: Run ruff (adopted compute path)
+        run: ruff check --isolated --select E9,F63,F7,F82 tools/qwen3_tts_gguf
+
       # The tools import MLX, which needs an Apple GPU or an NVIDIA card here.
       # The runner has neither; hence only the syntax, not the behavior.
       - name: Validate Python syntax
@@ -97,7 +102,7 @@ jobs:
       # index of PyPI is needed.
       - name: Every requirement must be pinned with ==
         run: |
-          for file in requirements.txt requirements-linux.txt; do
+          for file in requirements.txt requirements-linux.txt requirements-windows.txt; do
             if grep -vE '^\s*(#|$)' "$file" \
                | grep -vE '^[A-Za-z0-9_.-]+(\[[a-z0-9,]+\])?==[0-9][A-Za-z0-9.+]*$'; then
               echo "::error::$file contains an entry without =="
@@ -118,3 +123,74 @@ jobs:
             exit 1
           fi
           echo "OK: same versions"
+
+      # Windows computes with other packages (no mlx), but what it shares with the Mac is to
+      # have the same version
+      - name: Same versions on Mac and Windows where shared
+        run: |
+          norm() { grep -vE '^\s*(#|$)' "$1" | sed -E 's/\[[^]]*\]//; s/\+[a-z0-9]+$//' | sort; }
+          name() { cut -d= -f1 | tr 'A-Z_' 'a-z-'; }
+          shared="$(comm -12 <(norm requirements.txt | name | sort) \
+                             <(norm requirements-windows.txt | name | sort))"
+          for package in $shared; do
+            mac="$(norm requirements.txt | grep -iE "^${package}==")"
+            win="$(norm requirements-windows.txt | grep -iE "^${package}==")"
+            if [ "$mac" != "$win" ]; then
+              echo "::error::$package: requirements.txt $mac, requirements-windows.txt $win"
+              exit 1
+            fi
+          done
+          echo "OK: shared packages the same"
+
+  windows:
+    name: Windows (tests + setup without graphics card)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install numpy, soundfile, scipy
+        shell: bash
+        run: |
+          pip install "$(grep -E '^numpy==' requirements-windows.txt)" \
+                      "$(grep -E '^soundfile==' requirements-windows.txt)" \
+                      "$(grep -E '^scipy==' requirements-windows.txt)"
+
+      # On Windows five tests drop out (the fakes for setup.sh, the real one runs below
+      # instead). Other numbers mean: a test is missing or skips itself silently
+      - name: Run tests
+        shell: bash
+        run: |
+          python -m unittest tests.test_windows tests.test_breath tests.test_timings -v 2>&1 \
+            | tee output.txt
+          grep -qE '^Ran 47 tests' output.txt || { echo "::error::not 47 tests"; exit 1; }
+          grep -qE '^OK \(skipped=5\)$' output.txt \
+            || { echo "::error::not OK with exactly 5 skipped"; exit 1; }
+
+      # The runner has no graphics card: setup.sh must install the packages, download the ZIP
+      # of llama.cpp against its checksum and then point to the remote mode with exit 1. ffmpeg
+      # and ffplay are fakes, the check is about the path after them
+      - name: setup.sh without graphics card
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/fakes"
+          for p in ffmpeg ffplay; do
+            printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/fakes/$p"
+            chmod 755 "$RUNNER_TEMP/fakes/$p"
+          done
+          export PATH="$RUNNER_TEMP/fakes:$PATH"
+          # bash runs with -e here: without || the step would end at the expected exit 1
+          rc=0
+          ./setup.sh > output.txt 2>&1 || rc=$?
+          cat output.txt
+          [ "$rc" = 1 ] || { echo "::error::exit $rc instead of 1"; exit 1; }
+          grep -q "llama.cpp b10621 is in" output.txt \
+            || { echo "::error::llama.cpp not set up"; exit 1; }
+          grep -q "remote mode" output.txt || { echo "::error::no notice of the remote mode"; exit 1; }
+          [ ! -e .venv ] || { echo "::error::.venv was left behind"; exit 1; }

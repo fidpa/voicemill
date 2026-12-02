@@ -21,6 +21,8 @@ Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this
     .venv/bin/python integrations/claude-code/claude_speak.py set NAME=VALUE [--json]
     python3 integrations/claude-code/claude_speak.py key-stop  end what is playing here
     python3 integrations/claude-code/claude_speak.py replay    the last answer here once more
+    python3 integrations/claude-code/claude_speak.py replay N | --id ID   from the history
+    python3 integrations/claude-code/claude_speak.py history [--json [--count N]] | --delete
     python3 integrations/claude-code/claude_speak.py key-mute  mute or unmute all devices
     python3 integrations/claude-code/claude_speak.py file TEXT file without .venv, sound over ssh
 
@@ -60,13 +62,20 @@ together is in README.md next to this file; here only what is needed to read the
   Claude writes.
 - key-stop and replay are for keyboard shortcuts on the device that plays: they act on
   player.lock and LAST_PCM next to it, where the service runs also on its own playback.
+- The Stop and Notification hooks write the text of every speech marker into the history
+  (HISTORY_DIR) before a device is chosen; fixed sentences not. If the answer stays silent,
+  the entry notes that. replay N and replay --id render an entry anew, through the device
+  choice like an answer; history lists and deletes. The Mac app shows it in the menu.
 - /speak mute and /speak unmute (or key-mute) create or delete the file MUTE next to
   player.lock on this device, on the devices of the device choice and on the Mac that
   computes. Where it lies, nothing plays (LOCK_PY, REMOTE_PLAYER, play, speak_out, plus
   the service itself, speech_service.py); the mode of the sessions stays as it was.
-- On Windows (WINDOWS) only remote mode, without LOCK_PY: the background process locks with
-  msvcrt, names itself in _playing_path, and a stop ends it with taskkill. ssh runs there
-  over named pipes (_popen), the command is a copy instead of a link (link_state).
+- On Windows (WINDOWS) without LOCK_PY: playback is always in the background process with
+  ffplay, whether the sound comes from remote mode or from the service here (after setup.sh,
+  Vulkan card; it only delivers, core_command). The background process locks with msvcrt,
+  names itself in _playing_path, and a stop ends it with taskkill. ssh runs there over named
+  pipes (_popen), the command is a copy instead of a link (link_state). "Replay" without an
+  argument does not exist there, the history does.
 
 Settings via environment variables or per device in ~/.config/voicemill/speak.conf
 (XDG_CONFIG_HOME, one line NAME=VALUE per variable, except SPEAK_OFF); the environment
@@ -128,8 +137,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-# On Windows this device never computes itself: it only plays what another computer delivers
-# over ssh (SPEAK_REMOTE). The hook entries are commands for Git Bash, Python from python.org
+# On Windows this device plays what another computer delivers over ssh (SPEAK_REMOTE) or the
+# service here after setup.sh. The hook entries are commands for Git Bash, Python from
+# python.org
 WINDOWS = sys.platform == "win32"
 if WINDOWS:
     import msvcrt
@@ -250,9 +260,13 @@ SD_PLAYER_PY = (
     "        stream.write(part[:whole])\n")
 # Python of the app at its default location, for a device that plays over ssh
 APP_PYTHON = "/Applications/voicemill.app/Contents/Resources/python/bin/python3"
-NO_COMPUTER_WINDOWS = ("On Windows voicemill does not compute itself: set SPEAK_REMOTE to a "
-                       "Mac with Apple Silicon or Linux with an NVIDIA card "
-                       "(integrations/claude-code/README.md, \"Windows\")")
+NO_COMPUTER_WINDOWS = ("On Windows voicemill computes itself only after ./setup.sh (Vulkan "
+                       "graphics card needed); without it set SPEAK_REMOTE to a Mac with Apple "
+                       "Silicon or Linux with an NVIDIA card "
+                       "(integrations/claude-code/README.md, \"On Windows\")")
+# On Windows: from this factor of the probe of setup.sh the conversation mode speaks without
+# pauses (like FACTOR_FLUENT in tools/qwen_gguf.py)
+WINDOWS_FLUENT = 1.3
 # Device choice: "here" is this device, everything else an ssh target
 HERE = "here"
 IDLE_MAX = 1800
@@ -281,6 +295,24 @@ REMOTE_BIN = ":/opt/homebrew/bin:/usr/local/bin"
 REMOTE_PATH = f'PATH="$PATH{REMOTE_BIN}"; '
 # File mode without MLX (file): age limit of the files as FILE_AGE in the service
 FILE_AGE = 7 * 24 * 3600  # seconds
+# History: every speech marker as text, written before the device choice, so that it also
+# lists what stayed silent (muted, no device in use, played on another device). replay --id
+# renders anew; the sound is therefore not word for word the same. Under HOME like
+# player.lock, not under XDG_RUNTIME_DIR, which disappears on Linux with the logout. Per entry
+# <id>.json with mode 600, the ID is the time in nanoseconds and the PID
+HISTORY_DIR = Path(".cache") / "voicemill" / "history"
+HISTORY_AGE = 7 * 24 * 3600  # seconds; about 250 answers a day are about 1 MB per week
+HISTORY_MAX = 5000  # a safeguard in case unusually much is spoken on one day
+HISTORY_ID = re.compile(r"\d+-\d+\Z")
+HISTORY_PREVIEW = 60  # characters of the beginning of the text in menu and list
+HISTORY_SOURCE = "history"  # source when rendering anew, for stop word and key-stop
+# Jobs that come over ssh from another device are written by speech_service.py on the Mac that
+# computes into its history. If the caller is a hook of this script itself, the entry is here
+# already; the variable tells the child so, even when Claude Code runs in an ssh session.
+# It does not come along over ssh, ssh passes on no environment
+HISTORY_NOTED = "SPEAK_HISTORY_NOTED"
+SILENT_MUTE = "muted"
+SILENT_NO_DEVICE = "no-device"
 PLAYER_CHOICE = (
     "if command -v paplay >/dev/null 2>&1; then "
     "exec paplay --raw --rate=24000 --channels=1 --format=s16le; "
@@ -683,7 +715,7 @@ def core_python() -> Path | None:
     Python next to the core. None if no service can run on this device (no .venv, say
     Linux without an NVIDIA card in remote mode)."""
     dir = speak_sh().parent
-    venv = dir / ".venv" / "bin" / "python"
+    venv = dir / ".venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
     if venv.exists():
         return venv
     bundled = dir.parent / "python" / "bin" / "python3"
@@ -704,17 +736,33 @@ def bundle_shield() -> None:
     sys.dont_write_bytecode = True
 
 
+def core_command(args: list[str]) -> list[str]:
+    """speak.sh with args on this device. On Windows speech_service.py directly with the
+    Python of the .venv: /bin/bash does not exist there for CreateProcess, and a detour via
+    bash.exe cost one more console window. There the call also sets what speak.sh sets
+    otherwise: UTF-8 (the hook runs under cp1252, non-ASCII characters would arrive wrong
+    otherwise) and quiet messages of Hugging Face. All children of this process inherit the
+    environment."""
+    if not WINDOWS:
+        return ["/bin/bash", str(speak_sh()), *args]
+    os.environ["PYTHONUTF8"] = "1"
+    os.environ["HF_HUB_VERBOSITY"] = "error"
+    python = core_python()
+    return [str(python) if python else "python",
+            str(speak_sh().parent / "tools" / "speech_service.py"), *args]
+
+
 def invoke(args: list[str], text: str | None = None) -> int:
     script = speak_sh()
-    if WINDOWS:
+    if WINDOWS and core_python() is None:
         log.error(NO_COMPUTER_WINDOWS)
         return 1
     if not script.is_file():
         log.error("speak.sh missing: %s", script)
         return 1
     try:
-        run = subprocess.run(["/bin/bash", str(script), *args], input=text or "", text=True,
-                             capture_output=True, timeout=TIMEOUT)
+        run = subprocess.run(core_command(args), input=text or "", text=True, encoding="utf-8",
+                             capture_output=True, timeout=TIMEOUT, **_no_window())
     except (OSError, subprocess.TimeoutExpired) as e:
         log.error("speak.sh failed: %s", e)
         return 1
@@ -766,7 +814,7 @@ def player_command() -> list[str] | None:
 def compute_command(args: list[str]) -> list[str]:
     """speak.sh with --deliver: on the Mac from SPEAK_REMOTE, otherwise on this device."""
     target = os.environ.get("SPEAK_REMOTE", "")
-    return remote_command(target, args) if target else ["/bin/bash", str(speak_sh()), *args]
+    return remote_command(target, args) if target else core_command(args)
 
 
 # --- Device choice -----------------------------------------------------------------------
@@ -915,6 +963,12 @@ def _lock(file) -> None:
             time.sleep(0.2)
 
 
+def _no_window() -> dict:
+    """Popen options for a short call from the hook: on Windows without a console window,
+    which would otherwise flash at every stop or status."""
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+
+
 def _background() -> dict:
     """Popen options for a process that outlives the hook and can be ended with its children.
     On Windows without a console window: otherwise one would flash at every answer, also for
@@ -956,16 +1010,18 @@ def _ident(source: str) -> str:
     return hashlib.sha256(source.encode()).hexdigest()[:16] if source else "none"
 
 
-def playback_start(args: list[str], text: str, source: str) -> None:
+def playback_start(args: list[str], text: str, source: str, entry_id: str = "") -> None:
     """Hand the playback to a process of its own in a session of its own and return: a hook
-    that ran until the end of the output would run into the time limit of Claude Code."""
+    that ran until the end of the output would run into the time limit of Claude Code.
+    entry_id names the entry in the history in which the process notes a silent answer."""
     dir = state_dir()
     dir.mkdir(parents=True, exist_ok=True)
     with open(dir / "playback.log", "a", encoding="utf-8") as log_file:
         child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "play"],
                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                  stderr=log_file, **_background())
-    child.stdin.write(json.dumps({"args": args, "text": text, "source": source}).encode())
+    child.stdin.write(json.dumps({"args": args, "text": text, "source": source,
+                                  "entry_id": entry_id}).encode())
     child.stdin.close()
 
 
@@ -989,13 +1045,16 @@ def play(job: dict) -> int:
             device = choose_device(devices())
             if device is None:
                 log.info("no device in use, the answer stays silent")
+                history_silent(str(job.get("entry_id") or ""), SILENT_NO_DEVICE)
                 return 0
         if device in (None, HERE) and muted_since() is not None:
             # If another device plays, its holder (LOCK_PY) checks its own file
             log.info("muted, the answer stays silent")
+            history_silent(str(job.get("entry_id") or ""), SILENT_MUTE)
             return 0
-        if device == HERE and not target:
-            # If this device computes and plays, the service plays itself as without device choice
+        if device == HERE and not target and not WINDOWS:
+            # If this device computes and plays, the service plays itself as without device choice.
+            # On Windows the service never plays itself; there it delivers to the player below
             rc = invoke([*job["args"], "-"], job["text"])
             if rc == 0:
                 log.info("handed to the service here")
@@ -1053,6 +1112,7 @@ def play(job: dict) -> int:
                 # If the player ends early, ssh dies of SIGPIPE; no error of the Mac
                 if player_proc.returncode == MUTE_RC:
                     log.info("%s is muted, the answer stays silent", device or HERE)
+                    history_silent(str(job.get("entry_id") or ""), SILENT_MUTE)
                 elif player_proc.returncode == 0 and ssh.returncode != 0:
                     log.error("speak.sh on %s ended with %s", target or HERE, ssh.returncode)
                 elif player_proc.returncode != 0:
@@ -1198,10 +1258,10 @@ def is_stop_word(prompt: str) -> bool:
 
 def _stop_here(args: list[str], deadline: float) -> str:
     """speak.sh --stop with --else-current; returns what the service hit."""
-    script = speak_sh()
     try:
-        run = subprocess.run(["/bin/bash", str(script), "--stop", *args], text=True,
-                             stdin=subprocess.DEVNULL, capture_output=True, timeout=deadline)
+        run = subprocess.run(core_command(["--stop", *args]), text=True, encoding="utf-8",
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=deadline,
+                             **_no_window())
     except (OSError, subprocess.TimeoutExpired) as e:
         log.error("speak.sh failed: %s", e)
         return ""
@@ -1434,7 +1494,8 @@ def file_command(arguments: list[str]) -> int:
     """For /speak file on a device without .venv: fetch the sound from the computer in SPEAK_REMOTE
     (speak.sh --deliver, as in remote mode), store it here as a file and print the path. Not a
     hook but a command that Claude reads: errors as one sentence on stderr, exit 1. speak.sh
-    calls it with --file when there is no environment there."""
+    calls it with --file when there is no environment there, and on Windows always: without
+    SPEAK_REMOTE the service here computes there, if setup.sh ran."""
     _from_settings()
     parser = argparse.ArgumentParser(prog="claude_speak.py file",
                                      description="Store the spoken version as a file")
@@ -1452,7 +1513,7 @@ def file_command(arguments: list[str]) -> int:
         log.error("No text")
         return 1
     target = os.environ.get("SPEAK_REMOTE", "")
-    if not target:
+    if not target and not (WINDOWS and core_python() is not None):
         log.error("No computer to compute: SPEAK_REMOTE is missing in the environment, in %s "
                   "and in %s; on a Mac with Apple Silicon or on Linux with an NVIDIA card run "
                   "./setup.sh first",
@@ -1464,15 +1525,15 @@ def file_command(arguments: list[str]) -> int:
                                         "--louder", args.louder, "--deliver", "-"]),
                        text.encode(), deadline)
     except subprocess.TimeoutExpired:
-        log.error("%s delivered no complete sound after %d s", target, deadline)
+        log.error("%s delivered no complete sound after %d s", target or HERE, deadline)
         return 1
     except OSError as e:
-        log.error("ssh to the Mac %s cannot be started: %s", target, e)
+        log.error("Computing on %s cannot be started: %s", target or HERE, e)
         return 1
     error = run.stderr.decode("utf-8", "replace").strip().splitlines()
     if run.returncode != 0 or not run.stdout:
         reason = error[-1] if error else f"exit {run.returncode}, no sound"
-        log.error("No sound from %s: %s", target, reason)
+        log.error("No sound from %s: %s", target or HERE, reason)
         return 1
     try:
         path = _file_store(run.stdout)
@@ -1538,14 +1599,14 @@ def mute_set(mute: bool) -> str:
         commands.append(("", [sys.executable, "-c", STOP_PY, str(player_lock())]))
     if mute and core_python() is not None:
         # Without a source --stop hits all jobs, also the waiting ones
-        commands.append(("", ["/bin/bash", str(speak_sh()), "--stop"]))
+        commands.append(("", core_command(["--stop"])))
     reached, missing = [], []
     runs = []
     for target, command in commands:
         try:
             runs.append((target, subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                                   stdout=subprocess.DEVNULL,
-                                                  stderr=subprocess.DEVNULL)))
+                                                  stderr=subprocess.DEVNULL, **_no_window())))
         except OSError as e:
             log.error("Mute switch on %s cannot be started: %s", target or HERE, e)
             if target:
@@ -1577,27 +1638,267 @@ def key_mute() -> int:
     return 0
 
 
-def speak_out(payload: dict, text: str) -> None:
-    """Text with voice, session and announcement to the service, via device choice or remote
-    mode in a background process, otherwise directly."""
+def speak_out(payload: dict, text: str, marker: str = "") -> None:
+    """Text with voice, session and announcement to the service. marker is the part of the text
+    that comes from a speech marker; only it goes into the history, fixed sentences not."""
     session = str(payload.get("session_id") or "")
-    source = ["--source", session] if session else []
-    name = announcement(payload) if source and os.environ.get("SPEAK_ANNOUNCE") != "0" else ""
-    speak = ["-v", project_voice(payload),
+    name = announcement(payload) if session and os.environ.get("SPEAK_ANNOUNCE") != "0" else ""
+    voice = project_voice(payload)
+    entry_id = history_note(payload, marker, voice) if marker else ""
+    render(text, voice, session, name, entry_id)
+
+
+def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "") -> int:
+    """Text to the service, via device choice or remote mode in a background process, otherwise
+    directly. entry_id names the entry in the history that a silent answer notes. Exit code:
+    0 handed over or silent, otherwise 1."""
+    speak = ["-v", voice,
              "-t", os.environ.get("SPEAK_TEMPO", TEMPO),
-             "--louder", os.environ.get("SPEAK_LOUDER", LOUDER), *source,
-             *(["--announce", name] if name else [])]
-    if WINDOWS and not os.environ.get("SPEAK_REMOTE"):
+             "--louder", os.environ.get("SPEAK_LOUDER", LOUDER),
+             *(["--source", source] if source else []),
+             *(["--announce", name] if name and source else [])]
+    if WINDOWS and not os.environ.get("SPEAK_REMOTE") and core_python() is None:
         log.error(NO_COMPUTER_WINDOWS)
-    elif os.environ.get("SPEAK_REMOTE") or devices():
+        return 1
+    if os.environ.get("SPEAK_REMOTE") or devices() or WINDOWS:
+        # On Windows also without remote mode: the service there only delivers, playback is in
+        # the background process with ffplay as in remote mode
         try:
-            playback_start(speak, text, session)
+            playback_start(speak, text, source, entry_id)
         except OSError as e:
             log.error("Playback cannot be started: %s", e)
-    elif muted_since() is not None:
+            return 1
+        return 0
+    if muted_since() is not None:
         log.info("muted, the answer stays silent")
+        history_silent(entry_id, SILENT_MUTE)
+        return 0
+    return 0 if invoke([*speak, "-"], text) == 0 else 1
+
+
+# --- History -----------------------------------------------------------------------------
+
+def history_dir() -> Path:
+    """HISTORY_DIR under HOME, anew on every call: tests with their own HOME thus never hit
+    the real history."""
+    return Path.home() / HISTORY_DIR
+
+
+def _history_write(path: Path, entry: dict) -> None:
+    """Write the entry with mode 600 under an intermediate name, then replace: whoever reads
+    never sees half a file."""
+    new = path.with_name(f"{path.name}.{os.getpid()}")
+    with open(new, "w", encoding="utf-8") as file:
+        os.chmod(new, 0o600)
+        json.dump(entry, file, ensure_ascii=False)
+    os.replace(new, path)
+
+
+def _history_clean(dir: Path) -> None:
+    """Delete files older than HISTORY_AGE, plus the oldest beyond HISTORY_MAX. The ID begins
+    with the time in nanoseconds; sorted by name that is the order in time."""
+    limit = time.time() - HISTORY_AGE
+    keep = []
+    for file in dir.iterdir():
+        try:
+            if file.stat().st_mtime < limit:
+                file.unlink()
+            elif file.name.endswith(".json"):
+                keep.append(file)
+        except OSError:
+            pass  # a second session is removing the same file right now
+    for file in sorted(keep)[:max(0, len(keep) - HISTORY_MAX + 1)]:
+        file.unlink(missing_ok=True)
+
+
+def history_note(payload: dict, text: str, voice: str, project_name: str | None = None) -> str:
+    """Text of a speech marker into the history before a device is chosen: so it also lists
+    what stayed silent. Returns the ID, empty if nothing was written. An error does not hold
+    up the answer. project_name replaces the project from the payload; this is how
+    speech_service.py calls it for jobs of other devices (note_foreign_job)."""
+    entry_id = f"{time.time_ns()}-{os.getpid()}"
+    name = project(payload) if project_name is None else project_name
+    entry = {"time": time.time(), "project": name, "voice": voice,
+             "source": str(payload.get("session_id") or ""), "text": text, "silent": ""}
+    dir = history_dir()
+    try:
+        dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(dir, 0o700)
+        _history_clean(dir)
+        _history_write(dir / f"{entry_id}.json", entry)
+    except OSError as e:
+        log.error("History not written: %s", e)
+        return ""
+    return entry_id
+
+
+def history_silent(entry_id: str, reason: str) -> None:
+    """Notes in the entry that the answer stayed silent (SILENT_MUTE, SILENT_NO_DEVICE)."""
+    if not entry_id:
+        return
+    path = history_dir() / f"{entry_id}.json"
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(entry, dict):
+            entry["silent"] = reason
+            _history_write(path, entry)
+    except FileNotFoundError:
+        pass  # deleted in the meantime
+    except (OSError, ValueError) as e:
+        log.error("History not amended: %s", e)
+
+
+def history_read() -> list[dict]:
+    """All entries, newest first, each with id. If the directory is missing, the list is
+    empty; if it is not readable, OSError. A file that disappears while reading or is broken
+    is left out."""
+    dir = history_dir()
+    try:
+        names = os.listdir(dir)
+    except FileNotFoundError:
+        return []
+    entries = []
+    for name in names:
+        entry_id = name[:-5]
+        if not name.endswith(".json") or not HISTORY_ID.match(entry_id):
+            continue
+        try:
+            entry = json.loads((dir / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(entry, dict) or not isinstance(entry.get("text"), str):
+            continue
+        moment = entry.get("time")
+        entry["time"] = float(moment) if isinstance(moment, (int, float)) else 0.0
+        entry["id"] = entry_id
+        entries.append(entry)
+    entries.sort(key=lambda e: (e["time"], e["id"]), reverse=True)
+    return entries
+
+
+def _when(moment: float, now: float) -> str:
+    """Time of day if the entry is from today, otherwise with month and day."""
+    t = time.localtime(moment)
+    if t[:3] == time.localtime(now)[:3]:
+        return time.strftime("%H:%M", t)
+    return time.strftime("%m/%d %H:%M", t)
+
+
+def _preview(text: str) -> str:
+    """Beginning of the text for menu and list, cut at a word boundary."""
+    text = " ".join(text.split())
+    if len(text) <= HISTORY_PREVIEW:
+        return text
+    cut = text.rfind(" ", 0, HISTORY_PREVIEW)
+    if cut < HISTORY_PREVIEW // 2:
+        cut = HISTORY_PREVIEW
+    return text[:cut].rstrip(" ,;:-") + " …"
+
+
+def history_command(arguments: list[str]) -> int:
+    """history: list of the spoken answers, newest first; --delete deletes them.
+    Exit 0, 1 for an unreadable history, 2 for a wrong call. With --json always one line
+    with ok and entries (or deleted), so that the app tells empty from broken."""
+    parser = argparse.ArgumentParser(prog="claude_speak.py history",
+                                     description="History of the spoken answers")
+    parser.add_argument("--json", action="store_true", help="result as JSON")
+    parser.add_argument("--count", type=int, default=0, metavar="N",
+                        help="only the newest N entries (default: all)")
+    parser.add_argument("--delete", action="store_true", help="delete the whole history")
+    args = parser.parse_args(arguments)
+    if args.count < 0:
+        parser.error("--count must be 0 or greater")
+
+    def error(text: str) -> int:
+        if args.json:
+            print(json.dumps({"ok": False, "error": text}, ensure_ascii=False))
+        log.error("%s", text)
+        return 1
+
+    dir = history_dir()
+    if args.delete:
+        try:
+            count = sum(1 for n in os.listdir(dir) if n.endswith(".json"))
+            shutil.rmtree(dir)
+        except FileNotFoundError:
+            count = 0
+        except OSError as e:
+            return error(f"History not deleted: {e}")
+        if args.json:
+            print(json.dumps({"ok": True, "deleted": count}))
+        else:
+            print(f"{count} entries deleted.")
+        return 0
+    try:
+        entries = history_read()
+    except OSError as e:
+        return error(f"History not readable: {e}")
+    shown = entries[:args.count] if args.count else entries
+    now = time.time()
+    if args.json:
+        print(json.dumps({"ok": True, "more": len(entries) - len(shown), "entries": [
+            {"id": e["id"], "when": _when(e["time"], now),
+             "project": str(e.get("project") or ""), "preview": _preview(e["text"]),
+             "text": e["text"], "silent": str(e.get("silent") or "")} for e in shown]},
+            ensure_ascii=False))
+        return 0
+    if not shown:
+        print("The history is empty.")
+        return 0
+    width = max(len(str(e.get("project") or "")) for e in shown)
+    for number, e in enumerate(shown, 1):
+        project_name = str(e.get("project") or "")
+        silent = "(not played) " if e.get("silent") else ""
+        print(f"{number:>3}  {_when(e['time'], now):>12}  "
+              f"{project_name:<{width}}  {silent}{_preview(e['text'])}")
+    return 0
+
+
+def history_play(entry: dict) -> int:
+    """Render an entry anew, through the device choice like an answer: whoever clicks in the
+    menu has just used the device. Voice from the entry, tempo and volume as set, source
+    HISTORY_SOURCE (stop word and key-stop hit it), no announcement, no new entry."""
+    if muted_since() is not None:
+        log.error("This device is muted, /speak unmute lifts it")
+        return 1
+    default = os.environ.get("SPEAK_VOICE", VOICE)
+    voice = str(entry.get("voice") or default)
+    available = available_voices()
+    if available and voice not in available:
+        voice = default
+    return render(entry["text"], voice, HISTORY_SOURCE)
+
+
+def replay_command(arguments: list[str]) -> int:
+    """replay: without an argument the last output of this device (last.pcm), with N or
+    --id an entry of the history, rendered anew. Exit 0, 1 error, 2 wrong call."""
+    parser = argparse.ArgumentParser(prog="claude_speak.py replay",
+                                     description="an earlier answer once more")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("number", nargs="?", type=int,
+                       help="entry of the history, 1 is the newest")
+    group.add_argument("--id", help="entry of the history with this ID")
+    args = parser.parse_args(arguments)
+    if args.number is None and args.id is None:
+        return replay()
+    if args.id is not None and not HISTORY_ID.match(args.id):
+        log.error("Not a valid ID: %s", args.id)
+        return 1
+    if args.number is not None and args.number < 1:
+        parser.error("the number begins at 1")
+    try:
+        entries = history_read()
+    except OSError as e:
+        log.error("History not readable: %s", e)
+        return 1
+    if args.id is not None:
+        entry = next((e for e in entries if e["id"] == args.id), None)
     else:
-        invoke([*speak, "-"], text)
+        entry = entries[args.number - 1] if args.number <= len(entries) else None
+    if entry is None:
+        log.error("This entry does not exist in the history (any more)")
+        return 1
+    return history_play(entry)
 
 
 def notice(payload: dict) -> str:
@@ -2049,12 +2350,15 @@ def check(as_json: bool = False) -> int:
             version = version.strip() if rc_v == 0 and version.strip() else "unknown"
             mismatch = "" if version == here else f", unlike here ({here})"
             report("Compute", f"{target}: ssh ok, {version}{mismatch}, {text}", problem)
-    elif WINDOWS:
+    elif WINDOWS and core_python() is None:
         report("Compute", NO_COMPUTER_WINDOWS, True)
     else:
-        rc, out, error = _run(["/bin/bash", str(speak_sh()), "--status"], STOP_TIMEOUT)
+        rc, out, error = _run(core_command(["--status"]), STOP_TIMEOUT)
         text, problem = _service(rc, out, error)
         report("Compute", f"{HERE}: {text}", problem)
+        if WINDOWS:
+            text, tempo_notice = _probe_windows()
+            report("Tempo", text, notice=tempo_notice)
 
     # Only remote mode needs a player here; otherwise the service plays itself
     if target and (not devices() or HERE in devices()):
@@ -2111,8 +2415,8 @@ def check(as_json: bool = False) -> int:
         report("Mute", f"{device}{_since(since)}, /speak unmute lifts it", notice=True)
 
     if as_json:
-        # hooks_core: the hook scripts that settings.json calls. For sample, mute and replay
-        # the app calls this installation, not necessarily its own
+        # hooks_core: the hook scripts that settings.json calls. For sample, mute, replay and
+        # history the app calls this installation, not necessarily its own
         print(json.dumps({"ok": not problems, "problems": problems, "notices": notices,
                           "core": str(SCRIPT), "version": here, "hooks_core": installations,
                           "lines": lines}, ensure_ascii=False))
@@ -2783,6 +3087,22 @@ def config_set(arguments: list[str]) -> int:
     return end(0)
 
 
+def _probe_windows() -> tuple[str, bool]:
+    """On Windows: factor that setup.sh measured on this card (qwen_gguf.py probe), and whether
+    it is too small for the conversation mode. Thresholds as there."""
+    file = Path.home() / ".cache" / "voicemill" / "qwen-gguf-probe.json"
+    try:
+        probe = json.loads(file.read_text(encoding="utf-8"))
+        factor = float(probe["factor"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "no measurement of the card; setup.sh measures it", True
+    text = (f"{factor:.2f} seconds of sound per second of computing on "
+            f"{probe.get('device', '?')} (measured {probe.get('time', '?')})")
+    if factor < WINDOWS_FLUENT:
+        return f"{text}; pauses between the sentences in conversation", True
+    return text, False
+
+
 def prestart() -> None:
     """Start the service in the background if it runs here and is still off: the model loads
     while Claude writes, and the first answer comes sooner. Returns at once, the prompt hook
@@ -2791,18 +3111,19 @@ def prestart() -> None:
     if (os.environ.get("SPEAK_REMOTE") or os.environ.get("SPEAK_PRESTART") == "0"
             or core_python() is None or muted_since() is not None):
         return
-    path = Path(os.environ.get("SPEECH_SERVICE_SOCKET") or SERVICE_SOCKET)
+    if not WINDOWS:
+        # On Windows there is no Unix socket; there speech_service.py --prestart checks itself
+        path = Path(os.environ.get("SPEECH_SERVICE_SOCKET") or SERVICE_SOCKET)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.5)
+                s.connect(str(path))
+            return  # already running
+        except OSError:
+            pass
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(0.5)
-            s.connect(str(path))
-        return  # already running
-    except OSError:
-        pass
-    try:
-        subprocess.Popen(["/bin/bash", str(speak_sh()), "--prestart"],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+        subprocess.Popen(core_command(["--prestart"]), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_background())
     except OSError as e:
         log.error("Prestart of the service failed: %s", e)
 
@@ -2822,6 +3143,9 @@ def utf8_on_windows() -> None:
 def main() -> int:
     bundle_shield()
     utf8_on_windows()
+    # What this script passes to speak.sh it notes itself or does not want in the history
+    # (replay); speech_service.py then writes no second entry
+    os.environ[HISTORY_NOTED] = "1"
     if sys.argv[1:2] == ["file"]:
         # A command with its own options and text, not a hook
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
@@ -2834,6 +3158,13 @@ def main() -> int:
     if sys.argv[1:2] == ["set"]:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         return config_set(sys.argv[2:])
+    # History and replay: the settings file applies, because device choice and player come from it
+    if sys.argv[1:2] in (["history"], ["replay"]):
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        config_apply(report=sys.argv[1] == "replay")
+        if sys.argv[1] == "history":
+            return history_command(sys.argv[2:])
+        return replay_command(sys.argv[2:])
     if sys.argv[1:3] == ["check", "--json"]:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         config_apply(report=False)
@@ -2841,7 +3172,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Claude Code hooks for the speech service")
     # play is internal: the background process of remote mode
     parser.add_argument("event", choices=["stop", "prompt", "start", "notification",
-                                          "check", "play", "key-stop", "replay",
+                                          "check", "play", "key-stop",
                                           "key-mute"])
     try:
         args = parser.parse_args()
@@ -2858,8 +3189,6 @@ def main() -> int:
     # Keyboard shortcuts read no stdin: a Shortcuts app may pass nothing in
     if args.event == "key-stop":
         return key_stop()
-    if args.event == "replay":
-        return replay()
     if args.event == "key-mute":
         return key_mute()
 
@@ -2960,6 +3289,8 @@ def main() -> int:
                              ensure_ascii=False))
         return 0
 
+    # Only text from a speech marker goes into the history, no fixed sentences
+    marker = ""
     if args.event == "notification":
         text = notice(payload)
         # First the answer, then the sentence why Claude is waiting; notice checks the mode
@@ -2979,12 +3310,13 @@ def main() -> int:
             return 0
         if text:
             spoken_record(session, text, SPOKEN_STOP)
+            marker = text
         if not text and not paused(payload) and conversation_mode(payload) == "on":
             # The line counts how often Claude forgets the marker
             log_line(f"Answer without speech marker, fallback ({_ident(session)})")
             text = FALLBACK
     if text:
-        speak_out(payload, text)
+        speak_out(payload, text, marker)
     return 0
 
 

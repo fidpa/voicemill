@@ -4,7 +4,9 @@ models.py - check and load the speech models, with progress for the Mac app
 Loads the same files as the speech service on its first start (mlx-audio, load_model) into the
 same Hugging Face cache (~/.cache/huggingface, HF_HOME sets another one). The service loads them
 by itself anyway; this command does it beforehand, with progress and clear errors, so that the
-first answer does not stay silent for minutes.
+first answer does not stay silent for minutes. On Windows the service loads nothing by itself:
+the model files of qwen_gguf.py (fixed list in a fixed revision) come only through this command,
+which setup.sh calls.
 
 Usage:
     .venv/bin/python tools/models.py check [--json]
@@ -26,7 +28,6 @@ the started file again next time. The next call of load clears its leftovers (*.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import shutil
@@ -35,19 +36,24 @@ import sys
 import threading
 from pathlib import Path
 
+import file_lock
 import qwen
 
 # Respiro-en for the breath detection; breath.py also loads it itself when the service starts
-BREATH_MODEL = ("DongYANG/Respiro-en", ["respiro-en.pt"])
+BREATH_MODEL = ("DongYANG/Respiro-en", ["respiro-en.pt"], None)
 RESERVE = 500 * 1024 * 1024  # bytes that should stay free after the download
 TICK = 0.5  # seconds between two progress messages
 HUB = ("huggingface.co", 443)
 
 
-def models() -> list[tuple[str, list[str]]]:
-    """(repo, file patterns) for every model the service needs."""
+def models() -> list[tuple[str, list[str], str | None]]:
+    """(repo, file patterns, revision or None) for every model the service needs."""
+    if qwen.WINDOWS:
+        import qwen_gguf
+        return [(qwen_gguf.MODEL, list(qwen_gguf.MODEL_FILES), qwen_gguf.MODEL_REVISION),
+                BREATH_MODEL]
     from mlx_audio.utils import DEFAULT_ALLOW_PATTERNS  # the same patterns as load_model
-    return [(qwen.MODEL, list(DEFAULT_ALLOW_PATTERNS)), BREATH_MODEL]
+    return [(qwen.MODEL, list(DEFAULT_ALLOW_PATTERNS), None), BREATH_MODEL]
 
 
 def cache_dir(repo: str) -> Path:
@@ -57,13 +63,22 @@ def cache_dir(repo: str) -> Path:
 
 
 def loaded(dir: Path) -> int:
-    """Bytes that already lie in the cache for this model, started files included."""
+    """Bytes that already lie in the cache for this model, started files included.
+
+    blobs/ is counted. On Windows without developer mode huggingface_hub creates no symlinks
+    but copies to snapshots/; there snapshots/ counts then (without counting twice, because
+    blobs/ only holds started files in that case)."""
     size = 0
-    for file in (dir / "blobs").glob("*"):
-        try:
-            size += file.stat().st_size
-        except FileNotFoundError:
-            pass  # just finished and renamed
+    dirs = [dir / "blobs"]
+    if sys.platform == "win32":
+        dirs.append(dir / "snapshots")
+    for base in dirs:
+        for file in base.rglob("*"):
+            try:
+                if file.is_file() and not file.is_symlink():
+                    size += file.stat().st_size
+            except OSError:
+                pass  # just finished and renamed
     return size
 
 
@@ -81,19 +96,19 @@ def clear_leftovers(dir: Path) -> int:
         except FileNotFoundError:
             fd = None
         try:
-            if fd is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if fd is not None and not file_lock.try_lock(fd):
+                continue  # is being loaded right now
             file.unlink(missing_ok=True)
             removed += 1
-        except BlockingIOError:
-            pass  # is being loaded right now
+        except PermissionError:
+            pass  # on Windows: still opened by a download
         finally:
             if fd is not None:
                 os.close(fd)
     return removed
 
 
-def complete(repo: str, patterns: list[str]) -> bool:
+def complete(repo: str, patterns: list[str], revision: str | None = None) -> bool:
     """Whether the cache has all files that belong to the patterns, without asking the network.
 
     Without the file list in the cache (trees/; it is missing after hf_hub_download, which is
@@ -103,25 +118,26 @@ def complete(repo: str, patterns: list[str]) -> bool:
     fetches the list with the rest."""
     from huggingface_hub import errors, get_cached_repo_tree, snapshot_download
     try:
-        get_cached_repo_tree(repo)
+        get_cached_repo_tree(repo, revision=revision)
         listed = True
     except errors.CachedRepoTreeNotFoundError:
         listed = False
     if not listed and any(set("*?[") & set(p) for p in patterns):
         return False
     try:
-        dir = Path(snapshot_download(repo, allow_patterns=patterns, local_files_only=True))
+        dir = Path(snapshot_download(repo, revision=revision, allow_patterns=patterns,
+                                     local_files_only=True))
     except (errors.LocalEntryNotFoundError, errors.IncompleteSnapshotError):
         return False
     return listed or all((dir / p).is_file() for p in patterns)
 
 
-def total(repo: str, patterns: list[str]) -> tuple[int, int]:
+def total(repo: str, patterns: list[str], revision: str | None = None) -> tuple[int, int]:
     """Size of all files that belong to the patterns, according to the metadata of the hub, and
     how much of it already lies finished in the cache."""
     from huggingface_hub import HfApi
     from huggingface_hub.utils import filter_repo_objects
-    info = HfApi().model_info(repo, files_metadata=True)
+    info = HfApi().model_info(repo, revision=revision, files_metadata=True)
     files = {s.rfilename: s.size or 0 for s in info.siblings or []}
     names = list(filter_repo_objects(files, allow_patterns=patterns))
     snapshot = cache_dir(repo) / "snapshots" / (info.sha or "")
@@ -198,11 +214,12 @@ def counter_class(counts: dict[str, int], mute):
     return Counter
 
 
-def load_one(repo: str, patterns: list[str], output: Output) -> str | None:
+def load_one(repo: str, patterns: list[str], output: Output,
+             revision: str | None = None) -> str | None:
     """Load one model, report progress; None or the error message."""
     dir = cache_dir(repo)
     try:
-        target, done = total(repo, patterns)
+        target, done = total(repo, patterns, revision)
     except Exception as e:  # httpx, errors of the hub: each should arrive as one sentence
         if not hub_reachable():
             return "No connection to Hugging Face. Check the network and try again."
@@ -219,7 +236,7 @@ def load_one(repo: str, patterns: list[str], output: Output) -> str | None:
         try:
             from huggingface_hub import snapshot_download
             with open(os.devnull, "w") as mute:  # there instead of into the terminal
-                snapshot_download(repo, allow_patterns=patterns,
+                snapshot_download(repo, revision=revision, allow_patterns=patterns,
                                   tqdm_class=counter_class(counts, mute))
         except BaseException as e:  # caught in the thread, reported in the main thread
             errors.append(e)
@@ -244,20 +261,18 @@ def load_one(repo: str, patterns: list[str], output: Output) -> str | None:
 
 def load(as_json: bool) -> int:
     output = Output(as_json)
-    for repo, patterns in models():
+    for repo, patterns, revision in models():
         dir = cache_dir(repo)
         dir.mkdir(parents=True, exist_ok=True)
         # Two runs at the same time (app and terminal) would share the started files
-        with open(dir / ".voicemill-load.lock", "w") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+        with open(dir / ".voicemill-load.lock", "w") as file:
+            if not file_lock.try_lock(file):
                 output.report("error", message=f"{repo} is already being loaded.")
                 return 1
-            if complete(repo, patterns):
+            if complete(repo, patterns, revision):
                 continue
             clear_leftovers(dir)
-            message = load_one(repo, patterns, output)
+            message = load_one(repo, patterns, output, revision)
         if message:
             output.report("error", message=message)
             return 1
@@ -267,8 +282,8 @@ def load(as_json: bool) -> int:
 
 def check(as_json: bool) -> int:
     from huggingface_hub import constants
-    result = [{"model": repo, "complete": complete(repo, patterns),
-               "loaded": loaded(cache_dir(repo))} for repo, patterns in models()]
+    result = [{"model": repo, "complete": complete(repo, patterns, revision),
+               "loaded": loaded(cache_dir(repo))} for repo, patterns, revision in models()]
     every = all(m["complete"] for m in result)
     if as_json:
         print(json.dumps({"complete": every, "cache": constants.HF_HUB_CACHE,

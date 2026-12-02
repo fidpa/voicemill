@@ -1685,6 +1685,223 @@ class KeyboardShortcuts(unittest.TestCase):
         self.assertFalse((self.dir / "mute").exists())
 
 
+class History(unittest.TestCase):
+    """History of the speech markers: the Stop and Notification hooks write, history lists and
+    deletes, replay N and --id render anew. HOME in the test dir, a fake speak.sh records
+    arguments and stdin."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="history"))
+        self.log_file = self.tmp / "call.txt"
+        (self.tmp / "speak.sh").write_text(
+            f'printf "%s\\n" "$*" > "{self.log_file}"\ncat >> "{self.log_file}"\n',
+            encoding="utf-8")
+        self.dir = self.tmp / ".cache" / "voicemill" / "history"
+
+    def tearDown(self):
+        for path in (self.dir, self.dir.parent):
+            if path.exists():
+                path.chmod(0o700)
+        shutil.rmtree(self.tmp)
+
+    def _env(self) -> dict:
+        return {"VOICEMILL_DIR": str(self.tmp), "PATH": "/usr/bin:/bin", "HOME": str(self.tmp),
+                "XDG_RUNTIME_DIR": str(self.tmp / "run")}
+
+    def _run(self, *arguments: str, payload: dict | None = None) -> subprocess.CompletedProcess:
+        self.log_file.unlink(missing_ok=True)
+        return subprocess.run([sys.executable, str(SCRIPT), *arguments],
+                              input=json.dumps(payload or {}), text=True, capture_output=True,
+                              env=self._env(), timeout=30)
+
+    def _call(self) -> str:
+        return self.log_file.read_text(encoding="utf-8") if self.log_file.exists() else ""
+
+    def _entries(self) -> list[dict]:
+        if not self.dir.exists():
+            return []
+        return [json.loads(p.read_text(encoding="utf-8"))
+                for p in sorted(self.dir.glob("*.json"))]
+
+    def _create(self, entry_id: str, moment: float, text: str, **fields) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / f"{entry_id}.json").write_text(json.dumps(
+            {"time": moment, "project": "notes", "voice": "colleague", "source": "abc",
+             "text": text, "silent": "", **fields}), encoding="utf-8")
+
+    def _list(self, *arguments: str) -> dict:
+        run = self._run("history", "--json", *arguments)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)
+
+    def test_stop_with_marker_creates_an_entry(self):
+        run = self._run("stop", payload={"session_id": "abc", "cwd": "/x/projects/notes",
+                                         "last_assistant_message": "Text <!-- speak: Hello. -->"})
+        self.assertEqual(run.returncode, 0)
+        self.assertTrue(self._call().endswith("\nHello."))
+        [entry] = self._entries()
+        self.assertEqual({k: entry[k] for k in ("project", "voice", "source", "text", "silent")},
+                         {"project": "notes", "voice": "colleague", "source": "abc",
+                          "text": "Hello.", "silent": ""})
+        self.assertAlmostEqual(entry["time"], time.time(), delta=60)
+        self.assertEqual(self.dir.stat().st_mode & 0o777, 0o700)
+        [file] = self.dir.iterdir()
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        self.assertRegex(file.name, r"^\d+-\d+\.json$")
+
+    def test_fixed_sentences_do_not_go_into_the_history(self):
+        # Conversation mode on, answer without a marker: the fallback sounds, nothing is noted
+        self._run("start", payload={"session_id": "abc", "source": "startup"})
+        self._run("stop", payload={"session_id": "abc", "last_assistant_message": "Text."})
+        self.assertTrue(self._call().endswith("Done, the answer is in the text."))
+        # A notice without a marker before it as well
+        transcript = self.tmp / "session.jsonl"
+        transcript.write_text(json.dumps(START) + "\n", encoding="utf-8")
+        notice = {"session_id": "abc", "notification_type": "permission_prompt",
+                  "message": "Claude needs your permission", "transcript_path": str(transcript)}
+        self._run("notification", payload=notice)
+        self.assertTrue(self._call().endswith("Claude is waiting for your approval."))
+        self.assertEqual(self._entries(), [])
+        # With a marker before it only the marker goes in, not the fixed sentence
+        question = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "Done. <!-- speak: May I post? -->"},
+            {"type": "tool_use", "name": "AskUserQuestion", "input": {}}]}}
+        transcript.write_text(json.dumps(START) + "\n" + json.dumps(question) + "\n",
+                              encoding="utf-8")
+        self._run("notification", payload=notice)
+        self.assertTrue(self._call().endswith("May I post? Claude is waiting for your approval."))
+        self.assertEqual([e["text"] for e in self._entries()], ["May I post?"])
+        # The Stop hook afterwards does not speak the marker again and does not note it twice
+        self._run("stop", payload={"session_id": "abc", "last_assistant_message":
+                                   "Done. <!-- speak: May I post? -->"})
+        self.assertEqual(len(self._entries()), 1)
+
+    def test_mute_notes_the_silent_answer(self):
+        (self.tmp / ".cache" / "voicemill").mkdir(parents=True)
+        (self.tmp / ".cache" / "voicemill" / "mute").touch()
+        self._run("stop", payload={"session_id": "abc",
+                                   "last_assistant_message": "<!-- speak: Silent. -->"})
+        self.assertEqual(self._call(), "")
+        self.assertEqual([(e["text"], e["silent"]) for e in self._entries()],
+                         [("Silent.", "muted")])
+        run = self._run("history")
+        self.assertIn("(not played) Silent.", run.stdout)
+
+    def test_history_without_directory_is_empty(self):
+        self.assertEqual(self._list(), {"ok": True, "more": 0, "entries": []})
+        self.assertIn("empty", self._run("history").stdout)
+
+    @unittest.skipIf(getattr(os, "geteuid", lambda: 1)() == 0, "root reads every directory")
+    def test_unreadable_history_is_an_error(self):
+        self._create("1-1", 1.0, "One.")
+        self.dir.chmod(0)
+        run = self._run("history", "--json")
+        self.assertEqual(run.returncode, 1)
+        self.assertFalse(json.loads(run.stdout)["ok"])
+        self.assertEqual(self._run("replay", "1").returncode, 1)
+
+    def test_list_newest_first_with_count_and_short_preview(self):
+        now = time.time()
+        long = "This is a rather long sentence, " * 6
+        self._create("1000-1", now - 3 * 24 * 3600, "Old.")
+        self._create("3000-1", now, long)
+        self._create("2000-1", now - 60, "Middle.", silent="no-device")
+        (self.dir / "4000-1.json").write_text("broken", encoding="utf-8")
+        (self.dir / "foreign.json").write_text("{}", encoding="utf-8")
+        listing = self._list()
+        self.assertEqual([e["id"] for e in listing["entries"]], ["3000-1", "2000-1", "1000-1"])
+        new, middle, old = listing["entries"]
+        self.assertRegex(new["when"], r"^\d\d:\d\d$")
+        self.assertRegex(old["when"], r"^\d\d/\d\d \d\d:\d\d$")
+        self.assertEqual(new["text"], long)
+        self.assertTrue(new["preview"].endswith(" …"), new["preview"])
+        self.assertLessEqual(len(new["preview"]), 62)
+        self.assertTrue(long.startswith(new["preview"][:-2]))
+        self.assertEqual((middle["preview"], middle["silent"], middle["project"]),
+                         ("Middle.", "no-device", "notes"))
+        part = self._list("--count", "1")
+        self.assertEqual(([e["id"] for e in part["entries"]], part["more"]),
+                         (["3000-1"], 2))
+
+    def test_wrong_call_ends_with_2(self):
+        self.assertEqual(self._run("history", "--count", "-1").returncode, 2)
+        self.assertEqual(self._run("history", "--does-not-exist").returncode, 2)
+        self.assertEqual(self._run("replay", "2", "--id", "1-1").returncode, 2)
+
+    def test_delete(self):
+        self._create("1-1", 1.0, "One.")
+        self._create("2-1", 2.0, "Two.")
+        run = self._run("history", "--delete", "--json")
+        self.assertEqual((run.returncode, json.loads(run.stdout)),
+                         (0, {"ok": True, "deleted": 2}))
+        self.assertFalse(self.dir.exists())
+        run = self._run("history", "--delete")
+        self.assertIn("0 entries deleted", run.stdout)
+
+    def test_old_entries_are_cleared_by_the_next_write(self):
+        self._create("1-1", 1.0, "Old.")
+        old = time.time() - 8 * 24 * 3600
+        os.utime(self.dir / "1-1.json", (old, old))
+        self._run("stop", payload={"session_id": "abc",
+                                   "last_assistant_message": "<!-- speak: New. -->"})
+        self.assertEqual([e["text"] for e in self._entries()], ["New."])
+
+    def test_maximum(self):
+        import claude_speak
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}), \
+                mock.patch.object(claude_speak, "HISTORY_MAX", 3):
+            ids = [claude_speak.history_note({}, f"Text {i}.", "colleague")
+                   for i in range(5)]
+            self.assertEqual([e["id"] for e in claude_speak.history_read()],
+                             ids[:1:-1])
+
+    def test_replay_renders_an_entry_anew(self):
+        self._create("1000-1", 1.0, "Older.", voice="lecturer")
+        self._create("2000-1", 2.0, "Newer.")
+        run = self._run("replay", "--id", "1000-1")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        # Voice from the entry, source history, no announcement
+        self.assertEqual(self._call(), "-v lecturer -t 1.1 --louder 8 --source history -\nOlder.")
+        self.assertEqual(self._run("replay", "1").returncode, 0)
+        self.assertTrue(self._call().endswith("\nNewer."))
+        self.assertEqual(self._run("replay", "2").returncode, 0)
+        self.assertTrue(self._call().endswith("\nOlder."))
+        # Rendering anew writes no new entry
+        self.assertEqual(len(self._entries()), 2)
+
+    def test_replay_without_matching_entry(self):
+        self._create("1000-1", 1.0, "One.")
+        for arguments in (["--id", "9-9"], ["--id", "../1000-1"], ["3"]):
+            run = self._run("replay", *arguments)
+            self.assertEqual(run.returncode, 1, arguments)
+            self.assertEqual(self._call(), "", arguments)
+        self.assertEqual(self._run("replay", "0").returncode, 2)
+
+    def test_replay_on_a_muted_device(self):
+        self._create("1000-1", 1.0, "One.")
+        (self.dir.parent / "mute").touch()
+        run = self._run("replay", "1")
+        self.assertEqual((run.returncode, self._call()), (1, ""))
+        self.assertIn("muted", run.stderr)
+
+    def test_hook_tells_the_service_that_it_notes_itself(self):
+        # speech_service.py would otherwise write a second entry when Claude Code runs in an
+        # ssh session (note_foreign_job)
+        (self.tmp / "speak.sh").write_text(
+            f'printf "%s\\n" "$SPEAK_HISTORY_NOTED" > "{self.log_file}"\n', encoding="utf-8")
+        self._run("stop", payload={"session_id": "abc",
+                                   "last_assistant_message": "<!-- speak: Hello. -->"})
+        self.assertEqual(self._call(), "1\n")
+
+    def test_replay_reads_the_settings_file(self):
+        self._create("1000-1", 1.0, "One.")
+        config = self.tmp / ".config" / "voicemill" / "speak.conf"
+        config.parent.mkdir(parents=True)
+        config.write_text("SPEAK_TEMPO=1.3\n", encoding="utf-8")
+        self.assertEqual(self._run("replay", "1").returncode, 0)
+        self.assertTrue(self._call().startswith("-v colleague -t 1.3 "), self._call())
+
+
 class MuteSwitch(unittest.TestCase):
     """/speak mute and unmute via a fake ssh that runs the command with HOME under
     device.<target>; "asleep" is not reachable. The Mac that computes has its fake speak.sh
@@ -1880,6 +2097,10 @@ class DeviceChoice(unittest.TestCase):
         self.assertTrue(self._wait(lambda: self.log.exists() and
                                    "silent" in self.log.read_text(encoding="utf-8")))
         self.assertNotIn("--deliver", self.log_file.read_text(encoding="utf-8"))
+        # The history has the answer anyway, with a note
+        history = self.tmp / ".cache" / "voicemill" / "history"
+        [entry] = [json.loads(p.read_text(encoding="utf-8")) for p in history.glob("*.json")]
+        self.assertEqual((entry["text"], entry["silent"]), ("Hello.", "no-device"))
 
     def test_without_remote_computes_here_and_plays_there(self):
         self._stop(SPEAK_DEVICES="here office", IOREG_NS="100000000000", IDLE_office="3")

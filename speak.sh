@@ -1,5 +1,6 @@
 #!/bin/bash
-# speak.sh - speak text right away, with Qwen3-TTS locally (Mac with Apple Silicon, Linux with NVIDIA)
+# speak.sh - speak text right away, with Qwen3-TTS locally (Mac with Apple Silicon, Linux with
+# NVIDIA, Windows 11 with a Vulkan graphics card; there only --deliver and --file, the hook script plays)
 #
 # Usage:
 #   ./speak.sh "Hello, I am almost done."          # speak, return at once
@@ -22,6 +23,8 @@
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Windows Python does not understand /c/..., C:/... is understood by Git Bash as well
+[[ "$(uname -s)" == MINGW* ]] && DIR="$(cygpath -m "${DIR}")"
 readonly DIR
 PY="${DIR}/.venv/bin/python"
 # In the bundle of the app (app/build.sh): Python lies next to the core. Recognized only by
@@ -33,23 +36,35 @@ if [[ ! -x "${PY}" && -f "${DIR}/VERSION" && "${DIR}" == *.app/Contents/Resource
     unset PYTHONPATH PYTHONHOME
     export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 fi
-readonly PY
+WINDOWS=0
+if [[ "$(uname -s)" == MINGW* ]]; then
+    WINDOWS=1
+    # venv on Windows; non-ASCII characters between Git Bash and Python; Git Bash otherwise
+    # rewrites arguments with / into Windows paths, also in the text (paths here are C:/... already)
+    PY="${DIR}/.venv/Scripts/python.exe"
+    export PYTHONUTF8=1 MSYS2_ARG_CONV_EXCL='*'
+fi
+readonly PY WINDOWS
 
-if [[ ! -x "${PY}" ]]; then
+if [[ ! -x "${PY}" || "${WINDOWS}" == 1 ]]; then
     # Without an environment, say on a Linux server without MLX: --file fetches the sound from
     # the Mac in SPEAK_REMOTE and stores the file here (claude_speak.py file). This way the
-    # call in speak.md stays the same on every device
+    # call in speak.md stays the same on every device. On Windows always there: the hook script
+    # reads SPEAK_REMOTE from its settings file as well and computes here otherwise
     for arg in "$@"; do
         [[ "${arg}" == "--file" ]] || continue
+        [[ -x "${PY}" ]] && exec "${PY}" "${DIR}/integrations/claude-code/claude_speak.py" file "$@"
         # On Windows (Git Bash) python3 is often only the placeholder of the Microsoft Store; py
         # is the launcher that Python from python.org brings along
-        if [[ "$(uname -s)" == MINGW* ]] && command -v py >/dev/null 2>&1; then
+        if [[ "${WINDOWS}" == 1 ]] && command -v py >/dev/null 2>&1; then
             exec py -3 "${DIR}/integrations/claude-code/claude_speak.py" file "$@"
         fi
         exec python3 "${DIR}/integrations/claude-code/claude_speak.py" file "$@"
     done
-    echo "ERROR: Environment missing, run ./setup.sh first" >&2
-    exit 1
+    if [[ ! -x "${PY}" ]]; then
+        echo "ERROR: Environment missing, run ./setup.sh first" >&2
+        exit 1
+    fi
 fi
 # The models are public; without this Hugging Face asks for a token on every run
 export HF_HUB_VERBOSITY=error

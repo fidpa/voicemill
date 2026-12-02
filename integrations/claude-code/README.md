@@ -13,7 +13,7 @@ voices unless they say otherwise.
 | Part | File | Task |
 |---|---|---|
 | Speech service | `speak.sh`, `tools/speech_service.py` | keeps the model loaded, speaks sentence by sentence, stop per session |
-| Hook script | `claude_speak.py` | Stop: speech marker from the answer to `speak.sh`, on request over ssh and to the device used last; UserPromptSubmit: `--stop` on a stop word; SessionStart (optional): mode from the start; Notification (optional): notice when Claude waits for an approval; `check`: check the setup |
+| Hook script | `claude_speak.py` | Stop: speech marker from the answer to `speak.sh`, on request over ssh and to the device used last; UserPromptSubmit: `--stop` on a stop word; SessionStart (optional): mode from the start; Notification (optional): notice when Claude waits for an approval; Stop and Notification write every speech marker into the history; `check`: check the setup |
 | Command | `speak.md` | `/speak` turns the mode on, `/speak file` switches to audio files in the answer, `/speak off` turns it off again |
 
 In conversation mode Claude writes an HTML comment `<!-- speak: … -->` at the end of every
@@ -28,8 +28,9 @@ of only one of them per device.
 
 ## Requirements
 
-- Mac with Apple Silicon or Linux with an NVIDIA card, as for the rest of the repo (without
-  either, also on Windows: remote mode, below)
+- Mac with Apple Silicon, Linux with an NVIDIA card or Windows 11 with a Vulkan card
+  (experimental), as for the rest of the repo (without a suitable card: remote mode, below;
+  Windows: "On Windows")
 - `./setup.sh` run once
 - Claude Code with hooks (stop hooks get the answer text in the field `last_assistant_message`)
 
@@ -385,9 +386,36 @@ it stays silent, and the session goes on.
 
 ### On Windows
 
-Windows does not compute itself, but plays in remote mode as above: a Mac with Apple Silicon or
-a Linux computer with an NVIDIA card computes, `ffplay` plays here. The hook entries are the same
-shell commands as on Mac and Linux and need Git Bash.
+On Windows there are two ways. In both `ffplay` plays the sound here, and the hook entries are
+the same shell commands as on Mac and Linux, run by Git Bash.
+
+**Compute itself (experimental)**, with a graphics card that supports Vulkan: talker and
+predictor compute via llama.cpp on the card, the decoder on the CPU. Stimmwerk checked only an
+Intel Arc A310 with 4 GB; it makes 0.83 seconds of sound per second of compute time, so in
+conversation there are pauses between the sentences. Stronger cards are unchecked, and voicemill
+has not run on Windows yet. In Git Bash in the repo folder:
+
+```bash
+winget install Python.Python.3.12 Gyan.FFmpeg Git.Git Microsoft.VCRedist.2015+.x64
+./setup.sh                           # packages, llama.cpp, 3 GB of models, measures the card at the end
+.venv/Scripts/python.exe integrations/claude-code/claude_speak.py register
+.venv/Scripts/python.exe integrations/claude-code/claude_speak.py register --apply <CHECK_VALUE>
+.venv/Scripts/python.exe integrations/claude-code/claude_speak.py check
+```
+
+Without a suitable card `setup.sh` ends with exit 1 and names the remote mode. At the end it
+names the measured factor and rates it; `check` shows it in the line `Tempo`. The service
+listens on 127.0.0.1 (port and token in `%USERPROFILE%\.cache\voicemill\speech_service.address`)
+and only delivers, the hook script plays. If `SPEAK_REMOTE` is set as well, the computer there
+computes, and the service here stays off. Update: `git pull`, `./setup.sh` again (it ends a
+running service first), then `register` again for the copy of `/speak`.
+Uninstall: `unregister`,
+then delete `.venv`, `%USERPROFILE%\.cache\voicemill` and in the Hugging Face cache
+(`%USERPROFILE%\.cache\huggingface\hub`) the folders `models--fidpa--stimmwerk-qwen3-tts-1.7b-base-gguf`
+and `models--DongYANG--Respiro-en`, unless Stimmwerk uses them too.
+
+**Remote mode**, without a suitable card: a Mac with Apple Silicon or a Linux computer with an
+NVIDIA card computes over ssh:
 
 1. Install Python, FFmpeg and Git (Git brings Git Bash along, which Claude Code needs on Windows
    anyway):
@@ -416,11 +444,12 @@ What is different on Windows:
 - **`/speak` is a copy**, not a link: only an administrator or developer mode may create a
   symlink on Windows. After an update of the repo run `register` once more; `check` reports an
   older copy.
-- **No "Replay".** `key-stop` and `key-mute` work, stop word and mute switch as well.
+- **No "Replay" for the last output.** `key-stop` and `key-mute` work, stop word and mute
+  switch as well, and the history (below) renders earlier answers anew.
 - **Windows is no device for others.** `here` may stand in `SPEAK_DEVICES` (the idle time comes
   from Windows itself), but a Mac or Linux computer cannot play here over ssh.
-- **`/speak file`** fetches the sound over ssh and stores the file under
-  `%USERPROFILE%\.cache\voicemill\files\`.
+- **`/speak file`** fetches the sound over ssh (or from the service here, when it computes
+  itself) and stores the file under `%USERPROFILE%\.cache\voicemill\files\`.
 - Settings and state lie as on Linux under `%USERPROFILE%\.config\voicemill\` and
   `%USERPROFILE%\.cache\voicemill\`.
 
@@ -431,6 +460,11 @@ and `unmute`, the device choice with `here` and with a Mac as a device, each cal
 Bash. Claude Code 2.1.322 starts the hooks there with `C:\Program Files\Git\bin\bash.exe`. In a
 real session with `/speak` the answer sounded, via Remote Desktop with the sound on the Mac; a
 local speaker is unchecked. voicemill itself has not been tested on Windows.
+
+Computing itself was checked by Stimmwerk on 2026-12-01 on the same Windows 11 machine with an
+Intel Arc A310: `setup.sh`, `check`, `/speak file` with the service here, `speak.sh --deliver`
+with non-ASCII characters and slashes in the text, a stop in the middle of a sentence, a hard end
+of the service and a hidden card.
 
 ## Sound on the device you are working on right now
 
@@ -498,7 +532,7 @@ Three commands for keyboard shortcuts on the device that plays. They read no std
 | Command | Effect |
 |---|---|
 | `python3 <REPO>/integrations/claude-code/claude_speak.py key-stop` | ends what is playing on this device: the player that holds the lock and, where the service runs, its own playback. Waiting answers stay |
-| `python3 <REPO>/integrations/claude-code/claude_speak.py replay` | plays the last answer this device played once more, under the same lock; returns at once. Not on a muted device |
+| `python3 <REPO>/integrations/claude-code/claude_speak.py replay` | plays the last answer this device played once more, under the same lock; returns at once. Not on a muted device. Older answers: history (below) |
 | `python3 <REPO>/integrations/claude-code/claude_speak.py key-mute` | flips the mute switch like `/speak mute` and `/speak unmute`, depending on whether this device is muted right now, and prints the message. It reads the devices from the settings file and from `settings.json`; ssh must go through without a prompt |
 
 For "Replay" the player under the lock records the sound (`~/.cache/voicemill/last.pcm`, about
@@ -517,6 +551,40 @@ adds Homebrew to PATH itself, because the app starts without it. The labels in t
 differ depending on the macOS version.
 
 **Linux with GNOME:** Settings, Keyboard, "Custom Shortcuts", with the same command.
+
+## History: earlier answers once more
+
+The Stop and Notification hooks write the text of every speech marker into a history before
+they choose a device. The history therefore also lists what did not sound: on a muted device,
+when no device was in use or when the answer ran on another device of the device choice. Such
+entries carry the note "not played". If the Mac computes in remote mode for another device
+(`SPEAK_REMOTE` there), it also writes its answers into its own history, with the project from
+the announcement "From …". The other device needs no update for that; without an announcement
+(`SPEAK_ANNOUNCE=0` there) only the project is missing. Answers that stayed silent there the Mac
+does not compute and therefore does not know. Fixed sentences such as "Claude is waiting for
+your approval." and the fallback without a marker do not go in.
+
+| Command | Effect |
+|---|---|
+| `claude_speak.py history` | lists the entries, newest first, with number, time, project and beginning of the text |
+| `claude_speak.py history --json [--count N]` | the same as one JSON line, for the Mac app |
+| `claude_speak.py replay N` | renders entry N anew (1 is the newest) |
+| `claude_speak.py replay --id ID` | renders the entry with this ID anew |
+| `claude_speak.py history --delete` | deletes the whole history |
+
+What plays is not the sound of back then but the text rendered anew: with the voice of the
+entry, tempo and volume as set now, without the announcement of the project. Qwen3-TTS never
+speaks the same way twice, so the repetition is the same in content but not stressed word for
+word the same. An aborted answer thus comes complete. It plays through the device choice like
+an answer, so on the device used last, and with a click in the menu that is this one. Mute
+applies here too, stop word and `key-stop` abort. On Windows the history works as well, only
+`replay` without an argument does not.
+
+The history lies in `~/.cache/voicemill/history/` on the computer that runs Claude Code, one
+file per answer with mode 600, the directory with 700. What is older than seven days is deleted
+by the next write; at about 250 answers a day that is about 1 MB. The texts are answers of
+Claude from your projects. They do not leave the computer, but a backup such as Time Machine
+takes them along as long as `~/.cache` is included in it.
 
 ## On the phone: file instead of sound (`/speak file`)
 
@@ -620,6 +688,8 @@ it); the Mac app sets its check mark from it.
 | Device choice: sound on the wrong device or none | idle times other than expected, device does not answer, or all over `SPEAK_IDLE` | read the line `Device choice:` in `playback.log` |
 | `playback.log`: `Playback on … aborted after … (upper limit)`, `Player ssh ended with 255` or `speak.sh on … did not end … after the player, ended` | The device fell asleep during playback, or the connection broke. ssh gives up after about 15 s, otherwise the playback ends at the latest at the upper limit (two minutes plus a quarter second per character) | nothing to do, the next answer plays again; if it happens often, check the sleep settings of the device |
 | Device choice: device chosen, but nothing to hear | The player takes the default output of the device, such as a monitor instead of the built-in speakers | switch the output on the device (macOS: System Settings > Sound > Output) |
+| Windows, computed itself: pauses between the sentences | The card computes slower than the sound plays (`check`, line `Tempo`, factor below 1.3) | accept it, lower `SPEAK_TEMPO` or remote mode |
+| Windows, computed itself: `Compute here: … off` and no sound | The service did not start or ended because of an error in the compute path | log `%USERPROFILE%\.local\state\voicemill\speech_service.log`; `./speak.sh --file 'Test.'` in Git Bash shows the error directly |
 | `/speak file`: no player in the answer | The embed is not alone on its line, or the interface plays no embeds | check the line; older T3 Code versions on the iPhone show "Image unavailable" |
 
 ## Tests

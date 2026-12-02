@@ -11,6 +11,10 @@
 
 target-version = "py310"
 line-length = 100
+# Adopted code (Qwen3-TTS-GGUF, MIT) stays close to the original, so that new versions can be
+# compared; it does not follow the rules here. lint.yml checks it narrowly for real errors
+# (E9, F63, F7, F82: syntax, comparisons, undefined names).
+extend-exclude = ["tools/qwen3_tts_gguf"]
 
 [lint]
 select = [
