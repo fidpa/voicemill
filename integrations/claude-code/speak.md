@@ -1,6 +1,6 @@
 ---
 description: "Conversation mode on or off: Claude adds a spoken version to every answer, which the stop hook reads aloud via the speech service (Qwen3-TTS), or with file as an embedded audio file."
-argument-hint: "[off | file | mute | unmute]"
+argument-hint: "[off | file | mute [DURATION] | unmute]"
 disable-model-invocation: true
 ---
 
@@ -61,7 +61,8 @@ the terminal shows what is missing."
 
 ## Otherwise: turn the mode on
 
-For the rest of this session **every** answer ends with exactly one speech marker as an HTML comment:
+For the rest of this session **every** answer ends with exactly one speech marker as an HTML comment,
+alone on the last line:
 
 ```
 <!-- speak: Spoken version in full sentences. -->
@@ -120,8 +121,9 @@ next desk would say it.
 - **Only at the end of the finished answer.** If Claude works with tools for a longer time
   in between, interim messages get no marker.
 - **Before a question** (AskUserQuestion) the marker stands at the end of the text right
-  before the call, with the question as its last sentence. The hook speaks it as soon as the
-  question appears. The answer after the question gets a marker of its own again.
+  before the call. The hook speaks it as soon as the question appears and then announces the
+  question with its options itself. The marker therefore does not repeat the question, it says
+  what to know before it. The answer after the question gets a marker of its own again.
 
 Confirm turning it on with exactly this answer, without further explanation:
 
@@ -131,6 +133,7 @@ Conversation mode is on.
 <!-- speak: Conversation mode is on. -->
 ```
 
-The hooks Stop and UserPromptSubmit in the settings are required; SessionStart and
-Notification are optional.
+The hooks Stop and UserPromptSubmit in the settings are required; StopFailure announces an
+abort by an error, SessionStart and the announcement while waiting (Notification, PreToolUse,
+PermissionRequest) are optional.
 Setup and limits: `integrations/claude-code/README.md` in voicemill.

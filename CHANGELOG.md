@@ -5,6 +5,64 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-02: Mute with a deadline, questions first
+
+Ported from Stimmwerk v0.30.0 to v0.35.0.
+
+### Added
+
+- **Mute with a deadline.** `/speak mute` takes a duration or a time: `30m`, `2 hours`, `1h30`,
+  `half an hour`, `until 17`, `until 17:30`, `until tomorrow 7`. A number without a unit is
+  minutes, a duration lies between one minute and 24 hours, a time already reached today applies
+  tomorrow. The message names the end ("muted here and on notebook until 17:30"). What the hook
+  does not understand mutes anyway, without a deadline, and the message says so. The deadline is
+  the second line of the file `mute`; player, service, hooks and app evaluate it themselves, and
+  whoever is to play on a device clears an expired file away.
+- **`SPEAK_MUTE_DURATION`:** deadline for a `mute` without a duration, also for the menu of the
+  app and `key-mute`. Applies only from the settings file; `set` rejects a value that is not a
+  duration, `check` reports it.
+- **`key-mute DURATION`**, such as `key-mute 30m` or `key-mute until 17:30`: always mutes, with
+  this deadline from now on. What is not a duration switches nothing and ends with exit 2.
+- **Mac app: menu "Mute for"** with 5, 15 and 30 minutes, 1, 2 and 6 hours. With a deadline the
+  entry "Mute" reads, say, "Mute until 17:30"; the app reads the mute switch anew at the deadline
+  and after waking up.
+- **Questions and approvals announced at once.** The subcommand `question` at the PreToolUse
+  hook (matcher `AskUserQuestion|ExitPlanMode`) announces a question as soon as it appears, with
+  numbered options: "Claude asks: Which color? First: Red, recommended. Second: Blue." The
+  subcommand `approval` at the PermissionRequest hook says, say, "Claude is waiting for your
+  approval for a command: Run the tests.", with the description Claude gives the call; the
+  command, a path or an address it never speaks.
+- **Questions and approvals first.** `speak.sh --priority` puts a job ahead of the queued ones of
+  other sources. If the service is speaking an answer of another session itself, it pauses after
+  the running sentence and follows after the question, without computing anew.
+- **Abort by an error announced.** If a turn ends with an error of the API, the subcommand
+  `abort` at the StopFailure hook speaks a fixed sentence with what to do; at the subscription
+  limit with the time: "The five-hour limit is reached. It continues at eleven forty PM." It
+  never speaks the error text itself.
+- **Credential filter.** If a speech marker or the text of an announcement looks like
+  credentials, the hook speaks the fixed sentence instead; such a marker does not go into the
+  history.
+- **`$speak` for the Codex CLI**, with the same arguments as `/speak`. Setup in Codex by hand,
+  see "In Codex" in `integrations/claude-code/README.md`.
+- **App icon** with four organ pipes of tin on night blue, in the shape of the menu bar symbol.
+
+### Changed
+
+- **`register` always registers StopFailure**, with the prefix of the stop hook, and
+  `register --announce-waiting` registers Notification, PreToolUse and PermissionRequest. An
+  existing setup needs `register` once; until then `check` shows a notice.
+- **Which speech marker counts.** Only a marker outside a code block that begins a line or ends
+  the answer; a marker in backticks, in a quote or in the middle of the text is an example and
+  does not sound. `speak.md` asks for the marker "alone on the last line", and the marker before
+  a question no longer repeats the question.
+- **The file `mute` is replaced instead of overwritten**, here and on the other devices.
+
+### Fixed
+
+- **`replay N` in remote mode** no longer creates a new history entry on the Mac that computes.
+- **Windows: model files found offline.** `qwen_gguf.model_dir` asks the Hugging Face cache with
+  the same patterns `models.py` loads with.
+
 ## [0.7.0] - 2026-12-02: History of spoken answers, Windows with Vulkan (experimental)
 
 Ported from Stimmwerk v0.28.0 to v0.30.0.
@@ -397,6 +455,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.8.0]: https://github.com/fidpa/voicemill/releases/tag/v0.8.0
 [0.7.0]: https://github.com/fidpa/voicemill/releases/tag/v0.7.0
 [0.6.0]: https://github.com/fidpa/voicemill/releases/tag/v0.6.0
 [0.5.0]: https://github.com/fidpa/voicemill/releases/tag/v0.5.0

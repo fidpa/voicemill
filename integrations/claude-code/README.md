@@ -13,7 +13,7 @@ voices unless they say otherwise.
 | Part | File | Task |
 |---|---|---|
 | Speech service | `speak.sh`, `tools/speech_service.py` | keeps the model loaded, speaks sentence by sentence, stop per session |
-| Hook script | `claude_speak.py` | Stop: speech marker from the answer to `speak.sh`, on request over ssh and to the device used last; UserPromptSubmit: `--stop` on a stop word; SessionStart (optional): mode from the start; Notification (optional): notice when Claude waits for an approval; Stop and Notification write every speech marker into the history; `check`: check the setup |
+| Hook script | `claude_speak.py` | Stop: speech marker from the answer to `speak.sh`, on request over ssh and to the device used last; UserPromptSubmit: `--stop` on a stop word; StopFailure: announcement when an error of the API aborts the turn; SessionStart (optional): mode from the start; PreToolUse, PermissionRequest and Notification (optional): announcement when Claude asks or waits for an approval; Stop and the announcements write every speech marker into the history; `check`: check the setup |
 | Command | `speak.md` | `/speak` turns the mode on, `/speak file` switches to audio files in the answer, `/speak off` turns it off again |
 
 In conversation mode Claude writes an HTML comment `<!-- speak: … -->` at the end of every
@@ -66,7 +66,7 @@ stays. Running sessions usually take over changed hooks at once
 | Option | Effect |
 |---|---|
 | `--always-on` | also the SessionStart hook (see "Optional: always on" below) |
-| `--announce-waiting` | also the Notification hook (see "Optional: notice when Claude waits") |
+| `--announce-waiting` | also the hooks PreToolUse, PermissionRequest and Notification (see "Optional: notice when Claude waits") |
 | `--switch` | switch entries of another installation (a second clone, the Mac app) to this one; without the option the command reports them as a conflict and changes nothing |
 | `--apply [CHECK_VALUE]` | write; without a check value with the state at the call |
 | `--json` | result as JSON, for the Mac app |
@@ -91,11 +91,46 @@ Replace `<REPO>` by the absolute path of this repo:
   "Stop": [{"hooks": [{"type": "command", "async": true,
     "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py stop"}]}],
   "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 10,
-    "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py prompt"}]}]
+    "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py prompt"}]}],
+  "StopFailure": [{"hooks": [{"type": "command", "async": true,
+    "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py abort"}]}]
 }
 ```
 
 `async` on the stop hook does not hold Claude Code up while the job is handed over.
+StopFailure is not required, but `register` always registers it (see "Abort by an error"); if a
+prefix such as `SPEAK_REMOTE=…` stands before the stop hook, StopFailure gets the same.
+
+**Abort by an error.** If a turn ends with an error of the API, say at the usage limit, the hook
+StopFailure runs instead of Stop, and without it everything would stay silent. `abort` then
+speaks a fixed sentence by the field `error` and names what to do:
+
+| `error` | Spoken |
+|---|---|
+| `rate_limit` with a time (subscription limit) | "The five-hour limit is reached. It continues at eleven forty PM.", the same for the weekly limit |
+| `rate_limit` otherwise | "Claude stopped at the usage limit. When it continues is in the window." |
+| `server_error` (also overload and a dropped connection) | "Claude stopped because of an error of the API. Write on, and Claude tries again." |
+| `max_output_tokens` | "Claude's answer got too long and broke off. Write on, and Claude continues." |
+| login, account, billing | "Claude stopped, there is a problem with the login or the account. The details are in the window." |
+| all others | "Claude stopped with an error. The details are in the window." |
+
+The hook never speaks the error text itself; from it, it reads only the time of the limit from
+the English wording ("You've hit your 5-hour limit · resets 11:40pm"); if it does not match, the
+general sentence comes. If a marker stood in the turn before the error that has not sounded yet,
+it comes first. StopFailure often comes several times: for internal helper requests of Claude
+Code with the same session ([issue 91419](https://github.com/anthropics/claude-code/issues/91419)),
+and a limit hits all sessions within minutes. A limit and an error of the account therefore
+sound once in ten minutes for all sessions, the others once per session; a new input releases
+the session again. Every abort writes a line `Abort by error …` to `playback.log`, with
+"announced" or the reason why it stayed silent. It speaks the sentence only in conversation mode
+`on`.
+
+Measured in Stimmwerk on 2026-12-02 with Claude Code 2.1.334 against a rebuilt server of the
+API: in the mode of the Agent SDK (T3 Code and other interfaces) StopFailure comes instead of
+Stop, Notification does not come; 429 gives `rate_limit`, 529 `server_error`, 400 `unknown`.
+With `claude -p` Claude Code ends the hook before Python starts
+([issue 101420](https://github.com/anthropics/claude-code/issues/101420)), there an abort stays
+silent. StopFailure exists since Claude Code 2.1.78.
 
 **Optional: always on.** A third hook makes every session start in conversation mode, without
 `/speak`; `/speak off` turns it off for the session:
@@ -138,42 +173,83 @@ bot in the Agent SDK sets the option `env` itself, it replaces the environment c
 (`--setting-sources project`), no hook of the user reaches it, but it then also loses their
 permissions and MCP servers.
 
-**Optional: notice when Claude waits.** If Claude waits for an approval, there is no answer and
-therefore nothing to speak. A notification hook then says "Claude is waiting for your
-approval.", for a form of an MCP server "Claude is waiting for your input.":
+**Optional: notice when Claude waits.** If Claude asks a question or waits for an approval,
+there is no answer and therefore nothing to speak. Three hooks then announce what Claude is
+waiting for; `register --announce-waiting` registers all three:
+
+| Hook | Subcommand | When | Spoken |
+|---|---|---|---|
+| PreToolUse, matcher `AskUserQuestion\|ExitPlanMode` | `question` | at once on the call | "Claude asks: Which color? First: Red, recommended. Second: Blue."; for the plan "Claude would like to have the plan approved." |
+| PermissionRequest | `approval` | at once when a dialog appears | "Claude is waiting for your approval for a command: Run the tests." |
+| Notification, matcher `permission_prompt\|elicitation_dialog\|elicitation_url_dialog` | `notification` | after about six seconds | "Claude is waiting for your approval.", for a form of an MCP server "Claude is waiting for your input." |
 
 ```json
+"PreToolUse": [{"matcher": "AskUserQuestion|ExitPlanMode",
+  "hooks": [{"type": "command", "async": true,
+    "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py question"}]}],
+"PermissionRequest": [{"hooks": [{"type": "command", "async": true,
+    "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py approval"}]}],
 "Notification": [{"matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog",
   "hooks": [{"type": "command", "async": true,
     "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py notification"}]}]
 ```
 
-In remote mode and with device choice (below) it needs the same variables in front of the
-command as the stop hook. Claude Code fires it when an approval has been waiting for about six seconds; in the
-terminal every key press postpones the deadline, in interfaces based on the Agent SDK not
-([hook docs](https://code.claude.com/docs/en/hooks.md#notification)). The hook speaks only
-when the session is in conversation mode. It reads that from the file of the UserPromptSubmit
-hook (above), and only without it from the transcript: there the last call of `/speak` or the
-context of the SessionStart hook counts. After `/speak off` and `/speak file` it stays silent.
-Limit of the fallback: the format of the transcript is not documented, and if it changes, the
-notice stays silent without the file. The notice after 60 seconds without input
-(`idle_prompt`) is not spoken, it would otherwise follow every spoken answer. A question from
-Claude itself (tool `AskUserQuestion`) arrived in T3 Code as `permission_prompt` with the
-message "Claude needs your permission to use AskUserQuestion", six seconds after the question
-(measured on 2026-11-27); for it the hook says "Claude has a question for you." In the
-terminal this is unchecked.
+In remote mode and with device choice (below) they need the same variables in front of the
+command as the stop hook. All three run asynchronously and decide nothing: they print nothing,
+an approval stays with the user.
+
+**What comes when, measured in Stimmwerk on 2026-12-02** in T3 Code (Agent SDK) and in the
+terminal: for a question PreToolUse comes at once, PermissionRequest for the same question 60 to
+130 ms after it and Notification after about six seconds. Without coordination it would sound
+three times. Therefore `approval` leaves out question and plan, and `notification` stays silent
+at `permission_prompt` if `question` or `approval` announced within the two minutes before
+(directory `announced` next to `mode`, a new input deletes the record). The text with the marker
+before the call Claude Code writes into the transcript with a delay; when PreToolUse was called,
+it was not there yet. `question` and `approval` therefore wait up to three seconds until the call
+is in the transcript; if it is still not there then, they speak without the marker, and
+`notification` speaks the marker alone afterwards. PermissionRequest comes only when a dialog
+really appears: in the mode `auto` six commands that ran without a dialog stayed without a call.
+An unanswered question did not go on by itself after more than two minutes. Claude Code fires
+Notification when an approval has been waiting for about six seconds; in the terminal every key
+press postpones the deadline, in interfaces based on the Agent SDK not
+([hook docs](https://code.claude.com/docs/en/hooks.md#notification)). If only Notification is
+registered, it says "Claude has a question for you." for a question, without the question.
+
+**What the announcement contains.** `question` speaks the first question with numbered options,
+so that you can answer with the number key. With more than four options it names only the
+question and "The options are in the window.", for further questions their number. If the
+announcement is longer than 400 characters, it speaks "Claude has a question for you."
+`approval` names what the approval is for (command, file, web page, tool of an MCP server) and
+the description Claude passes along with the call, up to 150 characters. The command, a path or
+an address it never speaks.
+
+**Credentials.** If the text of an announcement or a speech marker looks like credentials (keys
+such as `sk-…` or `ghp_…`, `Bearer` with a value, a private key, `password:` with a value that
+contains a digit, long hex or Base64 strings), the hook speaks the fixed sentence instead:
+"Claude has a question for you.", for an approval the sentence without the description, for an
+answer "Done, the answer is in the text." Such a marker does not go into the history, a line in
+`playback.log` notes it. The patterns are a list of known forms; what resembles none of them the
+hook speaks.
+
+All three speak only when the session is in conversation mode. They read that from the file of
+the UserPromptSubmit hook (above), and only without it from the transcript: there the last call
+of `/speak` or the context of the SessionStart hook counts. After `/speak off` and `/speak file`
+they stay silent. Limit of the fallback: the format of the transcript is not documented, and if
+it changes, the announcement stays silent without the file. The notice after 60 seconds without
+input (`idle_prompt`) `notification` does not speak, it would otherwise follow every spoken
+answer.
 
 Before a question the answer with its marker is often already in the text, but the turn ends
 only after the user's answer. Up to voicemill 0.1.1 only the fixed sentence sounded, and the
 marker before it was lost. Now the hook looks in the end of the transcript for the last marker
-since the last input and speaks it before the sentence. It records per session what it has
-spoken (directory `spoken` next to `mode`): a second notice in the same turn does not repeat the
-marker, and the stop hook stays silent if no new text with a marker came after the question. A
-new input deletes the record (prompt hook), so an identical marker in the next turn sounds
-again. Without a `session_id` the hook records nothing and is more likely to speak the marker
-twice. The rule for it is in `speak.md` ("Before a question"). The entry with the text is in the
-transcript before the notice arrives: in Stimmwerk on 2026-11-28 it was there six seconds
-earlier.
+since the last input and speaks it before its sentence; `question`, `approval`, `notification`
+and `abort` do that. They record per session what they have spoken (directory `spoken` next to
+`mode`): a second notice in the same turn does not repeat the marker, and the stop hook stays
+silent if no new text with a marker came after the question. A new input deletes the record
+(prompt hook), so an identical marker in the next turn sounds again. Without a `session_id` they
+record nothing and are more likely to speak the marker twice. The rule for it is in `speak.md`
+("Before a question"). The entry with the text is in the transcript before the notice arrives:
+in Stimmwerk on 2026-11-28 it was there six seconds earlier.
 
 **3. Link the command** (`register` already does this for all projects), by hand for all
 projects or for one only:
@@ -195,7 +271,7 @@ takes over the next start.
 | Conversation mode off | `/speak off` |
 | Audio file in the answer instead of sound, say on a phone | `/speak file`; back with `/speak` |
 | Abort the output | enter only a stop word: "Shh", "Shush", "Hush" or "Quiet", punctuation does not matter; Claude does not get it. Or `./speak.sh --stop` |
-| All sessions on all devices silent, say for a meeting | `/speak mute`; back with `/speak unmute`. Claude gets neither, see below |
+| All sessions on all devices silent, say for a meeting | `/speak mute`, with a deadline `/speak mute 1h` or `/speak mute until 17:30`; back with `/speak unmute`. Claude gets neither, see below |
 | Ask further | just type: the running answer finishes speaking, the next one follows |
 | End the service | `./speak.sh --quit`; otherwise it ends 20 minutes after the last job (inputs without a spoken answer do not count; adjustable with `SPEECH_SERVICE_IDLE`) |
 
@@ -206,10 +282,19 @@ The mode applies per session.
 of Stimmwerk with these hooks reads it there in docs, command and tests, and Claude then often
 adopts it. It is still spoken with the voices of voicemill.
 
+**What counts as a marker:** the last marker outside a code block that begins a line or ends the
+answer. A marker in backticks, in a quote, in the middle of the text or in a code block is an
+example and does not sound, say when Claude works on this repo and explains the marker. Measured
+in Stimmwerk on 2026-12-02 on about 1,000 answers with a marker from one month: no real marker
+stood otherwise, and four examples that would have sounded before stay silent. An open code
+block reaches to the end of the answer, a marker behind it does not count then.
+
 **Answer without a speech marker:** If Claude forgets the marker in conversation mode, say after
 a long chain of tool calls, the stop hook says "Done, the answer is in the text." and writes a
 line `Answer without speech marker` to `playback.log` (in the state directory like the mode
-file). The lines show how often this happens. In the modes `off` and `file` and in sessions for
+file). The lines show how often this happens. If the marker only stands there as an example, the
+line reads `Speech marker only as an example (code block or mention)`, for an empty marker
+`Empty speech marker`. In the modes `off` and `file` and in sessions for
 which neither file nor transcript show conversation mode, it stays silent. It also stays silent
 when Claude only pauses: if the stop hook reports running background tasks or a scheduled
 wake-up (`background_tasks`, `session_crons`), the answer is an interim message, and that
@@ -222,10 +307,28 @@ but maybe another one spoke. Waiting answers of other sessions stay. When the sp
 changes, the answer starts with the name of the project folder, such as "From Notes." for a
 folder `notes`.
 
+**Questions and approvals first:** `question`, `approval` and `notification` with a fixed
+sentence pass the job with `--priority` to the service (`speak.sh`, above). It comes before the
+queued answers of other sessions and takes the queued answers of its own session along to the
+front. If the service is speaking an answer of another session right now, that answer pauses
+after the sentence that is sounding; the rest follows after the announcement, again with "From
+<Project>.". What is computed already but not yet audible the service does not compute anew. The
+open marker of the session, which sounds before the fixed sentence, belongs to the job with
+priority too; a marker alone, say when `notification` speaks only it after an announcement, has
+no priority, nor do `abort` and the stop hook. Measured in Stimmwerk on 2026-12-02 with two test
+sources: on the Mac mini (M4 Pro) the question sounded 4.4 to 4.6 seconds after it arrived, also
+when the long answer was computed completely already, and on an M1 Mac after 11 seconds
+instead of about 60. Limits: the priority applies only where the service plays itself (without
+device choice, or the device choice picks `here`). In remote mode, on another device of the
+device choice and on Windows the locks at the player order the sequence, there it stays one after
+another. "Replay" after a paused answer plays only its last part; the whole one is in the history
+(`replay --id`). A stop word in the session of the paused answer hits its rest, not the
+announcement that is sounding.
+
 **Mute switch for all sessions:** `/speak mute` in any session creates the file
 `~/.cache/voicemill/mute`, on this device, on every device from `SPEAK_DEVICES` and on the Mac
 from `SPEAK_REMOTE`. What is playing there right now aborts, and the service empties its queue.
-As long as the file lies there, the device plays nothing: the player under the lock does not
+As long as the file applies, the device plays nothing: the player under the lock does not
 start, and the service plays nothing itself, whatever session and computer the job comes from,
 not even via `./speak.sh` in the terminal. Audio for other devices it still delivers.
 `/speak unmute` deletes the file on the same devices. Neither touches the mode of the sessions.
@@ -236,10 +339,71 @@ and `check` shows a muted device as a notice. On a device where the player plays
 `python3` and therefore without a lock, `/speak mute` does not abort what is playing there right
 now; but the next answer it no longer plays. As a keyboard shortcut: `key-mute` (see below).
 
+**Mute with a deadline:** after `mute` a duration or a time may follow, such as
+`/speak mute 30m`, `mute 2 hours`, `mute 1h30`, `mute half an hour`, `mute an hour`,
+`mute until 17`, `mute until 17:30` or `mute until tomorrow 7`. A number without a unit is
+minutes. A time is written on the 24-hour clock; one that is already reached today applies
+tomorrow, and the message names the end ("muted here and on notebook until 17:30"). A duration
+lies between one minute and 24 hours. What the hook does not understand mutes anyway, without a
+deadline, and the message says so. A `mute` without a duration gets the deadline from
+`SPEAK_MUTE_DURATION` if the settings file sets it; that also applies to the menu entry "Mute"
+of the app and to `key-mute` without a duration. The variable works only from the file, because
+the app calls `key-mute` without the environment of Claude Code; if it is in `settings.json`,
+`check` reports that. A second `mute` replaces the deadline, with or without one of its own.
+`key-mute 30m` (or `key-mute until 17:30`) mutes with this deadline, even if it is muted already;
+the menu "Mute for" of the app calls it that way.
+
+The deadline is in the second line of the file. At the deadline nobody deletes the file;
+whoever reads it evaluates the deadline itself: player, service, hooks and the app from v0.8.0
+on. An expired file is cleared away by whoever is to play on the device. A device with an older
+version only reads whether the file is there: its app shows the slash, and its own sessions
+stay silent until a newer computer plays there and clears it away, or `/speak unmute` reaches
+it. Hooks before v0.8.0 read `/speak mute 30m` as `mute` without a deadline. `check` shows an
+expired file that still lies there as a notice.
+
 **Why "stop" is not a stop word:** With "stop" one often halts Claude itself, say in an
 interface that passes inputs on during a running answer. The word should then reach Claude and
 not be caught by the hook. Up to Stimmwerk v0.6.1 every new input aborted the output;
 `SPEAK_INTERRUPT=1` restores that.
+
+## In Codex
+
+The hooks also run in the Codex CLI of OpenAI. Its hooks know the same events and fields as
+Claude Code. Checked in Stimmwerk on 2026-11-30 and 2026-12-02 with Codex 0.172.0 and 0.173.0 on
+the Mac: Codex took over the rules from the SessionStart hook and wrote the speech marker, the
+stop hook spoke it, "Shh" aborted the output, and `$speak off` turned it off. In Codex the
+following is different:
+
+- **`$speak` instead of `/speak`.** Codex takes every input with `/` at the start as a command of
+  its own and rejects `/speak` before a hook sees it. `$speak` with the same arguments (`off`,
+  `file`, `mute`, `unmute`) Codex passes on unchanged. The hook script recognizes both forms when
+  they are the whole input.
+- **The SessionStart hook is required.** Codex does not know the command `speak.md`, the rules
+  for the marker come only through the SessionStart hook. `$speak` therefore turns it on again
+  only in a session that knows them already.
+- **Setup by hand.** `register` and `check` know only `settings.json` of Claude Code. Codex reads
+  hooks from `~/.codex/hooks.json` or under `[hooks]` from `config.toml` and runs them only after
+  you have checked and approved them in `/hooks`.
+- **No announcement while waiting.** Notification does not exist in Codex. `question` and
+  `approval` are not checked there.
+- **Hooks in `~/.codex` also apply to `codex exec`.** A script that calls Codex without an
+  interface would then get the rules and speak its answers. Such calls set `SPEAK_OFF=1`; Codex
+  passes its environment on to the hooks.
+
+Without an entry in `~/.codex` the hooks can be passed to a single session. That is how the test
+ran, with the path of your clone instead of `<clone>`:
+
+```bash
+K=<clone>; PY="$K/.venv/bin/python"; SK="$K/integrations/claude-code/claude_speak.py"
+h() { printf '{type="command", command="%s %s %s", timeout=30}' "$PY" "$SK" "$1"; }
+codex --dangerously-bypass-hook-trust \
+  -c "hooks.SessionStart=[{matcher=\"startup|resume\", hooks=[$(h start)]}]" \
+  -c "hooks.UserPromptSubmit=[{hooks=[$(h prompt)]}]" \
+  -c "hooks.Stop=[{hooks=[$(h stop)]}]"
+```
+
+`--dangerously-bypass-hook-trust` skips the approval in `/hooks` for this one call. Unchecked is
+whether Codex presents hooks from `-c` for approval without the option.
 
 ## Settings
 
@@ -256,8 +420,8 @@ SPEAK_REMOTE_REPO='~/<path of the repo on the Mac>'
 SPEAK_DEVICES='laptop <MAC>'
 ```
 
-Then the hook commands are the same on all devices, without a prefix, and stop, prompt and
-notification hook read the same values. A variable in the environment or as a prefix comes
+Then the hook commands are the same on all devices, without a prefix, and all hooks read the
+same values. A variable in the environment or as a prefix comes
 before the file. `SPEAK_OFF` does not belong in the file, it would mute the whole device; it
 stays in the environment of the service without a user. Lines that do not count (unknown name,
 open quotation mark, `export` in front) the hook reports on stderr and `check` as an error; the
@@ -281,6 +445,7 @@ the full path, the hook would not find `~/bin/player`.
 | `SPEAK_REMOTE`, `SPEAK_REMOTE_REPO`, `SPEAK_PLAYER` | empty | remote mode, see below |
 | `SPEAK_DEVICES`, `SPEAK_IDLE` | empty, `1800` | device choice, see below |
 | `SPEECH_SERVICE_IDLE` | `1200` | seconds without a job after which the speech service ends, at least 60 |
+| `SPEAK_MUTE_DURATION` | empty | deadline for a `mute` without a duration, such as `2h`, also for the menu entry "Mute" and `key-mute` without a duration; applies only in this file, see "Mute with a deadline" above |
 
 **Voice per project:** `SPEAK_VOICES='voicemill=lecturer notes=narrator'` lets every named
 project speak with its voice, all others with `SPEAK_VOICE`. Project is the directory name that
@@ -375,7 +540,8 @@ after the setup takes over a minute there, because MLX compiles its kernels once
 
 **How it behaves:** The stop hook hands the playback to a background process and returns at
 once. Several sessions of this device speak one after another, a lock under
-`$XDG_RUNTIME_DIR/voicemill/` (otherwise `~/.cache/voicemill/`) keeps them in line. A stop word
+`$XDG_RUNTIME_DIR/voicemill/` (otherwise `~/.cache/voicemill/`) keeps them in line. Questions
+and approvals get no priority here (see "Questions and approvals first"). A stop word
 ends the playback of its own session here at once and stops the job on the Mac. If nothing runs
 for the session, it stops the playback that is playing here right now, what the service on the
 Mac plays itself, and, with device choice, the player on every device (below); for that it opens
@@ -533,7 +699,7 @@ Three commands for keyboard shortcuts on the device that plays. They read no std
 |---|---|
 | `python3 <REPO>/integrations/claude-code/claude_speak.py key-stop` | ends what is playing on this device: the player that holds the lock and, where the service runs, its own playback. Waiting answers stay |
 | `python3 <REPO>/integrations/claude-code/claude_speak.py replay` | plays the last answer this device played once more, under the same lock; returns at once. Not on a muted device. Older answers: history (below) |
-| `python3 <REPO>/integrations/claude-code/claude_speak.py key-mute` | flips the mute switch like `/speak mute` and `/speak unmute`, depending on whether this device is muted right now, and prints the message. It reads the devices from the settings file and from `settings.json`; ssh must go through without a prompt |
+| `python3 <REPO>/integrations/claude-code/claude_speak.py key-mute` | flips the mute switch like `/speak mute` and `/speak unmute`, depending on whether this device is muted right now (an expired deadline counts as unmuted), and prints the message. It mutes with `SPEAK_MUTE_DURATION` from the settings file, otherwise without a deadline. With a duration (`key-mute 30m`, `key-mute until 17:30`, as with `/speak mute`) it always mutes, with this deadline from now on; what is not a duration switches nothing and ends with exit 2. It reads the devices from the settings file and from `settings.json`; ssh must go through without a prompt |
 
 For "Replay" the player under the lock records the sound (`~/.cache/voicemill/last.pcm`, about
 50 KB per second), as does the service what it plays itself. An aborted answer lies there only
@@ -554,13 +720,14 @@ differ depending on the macOS version.
 
 ## History: earlier answers once more
 
-The Stop and Notification hooks write the text of every speech marker into a history before
-they choose a device. The history therefore also lists what did not sound: on a muted device,
+The stop hook and the announcements while waiting write the text of every speech marker into a
+history before they choose a device. The history therefore also lists what did not sound: on a muted device,
 when no device was in use or when the answer ran on another device of the device choice. Such
 entries carry the note "not played". If the Mac computes in remote mode for another device
 (`SPEAK_REMOTE` there), it also writes its answers into its own history, with the project from
 the announcement "From …". The other device needs no update for that; without an announcement
-(`SPEAK_ANNOUNCE=0` there) only the project is missing. Answers that stayed silent there the Mac
+(`SPEAK_ANNOUNCE=0` there) only the project is missing. If the other device renders an entry of
+its history anew (`replay N`), the Mac creates no new one for it. Answers that stayed silent there the Mac
 does not compute and therefore does not know. Fixed sentences such as "Claude is waiting for
 your approval." and the fallback without a marker do not go in.
 
@@ -648,12 +815,17 @@ under `env`, over that those before the command of the stop hook. Per line it re
 | `Compute` | with `SPEAK_REMOTE`: whether ssh answers, state of the clone there and state of the service; otherwise the service here. `off` is not an error, the first job starts it |
 | `Player` | in remote mode the player here |
 | `Device` | per device from `SPEAK_DEVICES`: idle time and player, or that ssh does not answer. A sleeping device is only a notice as long as another one answers |
+| `Mute` | as a notice every muted device, since when and until when, and an expired deadline whose file still lies there; as an error a `SPEAK_MUTE_DURATION` in the file that is not a duration, as a notice one in `settings.json`, where it does not apply |
 
 The comparison runs per variable between the hooks that use it: `SPEAK_REMOTE` and
-`SPEAK_REMOTE_REPO` between Stop, UserPromptSubmit and Notification (the prompt hook needs them
-for the stop on the Mac), `SPEAK_DEVICES` and `SPEAK_IDLE` between Stop and Notification. If
-they differ, that is an error. If voice, tempo or volume differ between Stop and Notification,
-that is only a notice.
+`SPEAK_REMOTE_REPO` between Stop, StopFailure, UserPromptSubmit and the announcements while
+waiting (Notification, PreToolUse, PermissionRequest; the prompt hook needs them for the stop on
+the Mac), `SPEAK_DEVICES` and `SPEAK_IDLE` between Stop, StopFailure and the announcements. If
+they differ, that is an error. If voice, tempo or volume differ between Stop, StopFailure and the
+announcements, that is only a notice. If the announcement while waiting is only partly
+registered, say only Notification, `check` reports that as a notice; `register
+--announce-waiting` adds the missing hooks. If the hook StopFailure is missing next to Stop, say
+in an older setup, that is a notice as well; `register` adds it.
 
 If something is missing, the line contains `ERROR:`, and the command ends with exit 1;
 `Notice:` does not change the exit code. `check --json` prints the same as one JSON line, with
@@ -665,16 +837,20 @@ reports them as missing.
 **Setting values:** `claude_speak.py set NAME=VALUE` writes a line into the settings file (see
 "Settings"), leaves comments and other lines alone and reports when `env` or a prefix in
 `settings.json` overrides the value; `NAME=` without a value removes the line. If the file is a
-symlink, the command writes its target. It rejects a voice that does not exist and a tempo outside
-0.5 to 2.0 with exit 1. With `--json`, `effective` names the value the stop hook runs with
-afterwards (file, above it `env`, above that the prefix before the stop hook; `null` if none sets
-it); the Mac app sets its check mark from it.
+symlink, the command writes its target. It rejects a voice that does not exist, a tempo outside
+0.5 to 2.0 and a `SPEAK_MUTE_DURATION` that is not a duration from one minute to 24 hours with
+exit 1. With `--json`, `effective` names the value the stop hook runs with afterwards (file,
+above it `env`, above that the prefix before the stop hook; `null` if none sets it); the Mac app
+sets its check mark from it. For `SPEAK_MUTE_DURATION` only the file applies.
 
 ## Symptoms
 
 | Symptom | Cause | Remedy |
 |---|---|---|
-| No notice when Claude waits for an approval | Notification hook missing, the session is not in conversation mode, or the approval came before about six seconds were over | `check`; the reason is in the line `Notice … without sound` on stderr of the hook. In remote mode the hook needs the same variables as the stop hook |
+| No notice when Claude asks or waits for an approval | Hooks PreToolUse and PermissionRequest missing and the approval came before about six seconds were over, or the session is not in conversation mode | `check`; the reason is in the lines `Announcement … without sound` and `Notice … without sound` on stderr of the hooks. In remote mode they need the same variables as the stop hook |
+| Question only as "Claude has a question for you." | PreToolUse hook missing, the announcement would be longer than 400 characters, or the text looked like credentials (then a line in `playback.log`) | `check`, `register --announce-waiting` |
+| No sound when Claude stops at the usage limit or at an error of the API | StopFailure hook missing (older setup), the same abort sounded within the ten minutes before, or Claude runs with `claude -p` | `check` (notice), `register`; the lines `Abort by error …` in `playback.log` name the reason |
+| "Done, the answer is in the text." although a marker is there | The marker stands in backticks, in a code block, in a quote or in the middle of the text and counts as an example; or a code block before it is not closed | line `Speech marker only as an example` in `playback.log`; the marker belongs alone on the last line |
 | A bot or a scheduled run speaks, or its answers end with `<!-- speak: … -->` | The service loads the user's settings, and the SessionStart hook turns the mode on | `SPEAK_OFF=1` in the environment of the service, such as `Environment=` in its systemd unit; then restart the service |
 | No sound, `./speak.sh --status` reports `"state": "off"` | Hooks missing or not taking effect | check the hook entries; log `~/Library/Logs/voicemill/speech_service.log` |
 | `Model cannot be loaded: … No Metal device available` | The service was started from a sandbox | `./speak.sh --quit` in the terminal; the hook takes over the next start |

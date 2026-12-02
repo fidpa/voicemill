@@ -27,6 +27,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     private let statusLine = NSMenuItem(title: Texts.serviceOff, action: nil, keyEquivalent: "")
     private lazy var muteEntry = entry(Texts.mute, #selector(muteToggle), Identity.symbolMute)
+    /// Fixed list, built once: menuWillOpen never changes it
+    private let muteForMenu = NSMenu()
     private let voicesMenu = NSMenu()
     private let tempoMenu = NSMenu()
     /// Entries whose title shows the value that applies ("Voice: coworker")
@@ -88,7 +90,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     /// Three groups: playback, sound, setup and app. In the main menu and in the submenu
     /// Conversation mode every entry carries a symbol; mixed it looked restless. The lists in
-    /// Voice, Tempo and History stay without
+    /// Mute for, Voice, Tempo and History stay without
     private func menuBuild() -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
@@ -97,6 +99,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(statusLine)
         menu.addItem(.separator())
         menu.addItem(muteEntry)
+        // An entry with a submenu is not a reliable switch, therefore next to "Mute"
+        for minutes in Identity.muteMinutes {
+            let e = entry(Texts.muteDuration(minutes), #selector(muteFor(_:)))
+            e.representedObject = minutes
+            muteForMenu.addItem(e)
+        }
+        menu.addItem(submenu(NSMenuItem(title: Texts.muteFor, action: nil, keyEquivalent: ""),
+                             muteForMenu, Identity.symbolMuteFor))
         menu.addItem(entry(Texts.stop, #selector(stop), Identity.symbolStop))
         menu.addItem(entry(Texts.replay, #selector(replay), Identity.symbolReplay))
         menu.addItem(submenu(NSMenuItem(title: Texts.history, action: nil, keyEquivalent: ""),
@@ -135,6 +145,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         guard menu === item.menu else { return }
         state.read()
         muteEntry.state = state.mute ? .on : .off
+        muteEntry.title = state.muteUntil.map(Texts.muteUntil) ?? Texts.mute
         loginEntry.state = SMAppService.mainApp.status == .enabled ? .on : .off
         let option = NSEvent.modifierFlags.contains(.option)
         quitServiceEntry.isHidden = !option
@@ -407,6 +418,19 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     @objc private func muteToggle() { hook(["key-mute"]) }
+
+    /// Mute with a deadline from now on, even if it is muted already. A core before this
+    /// version swallows the duration and ends quietly with 0; a new one always says a sentence
+    @objc private func muteFor(_ sender: NSMenuItem) {
+        guard let minutes = sender.representedObject as? Int else { return }
+        hook(["key-mute", "\(minutes)\(Identity.muteUnit)"]) { run in
+            if run.rc != 0 {
+                self.report(Texts.errorTitle, run.message)
+            } else if run.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.report(Texts.errorTitle, Texts.muteCoreTooOld)
+            }
+        }
+    }
     @objc private func stop() { hook(["key-stop"]) }
     @objc private func replay() { hook(["replay"]) }
 

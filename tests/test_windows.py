@@ -269,6 +269,22 @@ class DeviceProof(unittest.TestCase):
         self.assertEqual(len(qwen_gguf.MODEL_FILES), 25)
         self.assertEqual(len(npy), 19)
 
+    def test_model_dir_asks_with_the_patterns_of_models(self):
+        # Without patterns huggingface_hub 2.3.0 reports the snapshot as incomplete offline: the
+        # file list also names LICENSE and NOTICE, which models.py does not load (win11, 2026-12-02)
+        import qwen_gguf
+        called = {}
+
+        def snapshot_download(repo, **options):
+            called.update(options, repo=repo)
+            return "C:/cache/snapshot"
+        hub = types.SimpleNamespace(snapshot_download=snapshot_download)
+        with unittest.mock.patch.dict(sys.modules, {"huggingface_hub": hub}):
+            qwen_gguf.model_dir()
+        self.assertEqual(called["allow_patterns"], list(qwen_gguf.MODEL_FILES))
+        self.assertTrue(called["local_files_only"])
+        self.assertEqual(called["revision"], qwen_gguf.MODEL_REVISION)
+
 
 class AnchorCache(unittest.TestCase):
     """load_reference: compute and store first, then from the cache; a broken cache is

@@ -28,12 +28,16 @@ sys.path.insert(0, str(SCRIPT.parent))
 # kept running this way for 20 minutes each). The class Prestart turns it on again for itself
 os.environ["SPEAK_PRESTART"] = "0"
 
-from claude_speak import announcement, spoken_text  # noqa: E402
+from claude_speak import announcement, secret_suspected, spoken_text  # noqa: E402
 
 # How the context of the SessionStart hook stands in the transcript of a session
 START = {"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [
     "Conversation mode is on in this session from the start (SessionStart hook "
     "of voicemill) …"]}}
+# tool_input of a question, as PreToolUse and PermissionRequest deliver it for AskUserQuestion
+COLOR = {"questions": [{"question": "Which color?", "header": "Color", "multiSelect": False,
+                        "options": [{"label": "Red (Recommended)", "description": "warm"},
+                                    {"label": "Blue", "description": "cold"}]}]}
 
 
 def _ps_works() -> bool:
@@ -50,8 +54,61 @@ def _ps_works() -> bool:
 
 PS_WORKS = _ps_works()
 
+# Which speech marker counts: name, answer, spoken text, recognized (marker_find not None).
+# The column "recognized" also says which marker a display might hide
+FENCE3 = "```"
+MARKER_CASES = (
+    ("simple", "Text\n\n<!-- speak: Done. -->", "Done.", True),
+    ("multiline", "Table\n\n<!-- speak:\n  First sentence.\n  Second sentence.\n-->",
+     "First sentence. Second sentence.", True),
+    ("stimmwerk", "Text\n<!-- sprechen: The tests are green. -->", "The tests are green.", True),
+    ("crlf", "Text\r\n" + FENCE3 + "\r\n<!-- speak: Example. -->\r\n" + FENCE3
+     + "\r\n<!-- speak: Real. -->\r\n", "Real.", True),
+    ("indented", "- Point\n\n  <!-- speak: In the list. -->\n\nMore text.",
+     "In the list.", True),
+    ("inline", "Done. <!-- speak: Done. -->", "Done.", True),
+    ("mention", "The marker `<!-- speak: … -->` stands at the end.", "", False),
+    ("mention-at-end", "It looks like this: `<!-- speak: … -->`", "", False),
+    ("mention-open", "The marker `<!-- speak: …` starts like this.\n\n<!-- speak: Real. -->",
+     "Real.", True),
+    ("open-at-line-start", "Text\n<!-- speak: without an end\nmore text\n\n"
+     "<!-- speak: Real. -->", "Real.", True),
+    ("mention-after-real", "<!-- speak: Real. -->\nThe marker `<!-- speak: … -->` explains",
+     "Real.", True),
+    ("quote", "It said so:\n\n> `<!-- speak: Example. -->`\n\nOn.", "", False),
+    ("mid-text", "Before <!-- speak: Example. --> and text after it.", "", False),
+    ("unclosed-trailing", "Text\n<!-- speak: without an end", "", False),
+    ("empty-body", "Text\n<!-- speak: -->", "", True),
+    ("fenced", f"Example:\n{FENCE3}\n<!-- speak: Example. -->\n{FENCE3}\nText.", "", False),
+    ("fenced-tilde", "~~~\n<!-- speak: Example. -->\n~~~\n", "", False),
+    ("fenced-open", f"Text\n{FENCE3}markdown\n<!-- speak: Example. -->", "", False),
+    ("fenced-long-fence", f"````\n{FENCE3}\n<!-- speak: Example. -->\n{FENCE3}\n````", "",
+     False),
+    ("fenced-in-list", f"1. Step\n\n       {FENCE3}\n       <!-- speak: Example. -->\n"
+     f"       {FENCE3}\n", "", False),
+    ("no-fence-line", f"{FENCE3}x` is no fence\n<!-- speak: Real. -->", "Real.", True),
+    ("fenced-then-real", f"{FENCE3}\n<!-- speak: Example. -->\n{FENCE3}\n\n"
+     "<!-- speak: Real. -->", "Real.", True),
+    ("last-of-many", "<!-- speak: old -->\nText\n<!-- Speak : new -->", "new", True),
+)
+
 
 class Marker(unittest.TestCase):
+    def test_cases(self):
+        from claude_speak import marker_find
+        for name, reply, spoken, recognized in MARKER_CASES:
+            with self.subTest(case=name):
+                self.assertEqual(spoken_text(reply), spoken)
+                self.assertEqual(marker_find(reply) is not None, recognized)
+
+    def test_markers_in_speak_md_are_examples(self):
+        # The rules show the marker in code blocks; the confirmation Claude writes from it is the
+        # content of the block without the fence
+        text = (SCRIPT.parent / "speak.md").read_text(encoding="utf-8")
+        self.assertEqual(spoken_text(text), "")
+        block = text.split("Confirm turning it on", 1)[1].split("```")[1]
+        self.assertEqual(spoken_text(block), "Conversation mode is on.")
+
     def test_without_marker_nothing(self):
         self.assertEqual(spoken_text("Just an answer with `code`."), "")
         self.assertEqual(spoken_text(""), "")
@@ -68,6 +125,71 @@ class Marker(unittest.TestCase):
     def test_last_marker_wins(self):
         self.assertEqual(spoken_text("<!-- speak: old -->\nText\n<!-- Speak : new -->"),
                          "new")
+
+
+class Credentials(unittest.TestCase):
+    def test_hits(self):
+        for text in ("Take sk-ant-api03-AbCdEfGhIjKlMnOp.", "ghp_abcdefghijklmnopqrstuvwxyz0123",
+                     "github_pat_11ABCDEFG0123456789_abc", "glpat-abcdefghijklmnop12",
+                     # Put together, so that gitleaks finds no pattern in the source
+                     "xoxb-1234567890-abcdef", "AKIA" + "ABCDEFGHIJKLMNOP",
+                     "-----BEGIN OPENSSH PRIVATE KEY-----", "Authorization: Bearer abc.def-123456789",
+                     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig",
+                     "api_key=abc12345def", "Password: Summer2026!", "TOKEN = 'x9y8z7w6v5'",
+                     "Checksum 0123456789abcdef0123456789abcdef",
+                     "String QWxhZGRpbjpvcGVuIHNlc2FtZQ9xYmNkZWZnaGlqa2xtbm9w"):
+            self.assertTrue(secret_suspected(text), text)
+
+    def test_ordinary_sentences_pass(self):
+        for text in ("The token has expired, please sign in again.", "Token: expired",
+                     "The password is in the settings file, not here.",
+                     "Version zero point thirty-two is out, twelve percent faster.",
+                     "The disk images are ready.", "Bearer token in the header",
+                     "The commit is called abc1234.",
+                     "Antidisestablishmentarianismsupercalifragilisticexpialidocious"):
+            self.assertFalse(secret_suspected(text), text)
+
+
+class Abort(unittest.TestCase):
+    """Sentences of the StopFailure hook; the limit texts are wordings from transcripts of
+    November 2026."""
+
+    def _sentence(self, error: str, text: str = "") -> str:
+        from claude_speak import abort_sentence
+        return abort_sentence({"error": error, "last_assistant_message": text})
+
+    def test_limit_with_time(self):
+        for text, expected in (
+                ("You've hit your 5-hour limit · resets 11:40pm (Europe/Berlin)",
+                 "The five-hour limit is reached. It continues at eleven forty PM."),
+                ("You've hit your weekly limit · resets 3am (Europe/Berlin)",
+                 "The weekly limit is reached. It continues at three AM."),
+                ("You’ve hit your 5-hour limit · resets 1:05pm", "one oh five PM"),
+                ("You've hit your 5-hour limit · resets 1am", "at one AM."),
+                ("You've hit your 5-hour limit · resets 12am", "at twelve AM."),
+                ("You've hit your 5-hour limit · resets 12:30pm", "twelve thirty PM"),
+                ("You've hit your 5-hour limit · resets 9:21pm",
+                 "nine twenty-one PM")):
+            with self.subTest(text=text):
+                self.assertIn(expected, self._sentence("rate_limit", text))
+
+    def test_limit_without_time_and_other_errors(self):
+        from claude_speak import ABORT_ACCOUNT_SENTENCE, ABORT_OTHER, ABORT_SENTENCES
+        limit = ABORT_SENTENCES["rate_limit"]
+        for error, text, expected in (
+                ("rate_limit", "You've hit your weekly limit · resets Nov 27 at 3am "
+                 "(Europe/Berlin)", limit),
+                ("rate_limit", "Usage credits are required for this model", limit),
+                ("rate_limit", "API Error: Request rejected (429) · Mock 429", limit),
+                ("rate_limit", "You've hit your 5-hour limit · resets 13:70pm", limit),
+                ("server_error", "", ABORT_SENTENCES["server_error"]),
+                ("max_output_tokens", "", ABORT_SENTENCES["max_output_tokens"]),
+                ("authentication_failed", "", ABORT_ACCOUNT_SENTENCE),
+                ("billing_error", "", ABORT_ACCOUNT_SENTENCE),
+                ("unknown", "API Error: 400 Mock 400", ABORT_OTHER),
+                ("", "", ABORT_OTHER)):
+            with self.subTest(error=error, text=text):
+                self.assertEqual(self._sentence(error, text), expected)
 
 
 class Announcement(unittest.TestCase):
@@ -129,6 +251,24 @@ class Defaults(unittest.TestCase):
         self.assertEqual(len(limits), 2, limits)
         for low, high in limits:
             self.assertEqual((float(low), float(high)), TEMPO_RANGE)
+
+    def test_mute_durations_of_the_app(self):
+        # The menu "Mute for" of the app calls key-mute with minutes; the parser must understand
+        # every duration, otherwise the entry would end with exit 2
+        import re
+
+        from claude_speak import duration_seconds
+        repo = SCRIPT.parent.parent.parent
+        identity = (repo / "app" / "Sources" / "voicemill" / "Identity.swift").read_text(
+            encoding="utf-8")
+        items = re.search(r"static let muteMinutes = \[([^\]]*)\]", identity)
+        unit = re.search(r'static let muteUnit = "([^"]*)"', identity)
+        self.assertIsNotNone(items)
+        self.assertIsNotNone(unit)
+        minutes = [int(m) for m in re.findall(r"\d+", items.group(1))]
+        self.assertEqual(minutes, [5, 15, 30, 60, 120, 360])
+        for m in minutes:
+            self.assertEqual(duration_seconds(f"{m}{unit.group(1)}"), m * 60, m)
 
     def test_every_voice_complete_and_documented(self):
         # Every voice needs recording and text, mono 24 kHz, 10 to 20 seconds (README, "Your
@@ -336,9 +476,47 @@ class Hook(unittest.TestCase):
         return call
 
     def test_approval_speaks_a_fixed_sentence(self):
+        # With priority: whoever waits for an answer comes before queued answers of other sessions
         self.assertEqual(self._notice(START),
-                         "-v colleague -t 1.1 --louder 8 --source abc -\n"
+                         "-v colleague -t 1.1 --louder 8 --source abc --priority -\n"
                          "Claude is waiting for your approval.")
+
+    def test_priority_only_with_a_fixed_sentence(self):
+        # If question has announced already, notification speaks only the marker: an ordinary
+        # answer, without priority. stop and abort never
+        self._start("abc", "startup")
+        question = self._run("question", {"session_id": "abc", "tool_name": "AskUserQuestion",
+                                          "tool_input": COLOR})[1]
+        self.assertIn(" --priority -\n", question)
+        self.log_file.unlink(missing_ok=True)
+        payload = {"type": "user", "message": {"role": "user", "content": "Go on"}}
+        notice = self._notice(START, payload, self._claude("<!-- speak: First this. -->"))
+        self.assertEqual(notice, "-v colleague -t 1.1 --louder 8 --source abc -\nFirst this.")
+        self.assertNotIn("--priority", self._stop("<!-- speak: Done. -->"))
+        self.assertNotIn("--priority", self._abort("abc", "server_error"))
+
+    def test_no_priority_on_the_way_over_deliver(self):
+        # Remote mode and device choice to another device: there the locks order, and an older
+        # speak.sh on the computer that computes would not know the option
+        import claude_speak
+        with mock.patch.object(claude_speak, "playback_start") as start, \
+                mock.patch.dict(os.environ, {"SPEAK_REMOTE": "mac"}):
+            claude_speak.render("Question.", "colleague", "abc", priority=True)
+        args = start.call_args.args
+        self.assertNotIn("--priority", args[0])
+        self.assertTrue(args[-1])  # priority, for the branch here in play
+        called = []
+        with mock.patch.object(claude_speak, "invoke",
+                               side_effect=lambda a, t: called.append(a) or 0), \
+                mock.patch.object(claude_speak, "devices", return_value=["here"]), \
+                mock.patch.object(claude_speak, "choose_device", return_value="here"), \
+                mock.patch.object(claude_speak, "state_dir", return_value=self.tmp), \
+                mock.patch.object(claude_speak, "muted_since", return_value=None), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SPEAK_REMOTE", None)
+            claude_speak.play({"args": ["-v", "colleague"], "text": "Question.",
+                               "source": "abc", "priority": True})
+        self.assertEqual(called, [["-v", "colleague", "--priority", "-"]])
 
     def test_question_from_claude(self):
         # This is how AskUserQuestion arrived on 2026-11-27 in T3 Code
@@ -467,6 +645,168 @@ class Hook(unittest.TestCase):
             rc, call = self._run("notification", payload)
             self.assertEqual((rc, call), (0, ""), payload)
 
+    # --- question and approval: announce question and approval at once --------------------
+
+    def _wait(self, event: str, tool: str, values: dict, *entries: dict,
+              call_there: bool = True) -> str:
+        """question or approval; call_there: the tool call is in the transcript already,
+        otherwise the hook waits TRANSCRIPT_WAIT seconds for it."""
+        self.log_file.unlink(missing_ok=True)
+        call = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": tool, "input": values}]}}
+        entries = (*(entries or (START,)), *((call,) if call_there else ()))
+        rc, call = self._run(event, {
+            "session_id": "abc", "tool_name": tool, "tool_input": values,
+            "tool_use_id": "toolu_1", "transcript_path": self._transcript(*entries)})
+        self.assertEqual(rc, 0)
+        return call.partition("\n")[2]  # only the spoken text
+
+    def test_marker_not_yet_in_the_transcript_sounds_with_the_notification(self):
+        # On 2026-12-02 the text before the question was not yet on disk when PreToolUse was
+        # called. question waits, speaks without the marker; Notification catches up on it
+        payload = {"type": "user", "message": {"role": "user", "content": "Go on"}}
+        begin = time.monotonic()
+        self.assertEqual(self._wait("question", "AskUserQuestion", COLOR, START, payload,
+                                    call_there=False),
+                         "Claude asks: Which color? First: Red, recommended. Second: Blue.")
+        self.assertGreaterEqual(time.monotonic() - begin, 3)
+        marker = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "<!-- speak: Two ways. -->"}]}}
+        self.assertTrue(self._question(START, payload, marker).endswith("\nTwo ways."))
+        # Afterwards the stop hook stays silent, and without a new marker Notification entirely
+        self.assertEqual(self._stop("<!-- speak: Two ways. -->"), "")
+        self.assertEqual(self._question(START, payload, marker), "")
+
+    def test_question_waits_for_the_call_in_the_transcript(self):
+        # If the call is there, the text before it is too: no waiting time
+        payload = {"type": "user", "message": {"role": "user", "content": "Go on"}}
+        marker = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "<!-- speak: Two ways. -->"}]}}
+        begin = time.monotonic()
+        self.assertTrue(self._wait("question", "AskUserQuestion", COLOR, START, payload, marker)
+                        .startswith("Two ways. Claude asks:"))
+        self.assertLess(time.monotonic() - begin, 2.5)
+
+    def test_question_with_numbered_options(self):
+        self.assertEqual(self._wait("question", "AskUserQuestion", COLOR),
+                         "Claude asks: Which color? First: Red, recommended. Second: Blue.")
+
+    def test_question_multi_select_and_more_questions(self):
+        values = json.loads(json.dumps(COLOR))
+        values["questions"][0]["multiSelect"] = True
+        values["questions"] += [{"question": "And the shape?", "options": []}] * 2
+        self.assertEqual(self._wait("question", "AskUserQuestion", values),
+                         "Claude asks: Which color? First: Red, recommended. Second: Blue. "
+                         "You can choose several. There are two more questions in the window.")
+
+    def test_question_without_readable_options_names_the_window(self):
+        values = {"questions": [{"question": "Which `file`?",
+                                 "options": [{"label": f"No. {i}"} for i in range(5)]}]}
+        self.assertEqual(self._wait("question", "AskUserQuestion", values),
+                         "Claude asks: Which file? The options are in the window.")
+
+    def test_question_too_long_or_broken_speaks_a_fixed_sentence(self):
+        long = {"questions": [{"question": "Long " * 100, "options": []}]}
+        for values in (long, {}, {"questions": []}, {"questions": ["x"]}, {"questions": "x"}):
+            self.assertEqual(self._wait("question", "AskUserQuestion", values),
+                             "Claude has a question for you.", values)
+
+    def test_question_with_credentials_speaks_a_fixed_sentence(self):
+        values = {"questions": [{"question": "Does the key sk-ant-api03-abcdefghijklmnop fit?",
+                                 "options": [{"label": "Yes"}, {"label": "No"}]}]}
+        self.assertEqual(self._wait("question", "AskUserQuestion", values),
+                         "Claude has a question for you.")
+        log = (self.tmp / "run" / "voicemill" / "playback.log").read_text(encoding="utf-8")
+        self.assertIn("Question with suspected credentials", log)
+
+    def test_plan_approve(self):
+        self.assertEqual(self._wait("question", "ExitPlanMode", {"plan": "Step 1"}),
+                         "Claude would like to have the plan approved.")
+
+    def test_question_for_another_tool_silent(self):
+        self.assertEqual(self._wait("question", "Bash", {"command": "ls"}), "")
+
+    def test_question_without_conversation_mode_silent(self):
+        self.assertEqual(self._wait("question", "AskUserQuestion", COLOR,
+                                    {"type": "user", "message": {"content": "Hello"}}), "")
+
+    def test_question_speaks_the_open_marker_first(self):
+        payload = {"type": "user", "message": {"role": "user", "content": "Go on"}}
+        question = "Done. <!-- speak: Version one is out. Which color? -->"
+        self.assertEqual(self._wait("question", "AskUserQuestion", COLOR, START, payload,
+                                    self._claude(question)),
+                         "Version one is out. Which color? Claude asks: Which color? "
+                         "First: Red, recommended. Second: Blue.")
+        # The stop hook after the answer does not repeat the marker
+        self.assertEqual(self._stop(question), "")
+
+    def test_after_the_question_approval_and_notification_stay_silent(self):
+        # Measured on 2026-12-02: PreToolUse, 60 ms later PermissionRequest for the same
+        # question, after 6 s Notification; only the first announcement sounds
+        self.assertNotEqual(self._wait("question", "AskUserQuestion", COLOR), "")
+        self.assertEqual(self._wait("approval", "AskUserQuestion", COLOR), "")
+        self.assertEqual(self._wait("approval", "ExitPlanMode", {}), "")
+        self.assertEqual(self._question(START), "")
+        # A form of an MCP server Notification still announces
+        self.assertTrue(self._notice(START, kind="elicitation_dialog")
+                        .endswith("Claude is waiting for your input."))
+
+    def test_new_input_lifts_the_announcement(self):
+        self._wait("approval", "Bash", {"command": "ls"})
+        self.assertEqual(self._run("prompt", {"session_id": "abc", "prompt": "Go on"})[0], 0)
+        self.assertTrue(self._question(START).endswith("Claude has a question for you."))
+
+    def test_old_announcement_does_not_hold_up_notification(self):
+        self._wait("approval", "Bash", {"command": "ls"})
+        file = next((self.tmp / "run" / "voicemill" / "announced").iterdir())
+        file.write_text(f"{time.time() - 300:.0f}\n", encoding="utf-8")
+        self.assertTrue(self._notice(START).endswith("Claude is waiting for your approval."))
+
+    def test_approval_with_description_without_command(self):
+        call = self._wait("approval", "Bash", {"command": "rm -rf build/",
+                                               "description": "Delete the build directory"})
+        self.assertEqual(call, "Claude is waiting for your approval for a command: "
+                               "Delete the build directory.")
+
+    def test_approval_per_tool(self):
+        for tool, values, sentence in (
+                ("Bash", {"command": "ls"}, "Claude is waiting for your approval for a command."),
+                ("Write", {"file_path": "/x/y.py"},
+                 "Claude is waiting for your approval to write a file."),
+                ("mcp__github__create_issue", {},
+                 "Claude is waiting for your approval for a tool of an MCP server."),
+                ("Unknown", {"description": "Do something"},
+                 "Claude is waiting for your approval: Do something."),
+                ("Bash", {"description": "x" * 200},
+                 "Claude is waiting for your approval for a command.")):
+            self.assertEqual(self._wait("approval", tool, values), sentence, tool)
+
+    def test_approval_description_with_credentials_stays_out(self):
+        call = self._wait("approval", "Bash", {
+            "command": "curl …", "description": "Fetch with Bearer abcdefghijklmnopqrstuvwxyz"})
+        self.assertEqual(call, "Claude is waiting for your approval for a command.")
+
+    def test_approval_without_conversation_mode_silent(self):
+        for argument in ("off", "file"):
+            self.assertEqual(self._wait("approval", "Bash", {"command": "ls"}, START,
+                                        self._command(argument)), "", argument)
+
+    def test_marker_with_credentials_is_dropped(self):
+        call = self._stop("Done. <!-- speak: The key is "
+                          "ghp_abcdefghijklmnopqrstuvwxyz0123. -->")
+        self.assertTrue(call.endswith("\nDone, the answer is in the text."), call)
+        log = (self.tmp / "run" / "voicemill" / "playback.log").read_text(encoding="utf-8")
+        self.assertIn("Speech marker with suspected credentials dropped", log)
+
+    def test_open_marker_with_credentials_stays_silent(self):
+        payload = {"type": "user", "message": {"role": "user", "content": "Go on"}}
+        question = "<!-- speak: Password: Summer2026! Does that fit? -->"
+        self.assertEqual(self._question(START, payload, self._claude(question)),
+                         "-v colleague -t 1.1 --louder 8 --source abc --priority -\n"
+                         "Claude has a question for you.")
+        # The stop hook does not speak it afterwards either, and no fallback
+        self.assertEqual(self._stop(question), "")
+
     # --- Mode per session in a file ------------------------------------------------------
 
     def _mode(self) -> str | None:
@@ -486,12 +826,13 @@ class Hook(unittest.TestCase):
     def test_speak_records_the_mode(self):
         for payload, expected in (("/speak off", "off"), ("/speak file", "file"),
                                   ("  /speak  Off.", "off"), ("/speak", "on"),
-                                  ("/speak please", "on")):
+                                  ("/speak please", "on"), ("$speak off", "off"),
+                                  ("$speak", "on")):
             self.assertEqual(self._prompt(payload), ("", ""), payload)
             self.assertEqual(self._mode(), expected, payload)
 
     def test_mute_switch_does_not_change_the_mode(self):
-        for payload in ("/speak mute", "/speak Unmute."):
+        for payload in ("/speak mute", "$speak mute", "/speak Unmute."):
             _, output = self._prompt(payload)
             self.assertEqual(json.loads(output)["decision"], "block", payload)
             self.assertIsNone(self._mode(), payload)
@@ -512,7 +853,8 @@ class Hook(unittest.TestCase):
         self.assertEqual(self._run("stop", reply), (0, "-v colleague -t 1.1 --louder 8 -\nHello."))
 
     def test_other_inputs_record_nothing(self):
-        for payload in ("Go on", "/speakx off", "please /speak off", "Shh"):
+        for payload in ("Go on", "/speakx off", "please /speak off", "Shh",
+                        "speak off", "please $speak off", "$speakx off"):
             self.log_file.unlink(missing_ok=True)
             self._prompt(payload)
             self.assertIsNone(self._mode(), payload)
@@ -620,6 +962,76 @@ class Hook(unittest.TestCase):
         self.assertEqual(call, "-v colleague -t 1.1 --louder 8 --source abc -\n"
                                "Done, the answer is in the text.")
         self.assertRegex(self._log(), r"\d\d:\d\d:\d\d claude_speak: Answer without speech marker")
+
+    def test_marker_only_as_an_example_speaks_the_fallback_with_its_own_line(self):
+        # A marker in backticks is an example; the log separates it from a forgotten one, so
+        # that the lines "Answer without speech marker" keep counting what they are meant to
+        self._start("abc", "startup")
+        rc, call = self._run("stop", {"session_id": "abc", "last_assistant_message":
+                                      "The marker `<!-- speak: … -->` stands at the end."})
+        self.assertEqual(rc, 0)
+        self.assertTrue(call.endswith("Done, the answer is in the text."), call)
+        self.assertIn("Speech marker only as an example (code block or mention), fallback",
+                      self._log())
+        self.assertNotIn("Answer without speech marker", self._log())
+
+    def _abort(self, session: str, error: str, text: str = "", transcript: str = "") -> str:
+        self.log_file.unlink(missing_ok=True)
+        payload = {"session_id": session, "hook_event_name": "StopFailure", "error": error,
+                   "last_assistant_message": text}
+        if transcript:
+            payload["transcript_path"] = transcript
+        rc, call = self._run("abort", payload)
+        self.assertEqual(rc, 0)
+        return call
+
+    def test_abort_speaks_the_sentence_never_the_error_text(self):
+        # This is how StopFailure came on 2026-12-02 at a 529 (field error, error text, without
+        # error_details); the error text is foreign text and does not sound
+        self._start("abc", "startup")
+        call = self._abort("abc", "server_error", "API Error: 529 Overloaded. Key x")
+        self.assertEqual(call, "-v colleague -t 1.1 --louder 8 --source abc -\nClaude stopped "
+                         "because of an error of the API. Write on, and Claude tries again.")
+        self.assertRegex(self._log(), r"Abort by error server_error \(\w+\), announced")
+
+    def test_abort_without_conversation_mode_silent_with_a_line(self):
+        self.assertEqual(self._abort("abc", "rate_limit"), "")
+        self.assertIn("silent: conversation mode not recognizable", self._log())
+
+    def test_abort_speaks_an_open_marker_first(self):
+        # Answer with marker, then a tool, then the next request fails. The error entry in the
+        # transcript has the format measured on 2026-12-02
+        self._start("abc", "startup")
+        transcript = self._transcript(
+            {"type": "user", "message": {"role": "user", "content": "Go on"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "Done.\n\n<!-- speak: The tests are green. -->"},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}},
+            {"type": "assistant", "isApiErrorMessage": True, "error": "server_error",
+             "message": {"role": "assistant", "content": [
+                 {"type": "text", "text": "API Error: Connection lost mid-response."}]}})
+        call = self._abort("abc", "server_error", transcript=transcript)
+        self.assertTrue(call.endswith("-\nThe tests are green. Claude stopped because of an "
+                                      "error of the API. Write on, and Claude tries again."), call)
+
+    def test_abort_once_per_account_or_session(self):
+        limit = "You've hit your 5-hour limit · resets 11:40pm (Europe/Berlin)"
+        for session in ("abc", "def"):
+            self._start(session, "startup")
+        # The limit applies to the account: the second session stays silent
+        self.assertTrue(self._abort("abc", "rate_limit", limit).endswith(
+            "The five-hour limit is reached. It continues at eleven forty PM."))
+        self.assertEqual(self._abort("def", "rate_limit", limit), "")
+        self.assertIn("silent: announced already", self._log())
+        # An error of the API applies per session; a new input releases it again
+        self.assertTrue(self._abort("abc", "server_error"))
+        self.assertEqual(self._abort("abc", "server_error"), "")
+        self.assertTrue(self._abort("def", "server_error"))
+        self._prompt("go on")
+        self.assertTrue(self._abort("abc", "server_error"))
+        self.assertEqual(self._abort("def", "rate_limit", limit), "")  # the account stays
 
     def test_fallback_also_from_the_transcript(self):
         # A session from before the update has no file
@@ -1232,6 +1644,34 @@ class LockAtPlayer(unittest.TestCase):
         self.assertEqual(self._sequence(), [])
         self.assertFalse((self.lock.parent / "last.pcm").exists())
 
+    def test_expired_deadline_plays_and_clears_away(self):
+        # Second line: deadline in seconds since 1970. Over means unmuted, the file goes away,
+        # so that the app and older hooks on this device are unmuted again too
+        self.lock.parent.mkdir(parents=True)
+        mute = self.lock.parent / "mute"
+        mute.write_text("1700000000\n1700000100\n", encoding="utf-8")
+        a = self._player("a", duration=0)
+        a.stdin.write(b"PCM")
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=10), 0)
+        self.assertEqual(self._sequence(), ["start", "a", "end", "a"])
+        self.assertEqual(sorted(p.name for p in self.lock.parent.iterdir()),
+                         ["last.pcm", "player.lock"])
+
+    def test_running_or_broken_deadline_stays_muted(self):
+        self.lock.parent.mkdir(parents=True)
+        mute = self.lock.parent / "mute"
+        for content in (f"1700000000\n{int(time.time()) + 600}\n", "1700000000\nsoon\n",
+                        "1700000000\n-5\n", ""):
+            with self.subTest(content=content):
+                mute.write_text(content, encoding="utf-8")
+                a = self._player("a", duration=0)
+                a.stdin.write(b"PCM")
+                a.stdin.close()
+                self.assertEqual(a.wait(timeout=10), self.c.MUTE_RC)
+                self.assertEqual(mute.read_text(encoding="utf-8"), content)
+        self.assertEqual(self._sequence(), [])
+
     def test_without_python3_the_shell_checks_the_mute_switch(self):
         # REMOTE_PLAYER on a device whose python3 knows no fcntl: without a lock, but silent
         bin_ = self.tmp / "bin"
@@ -1252,6 +1692,34 @@ class LockAtPlayer(unittest.TestCase):
         run = subprocess.run(["/bin/sh", "-c", self.c.REMOTE_PLAYER], input=b"PCM", env=environment,
                              capture_output=True, timeout=10)
         self.assertEqual((run.returncode, played.read_bytes()), (0, b"PCM"), run.stderr)
+        # With a deadline: silent as long as it runs or is no number; afterwards the shell plays,
+        # but does not clear away, the next reader with python3 does that
+        for content, silent in ((f"1700000000\n{int(time.time()) + 600}\n", True),
+                                ("1700000000\nsoon\n", True), ("1700000000\n1700000100\n", False)):
+            with self.subTest(content=content):
+                played.unlink(missing_ok=True)
+                mute.write_text(content, encoding="utf-8")
+                run = subprocess.run(["/bin/sh", "-c", self.c.REMOTE_PLAYER], input=b"PCM",
+                                     env=environment, capture_output=True, timeout=10)
+                self.assertEqual((run.returncode, played.exists()),
+                                 (self.c.MUTE_RC, False) if silent else (0, True), run.stderr)
+                self.assertTrue(mute.exists())
+
+    def test_remote_mute_read_names_start_and_deadline(self):
+        mute = self.tmp / ".cache" / "voicemill" / "mute"
+        mute.parent.mkdir(parents=True)
+        environment = {"HOME": str(self.tmp), "PATH": "/usr/bin:/bin"}
+        for content, expected in (("1700000000\n1700000100\n", "mute 1700000000 1700000100\n"),
+                                  ("1700000000\n", "mute 1700000000\n"), ("", "mute\n")):
+            with self.subTest(content=content):
+                mute.write_text(content, encoding="utf-8")
+                run = subprocess.run(["/bin/sh", "-c", self.c.REMOTE_MUTE_READ], env=environment,
+                                     capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.stdout, expected)
+        mute.unlink()
+        run = subprocess.run(["/bin/sh", "-c", self.c.REMOTE_MUTE_READ], env=environment,
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual((run.returncode, run.stdout), (0, ""))
 
     def test_the_sound_is_recorded_for_replay(self):
         output = self.tmp / "played.pcm"
@@ -1979,6 +2447,265 @@ class MuteSwitch(unittest.TestCase):
                          "Conversation mode: muted here and on office, mac. /speak unmute lifts it.")
         self.assertEqual(self.log_file.read_text(encoding="utf-8").count("ssh mac\n"), 1)
 
+    def _lines(self, place: str = "") -> list[str]:
+        return self._mute(place).read_text(encoding="utf-8").splitlines()
+
+    def _key_run(self, *duration: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPT), "key-mute", *duration], text=True,
+                              capture_output=True, env=self.env, timeout=30)
+
+    def _key(self, *duration: str) -> str:
+        run = self._key_run(*duration)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout.strip()
+
+    def test_key_with_duration_always_mutes(self):
+        # The menu "Mute for" of the app: muted with a deadline on all devices, even if it is
+        # muted already; SPEAK_MUTE_DURATION does not count then
+        self.env["SPEAK_DEVICES"] = "office"
+        self._prompt("/speak mute")
+        self.assertEqual(len(self._lines()), 1)
+        previous = int(time.time())
+        # The app reads an empty stdout as a core without a duration; a new core always says
+        # something
+        self.assertRegex(self._key("30m"), r"^Conversation mode: muted here and on office, mac "
+                                           r"until (tomorrow )?\d\d:\d\d\. ")
+        for place in ("", "office", "mac"):
+            with self.subTest(place=place):
+                self.assertLessEqual(abs(int(self._lines(place)[1]) - previous - 1800), 5)
+        conf = self.tmp / ".config" / "voicemill" / "speak.conf"
+        conf.parent.mkdir(parents=True)
+        conf.write_text("SPEAK_MUTE_DURATION=2h\n", encoding="utf-8")
+        # Muted already: no toggling, the new deadline applies, a shorter one too
+        self._key("15m")
+        self.assertLessEqual(abs(int(self._lines()[1]) - time.time() - 900), 5)
+        # Several words as with /speak mute
+        self.assertIn(" until ", self._key("until", "17:30"))
+        self.assertLess(0, int(self._lines()[1]) - time.time(), 24 * 3600 + 5)
+
+    def test_key_with_duration_not_understood_switches_nothing(self):
+        for duration, sentence in (("soon", '"soon" is not a duration'),
+                                   ("", "duration missing"), ("-h", '"-h" is not a duration')):
+            with self.subTest(duration=duration):
+                run = self._key_run(duration)
+                self.assertEqual((run.returncode, run.stdout), (2, ""))
+                # The app shows the last line of stderr, therefore without a timestamp before it
+                self.assertTrue(run.stderr.splitlines()[-1].startswith("key-mute: "),
+                                run.stderr)
+                self.assertIn(sentence, run.stderr)
+        self.assertFalse(self._mute().exists())
+        self.assertFalse(self.log_file.exists())
+
+    def test_deadline_on_all_devices(self):
+        previous = int(time.time())
+        self.assertRegex(self._prompt("/speak mute 30m"),
+                         r"^Conversation mode: muted here and on office, mac until (tomorrow )?"
+                         r"\d\d:\d\d\. /speak unmute lifts it earlier\. Not reached: asleep; it "
+                         r"keeps playing there\.$")
+        for place in ("", "office", "mac"):
+            with self.subTest(place=place):
+                start, deadline = (int(z) for z in self._lines(place))
+                self.assertLessEqual(previous, start)
+                self.assertEqual(deadline, int(self._lines()[1]))
+                self.assertLessEqual(abs(deadline - previous - 1800), 5)
+                # Written under an intermediate name and renamed; nothing stays behind
+                self.assertEqual(sorted(p.name for p in self._mute(place).parent.iterdir()
+                                        if "mute" in p.name), ["mute"])
+        # A second mute applies, also without a deadline
+        self._prompt("/speak mute")
+        self.assertEqual(len(self._lines()), 1)
+        self.assertEqual(len(self._lines("office")), 1)
+
+    def test_duration_not_understood_mutes_anyway(self):
+        self.env["SPEAK_DEVICES"] = "office"
+        self.assertEqual(self._prompt("/speak mute please"),
+                         "Conversation mode: muted here and on office, mac. /speak unmute lifts "
+                         "it. I did not understand the duration \"please\", muted without a "
+                         "deadline.")
+        self.assertEqual(len(self._lines()), 1)
+        # After unmute no further word counts
+        self.assertTrue(self._prompt("/speak unmute 30m").startswith(
+            "Conversation mode: unmuted again here"))
+        self.assertFalse(self._mute().exists())
+
+    def test_default_duration_only_from_the_settings_file(self):
+        self.env["SPEAK_DEVICES"] = "office"
+        # In the environment it does not apply: the app calls key-mute without it
+        self.env["SPEAK_MUTE_DURATION"] = "2h"
+        self._prompt("/speak mute")
+        self.assertEqual(len(self._lines()), 1)
+        del self.env["SPEAK_MUTE_DURATION"]
+        conf = self.tmp / ".config" / "voicemill" / "speak.conf"
+        conf.parent.mkdir(parents=True)
+        conf.write_text("SPEAK_MUTE_DURATION=2h\n", encoding="utf-8")
+        for payload in ("/speak mute", "/speak mute please"):
+            with self.subTest(payload=payload):
+                sentence = self._prompt(payload)
+                self.assertIn(" until ", sentence)
+                self.assertLessEqual(abs(int(self._lines()[1]) - time.time() - 7200), 5)
+        self.assertTrue(sentence.endswith("not understand the duration \"please\", the default "
+                                          "deadline applies."), sentence)
+        # An explicit duration goes first
+        self._prompt("/speak mute 10 min")
+        self.assertLessEqual(abs(int(self._lines()[1]) - time.time() - 600), 5)
+        # key-mute: mute is on, so unmuted; then muted again with the default deadline
+        self.assertTrue(self._key().startswith("Conversation mode: unmuted again here"))
+        self.assertRegex(self._key(), r"^Conversation mode: muted here and on office, mac until ")
+        self.assertEqual(len(self._lines("office")), 2)
+        # A value that is not a duration does not apply and stands in the log
+        conf.write_text("SPEAK_MUTE_DURATION=soon\n", encoding="utf-8")
+        self._prompt("/speak mute")
+        self.assertEqual(len(self._lines()), 1)
+        self.assertIn("SPEAK_MUTE_DURATION='soon' is not a duration",
+                      (self.tmp / "run" / "voicemill" / "playback.log").read_text())
+
+    def test_expired_deadline_counts_as_unmuted(self):
+        self.env["SPEAK_DEVICES"] = "office"
+        self._mute().parent.mkdir(parents=True)
+        self._mute().write_text("1700000000\n1700000100\n", encoding="utf-8")
+        # key-mute sees an unmuted device and mutes, without a deadline
+        self.assertEqual(self._key(), "Conversation mode: muted here and on office, mac. "
+                                      "/speak unmute lifts it.")
+        self.assertEqual(len(self._lines()), 1)
+
+
+class Duration(unittest.TestCase):
+    """/speak mute DURATION: mute_duration and _until_text against a fixed time, in a time zone
+    with daylight saving time like Europe/Berlin, as a POSIX rule (needs no tzdata)."""
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "CET-1CEST,M3.5.0,M10.5.0/3"
+        time.tzset()
+
+        def restore():
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+        self.addCleanup(restore)
+        self.now = time.mktime((2026, 12, 2, 14, 10, 0, 0, 0, -1))
+
+    def _until(self, text: str, now: float | None = None) -> str | None:
+        now = self.now if now is None else now
+        deadline, rest = self.c.mute_duration(text, now)
+        if deadline is None:
+            self.assertEqual(rest, " ".join(text.split()))
+            return None
+        self.assertEqual(rest, "")
+        return self.c._until_text(deadline, now)
+
+    def test_durations(self):
+        for text, expected in (
+                ("30m", "until 14:40"), ("30 min", "until 14:40"), ("30 Minutes", "until 14:40"),
+                ("1 minute", "until 14:11"), ("30", "until 14:40"), ("2h", "until 16:10"),
+                ("2 h", "until 16:10"), ("2 hr", "until 16:10"), ("1 Hour", "until 15:10"),
+                ("2 hours", "until 16:10"), ("An hour", "until 15:10"),
+                ("Half hour", "until 14:40"), ("half an hour", "until 14:40"),
+                ("1h30", "until 15:40"), ("1 hour 30", "until 15:40"), ("1,5h", "until 15:40"),
+                ("1.5h", "until 15:40"), ("for 30 Minutes.", "until 14:40"),
+                ("10h", "until tomorrow 00:10"), ("24h", "until tomorrow 14:10")):
+            with self.subTest(text=text):
+                self.assertEqual(self._until(text), expected)
+
+    def test_times_of_day(self):
+        for text, expected in (
+                ("until 17", "until 17:00"), ("until 17:30", "until 17:30"),
+                ("until 17.30", "until 17:30"), ("until 17 o'clock", "until 17:00"),
+                ("until 17h", "until 17:00"),
+                # Reached, even exactly now: tomorrow
+                ("until 14:10", "until tomorrow 14:10"), ("until 5", "until tomorrow 05:00"),
+                ("until tomorrow 7", "until tomorrow 07:00"),
+                ("until tomorrow 17:30", "until tomorrow 17:30")):
+            with self.subTest(text=text):
+                self.assertEqual(self._until(text), expected)
+
+    def test_not_understood_too_short_or_too_long(self):
+        for text in ("0", "30s", "48h", "25h", "until soon", "until 25", "until 17:60",
+                     "please", "soon\nand more"):
+            with self.subTest(text=text):
+                self.assertIsNone(self._until(text))
+        self.assertEqual(self.c.mute_duration("", self.now), (None, ""))
+        long = "x" * 100
+        self.assertEqual(self.c.mute_duration(long, self.now), (None, long[:40]))
+
+    def test_tomorrow_over_the_clock_change(self):
+        # Saturday 2026-10-24 17:30, in the night daylight saving time ends: until tomorrow 17
+        # are 24.5 hours, the time of day is right anyway
+        now = time.mktime((2026, 10, 24, 17, 30, 0, 0, 0, -1))
+        deadline, _ = self.c.mute_duration("until 17", now)
+        self.assertEqual(deadline - now, 24.5 * 3600)
+        self.assertEqual(time.strftime("%d.%m. %H:%M", time.localtime(deadline)), "25.10. 17:00")
+        self.assertEqual(self.c._until_text(deadline, now), "until tomorrow 17:00")
+
+    def test_until_text_with_date(self):
+        self.assertEqual(self.c._until_text(int(self.now) + 3 * 86400, self.now),
+                         "until 12/05 14:10")
+
+    def test_input(self):
+        self.assertEqual(self.c.mute_from_input("/speak mute 30m", self.now),
+                         ("mute", int(self.now) + 1800, ""))
+        self.assertEqual(self.c.mute_from_input("$speak Mute. until soon", self.now),
+                         ("mute", None, "until soon"))
+        self.assertEqual(self.c.mute_from_input("/speak unmute 30m", self.now),
+                         ("unmute", None, ""))
+        self.assertEqual(self.c.mute_from_input("/speak mute", self.now),
+                         ("mute", None, ""))
+        self.assertEqual(self.c.mute_from_input("/speak off", self.now), (None, None, ""))
+
+    def test_duration_for_the_setting(self):
+        self.assertEqual([self.c.duration_seconds(w) for w in ("2h", "1h30", "30", "until 17", "")],
+                         [7200, 5400, 1800, None, None])
+
+
+class MuteRead(unittest.TestCase):
+    """mute_read and muted_since against a file under a HOME of its own."""
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.tmp = Path(tempfile.mkdtemp(prefix="muteread"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.mute = self.tmp / "mute"
+        patch = mock.patch.object(claude_speak, "player_lock",
+                                  return_value=self.tmp / "player.lock")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_without_file_unmuted(self):
+        self.assertIsNone(self.c.mute_read())
+        self.assertIsNone(self.c.muted_since())
+
+    def test_without_deadline_or_broken_muted(self):
+        for content, expected in (("", (0.0, None)), ("1700000000\n", (1700000000.0, None)),
+                                  ("1700000000\nsoon\n", (1700000000.0, None)),
+                                  ("1700000000\n+5\n", (1700000000.0, None)),
+                                  ("x\n1900000000\n", (0.0, 1900000000))):
+            with self.subTest(content=content):
+                self.mute.write_text(content, encoding="utf-8")
+                self.assertEqual(self.c.mute_read(), expected)
+                self.assertEqual(self.c.muted_since(), expected[0])
+                self.assertTrue(self.mute.exists())
+
+    def test_expired_unmuted_and_cleared_away(self):
+        self.mute.write_text("1700000000\n1700000100\n", encoding="utf-8")
+        # mute_read changes nothing (check), muted_since clears away
+        self.assertEqual(self.c.mute_read(), (1700000000.0, 1700000100))
+        self.assertTrue(self.mute.exists())
+        self.assertIsNone(self.c.muted_since())
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_new_mute_while_clearing_away_comes_back(self):
+        # Between reading and renaming a /speak mute with a new deadline came: it stays
+        new = f"1700000000\n{int(time.time()) + 600}\n"
+        self.mute.write_text(new, encoding="utf-8")
+        self.c._clear_expired(self.mute)
+        self.assertEqual(self.mute.read_text(encoding="utf-8"), new)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["mute"])
+
 
 class SessionStart(unittest.TestCase):
     """start: the SessionStart hook prints the rules from speak.md as context."""
@@ -2172,7 +2899,8 @@ class Check(unittest.TestCase):
             '  *--status*) echo \'{"ok": true, "state": "ready"}\';;\n'
             '  *describe*) echo v9.9.9;;\n'
             '  *\'echo "idle\'*) echo "idle 12"; echo "player ffmpeg"\n'
-            '              [ "$target" = muted ] && echo "mute 1700000000";;\n'
+            '              [ "$target" = muted ] && echo "mute 1700000000"\n'
+            '              [ "$target" = expired ] && echo "mute 1700000000 1700000100";;\n'
             'esac\n', encoding="utf-8")
         ssh.chmod(0o755)
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.tmp)}
@@ -2196,8 +2924,10 @@ class Check(unittest.TestCase):
 
     def _default(self, devices: str = "office") -> None:
         script = "python3 $HOME/vm/integrations/claude-code/claude_speak.py"
+        prefix = f"SPEAK_REMOTE=mac SPEAK_DEVICES='{devices}'"
         self._settings({
-            "Stop": self._hook(f"SPEAK_REMOTE=mac SPEAK_DEVICES='{devices}' {script} stop"),
+            "Stop": self._hook(f"{prefix} {script} stop"),
+            "StopFailure": self._hook(f"{prefix} {script} abort"),
             "UserPromptSubmit": self._hook(f"SPEAK_REMOTE=mac {script} prompt")})
 
     def _check(self, **env: str) -> tuple[int, str]:
@@ -2271,6 +3001,42 @@ class Check(unittest.TestCase):
         self.assertNotIn("office since", out)
         self.assertIn("Result: all present (2 notices)", out)
 
+    def test_mute_with_deadline(self):
+        # Running deadline here, expired one on a device: check names both and clears nothing
+        self._default("office expired")
+        mute = self.tmp / ".cache" / "voicemill" / "mute"
+        mute.parent.mkdir(parents=True)
+        content = f"1700000000\n{int(time.time()) + 600}\n"
+        mute.write_text(content, encoding="utf-8")
+        rc, out = self._check()
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"Mute      Notice: here since \d{4}-\d\d-\d\d \d\d:\d\d until "
+                              r"(tomorrow )?\d\d:\d\d, /speak unmute lifts it earlier")
+        self.assertRegex(out, r"Mute      Notice: expired: deadline at \d\d:\d\d over, the file "
+                              r"still lies there; an older version there stays muted")
+        mute.write_text("1700000000\n1700000100\n", encoding="utf-8")
+        rc, out = self._check()
+        self.assertIn("Notice: here: deadline at", out)
+        self.assertTrue(mute.exists())
+
+    def test_mute_duration_from_the_file_and_elsewhere(self):
+        self._default()
+        conf = self.tmp / ".config" / "voicemill" / "speak.conf"
+        conf.parent.mkdir(parents=True)
+        conf.write_text("SPEAK_MUTE_DURATION=soon\n", encoding="utf-8")
+        rc, out = self._check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR: SPEAK_MUTE_DURATION='soon' is not a duration", out)
+        conf.write_text("SPEAK_MUTE_DURATION=2h\n", encoding="utf-8")
+        script = "python3 $HOME/vm/integrations/claude-code/claude_speak.py"
+        self._settings({
+            "Stop": self._hook(f"SPEAK_DEVICES=office {script} stop"),
+            "UserPromptSubmit": self._hook(f"SPEAK_MUTE_DURATION=1h {script} prompt")})
+        rc, out = self._check()
+        self.assertNotIn("is not a duration", out)
+        self.assertIn("Notice: SPEAK_MUTE_DURATION in the prefix before the UserPromptSubmit hook "
+                      "does not apply", out)
+
     def test_if_no_device_answers_it_is_a_problem(self):
         self._default("asleep")
         rc, out = self._check()
@@ -2292,7 +3058,13 @@ class Check(unittest.TestCase):
                       "Notification (not set)", out)
         self.assertIn("Notice: SPEAK_VOICE differs", out)
         self.assertNotIn("SPEAK_DEVICES differs", out)
-        self.assertIn("Result: 1 problem(s) (1 notice)", out)
+        # The second notice: Notification without PreToolUse and PermissionRequest
+        self.assertIn("Notice: Announcement while waiting only partly registered, missing "
+                      "PreToolUse, PermissionRequest (register --announce-waiting adds them)", out)
+        # The third: a setup from before the StopFailure hook
+        self.assertIn("Notice: Without StopFailure an abort by an error stays silent, say at the "
+                      "usage limit (register adds it)", out)
+        self.assertIn("Result: 1 problem(s) (3 notices)", out)
 
     def test_settings_file_instead_of_prefix(self):
         # The same hook commands on every device, the values stand in the file
@@ -2551,7 +3323,12 @@ class Setup(unittest.TestCase):
         self.assertEqual(rc, 0, result)
         self.assertTrue(result["applied"])
         data = json.loads(self.settings.read_text(encoding="utf-8"))
-        self.assertEqual(sorted(data["hooks"]), ["Stop", "UserPromptSubmit"])
+        # StopFailure belongs to the base set: without it an abort by an error would stay silent
+        self.assertEqual(sorted(data["hooks"]), ["Stop", "StopFailure", "UserPromptSubmit"])
+        abort = data["hooks"]["StopFailure"][0]
+        self.assertNotIn("matcher", abort)
+        self.assertTrue(abort["hooks"][0]["async"])
+        self.assertTrue(abort["hooks"][0]["command"].endswith("claude_speak.py abort"))
         self.assertTrue((self.config / "commands" / "speak.md").is_symlink())
         rc, second = self._json("register", "--apply")
         self.assertEqual(rc, 0)
@@ -2574,10 +3351,40 @@ class Setup(unittest.TestCase):
         self.assertEqual(data["hooks"]["Notification"][0]["matcher"],
                          "permission_prompt|elicitation_dialog|elicitation_url_dialog")
         self.assertTrue(data["hooks"]["Stop"][1]["hooks"][0]["async"])
+        # Question and approval: a group of their own next to the foreign PreToolUse hook
+        question = data["hooks"]["PreToolUse"][1]
+        self.assertEqual(question["matcher"], "AskUserQuestion|ExitPlanMode")
+        self.assertTrue(question["hooks"][0]["command"].endswith("claude_speak.py question"))
+        approval = data["hooks"]["PermissionRequest"][0]
+        self.assertNotIn("matcher", approval)
+        self.assertTrue(approval["hooks"][0]["async"])
+        self.assertTrue(approval["hooks"][0]["command"].endswith("claude_speak.py approval"))
         rc, _ = self._json("unregister", "--apply")
         self.assertEqual(rc, 0)
         # Equal in content, not byte for byte: json.dump writes with its own indentation
         self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), previous)
+
+    def test_stopfailure_gets_the_prefix_of_the_stop_hook_and_foreign_stays(self):
+        # A setup from before the StopFailure hook with remote mode before the stop hook and
+        # the StopFailure hook of another program (such as iTerm2)
+        self._json("register", "--apply")
+        data = json.loads(self.settings.read_text(encoding="utf-8"))
+        stop = data["hooks"]["Stop"][0]["hooks"][0]
+        guard, call = stop["command"].split("; ", 1)
+        stop["command"] = f"{guard}; SPEAK_REMOTE=mac {call}"
+        data["hooks"]["StopFailure"] = [{"hooks": [{"type": "command", "command": "it2 hook"}]}]
+        self._write(data)
+        rc, _ = self._json("register", "--apply")
+        self.assertEqual(rc, 0)
+        data = json.loads(self.settings.read_text(encoding="utf-8"))
+        groups = data["hooks"]["StopFailure"]
+        self.assertEqual(groups[0]["hooks"][0]["command"], "it2 hook")
+        self.assertIn("; SPEAK_REMOTE=mac ", groups[1]["hooks"][0]["command"])
+        self.assertTrue(groups[1]["hooks"][0]["command"].endswith("claude_speak.py abort"))
+        # check sees StopFailure like Stop (the prompt hook without a prefix it reports rightly)
+        run = self._run("check")
+        self.assertIn("Stop mac, StopFailure mac,", run.stdout)
+        self.assertNotIn("Without StopFailure", run.stdout)
 
     def test_other_installation_is_a_conflict_and_switch_keeps_the_prefix(self):
         foreign = ("SPEAK_DEVICES='here macbook' /old/.venv/bin/python "
@@ -2689,6 +3496,18 @@ class Setup(unittest.TestCase):
                 self.assertEqual(rc, 1, result)
                 self.assertIn("not a number", result["error"])
                 self.assertEqual(conf.read_text(encoding="utf-8"), "SPEAK_TEMPO=2.0\n")
+
+    def test_set_checks_the_mute_duration(self):
+        # Applies only from the file: env in settings.json does not override it
+        conf = self.tmp / "xdg" / "voicemill" / "speak.conf"
+        self._write({"env": {"SPEAK_MUTE_DURATION": "1h"}})
+        rc, result = self._json("set", "SPEAK_MUTE_DURATION=2h")
+        self.assertEqual((rc, result["effective"], result["overridden"]), (0, "2h", []), result)
+        for value in ("soon", "30s", "48h", "until 17"):
+            with self.subTest(value=value):
+                rc, result = self._json("set", f"SPEAK_MUTE_DURATION={value}")
+                self.assertEqual(rc, 1, result)
+                self.assertEqual(conf.read_text(encoding="utf-8"), "SPEAK_MUTE_DURATION=2h\n")
 
     def test_set_reports_what_applies(self):
         # The Mac app sets its check mark from it: file, above it env, above that the prefix

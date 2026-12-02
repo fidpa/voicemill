@@ -61,14 +61,15 @@ jobs:
                       "$(grep -E '^soundfile==' requirements.txt)" \
                       "$(grep -E '^scipy==' requirements.txt)"
 
-      # Two tests always skip themselves here (one needs mlx-audio). More means: a test
+      # Three tests always skip themselves here (two need mlx-audio: the player under the
+      # lock and taking back from its buffer for the priority). More means: a test has
       # silently lost a dependency, and the CI checks less than it shows.
       - name: Run tests
         run: |
           python -m unittest discover -s tests -v 2>&1 | tee output.txt
           skipped="$(grep -oE 'skipped=[0-9]+' output.txt | cut -d= -f2 || true)"
-          if [ "${skipped:-0}" -gt 2 ]; then
-            echo "::error::${skipped} tests skipped, expected at most 2"
+          if [ "${skipped:-0}" -gt 3 ]; then
+            echo "::error::${skipped} tests skipped, expected at most 3"
             exit 1
           fi
 
@@ -169,7 +170,7 @@ jobs:
         run: |
           python -m unittest tests.test_windows tests.test_breath tests.test_timings -v 2>&1 \
             | tee output.txt
-          grep -qE '^Ran 47 tests' output.txt || { echo "::error::not 47 tests"; exit 1; }
+          grep -qE '^Ran 48 tests' output.txt || { echo "::error::not 48 tests"; exit 1; }
           grep -qE '^OK \(skipped=5\)$' output.txt \
             || { echo "::error::not OK with exactly 5 skipped"; exit 1; }
 

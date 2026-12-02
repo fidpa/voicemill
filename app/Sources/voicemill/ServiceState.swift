@@ -4,6 +4,11 @@
 // tools/speech_service.py), the mute switch is the file mute under ~/.cache/voicemill. The app
 // watches both directories with a DispatchSource; a change replaces the file via rename, and the
 // directory reports that. The detailed status it fetches only when the menu opens.
+// The second line of mute is a deadline (/speak mute 30m). Nobody deletes the file on time,
+// therefore the app reads it anew once at the deadline, with a timer on the wall clock that
+// survives sleep too, and after waking up. That is not a loop. The rules are those of
+// mute_read in the hook script; the app only evaluates the number against the clock.
+import AppKit
 import Darwin
 import Foundation
 
@@ -14,8 +19,11 @@ enum Phase {
 final class ServiceState {
     private(set) var phase = Phase.off
     private(set) var mute = false
+    /// End of the deadline of the mute switch; nil without a deadline or when not muted
+    private(set) var muteUntil: Date?
     var changed: (() -> Void)?
     private var sources: [DispatchSourceFileSystemObject] = []
+    private var deadlineTimer: DispatchSourceTimer?
 
     func watch() {
         for dir in [Identity.serviceDir, Identity.muteDir] {
@@ -29,6 +37,9 @@ final class ServiceState {
             source.resume()
             sources.append(source)
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.read() }
         read()
     }
 
@@ -47,13 +58,46 @@ final class ServiceState {
             default: new = .off
             }
         }
-        let newMute = FileManager.default.fileExists(
-            atPath: Identity.muteDir.appendingPathComponent(Identity.muteFile).path)
-        if new != phase || newMute != mute {
+        let (newMute, newUntil) = ServiceState.muteRead()
+        deadlineSet(newUntil)
+        if new != phase || newMute != mute || newUntil != muteUntil {
             phase = new
             mute = newMute
+            muteUntil = newUntil
             changed?()
         }
+    }
+
+    /// Mute switch as mute_read in the hook script: without a file unmuted; the second line is
+    /// the deadline in seconds since 1970, digits only. Over means unmuted. Without a deadline,
+    /// with a line that is not a number, or unreadable means muted without a deadline
+    static func muteRead(now: Date = Date()) -> (mute: Bool, until: Date?) {
+        let path = Identity.muteDir.appendingPathComponent(Identity.muteFile).path
+        guard FileManager.default.fileExists(atPath: path) else { return (false, nil) }
+        guard let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else { return (true, nil) }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let line = lines.count > 1
+            ? lines[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        guard !line.isEmpty, line.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+              let seconds = Double(line) else { return (true, nil) }
+        let until = Date(timeIntervalSince1970: seconds)
+        return until > now ? (true, until) : (false, nil)
+    }
+
+    /// Read anew once at the deadline, not switch to unmuted itself: a hook before v0.8.0 may
+    /// have overwritten the file in place in the meantime, and the directory does not report
+    /// that. The wall clock keeps running in sleep; one second extra, so that the deadline is
+    /// surely over when read checks it
+    private func deadlineSet(_ until: Date?) {
+        deadlineTimer?.cancel()
+        deadlineTimer = nil
+        guard let until else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(wallDeadline: .now() + max(0, until.timeIntervalSinceNow) + 1)
+        timer.setEventHandler { [weak self] in self?.read() }
+        timer.resume()
+        deadlineTimer = timer
     }
 
     /// Status of the service via the socket (one JSON line there, one back), with a short

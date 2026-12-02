@@ -191,10 +191,14 @@ def graphics_card(dir: Path = DLL_DIR) -> dict:
 
 
 def model_dir() -> Path:
-    """Directory of the model files in the Hugging Face cache (loaded by models.py)."""
+    """Directory of the model files in the Hugging Face cache (loaded by models.py). With
+    the same patterns as when loading: without them huggingface_hub 2.3.0 requires every file
+    of the repo's file list, LICENSE and NOTICE too, which models.py does not fetch, and
+    reports the snapshot as incomplete offline (measured on 2026-12-02 on win11)."""
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(MODEL, revision=MODEL_REVISION, local_files_only=True))
+    return Path(snapshot_download(MODEL, revision=MODEL_REVISION,
+                                  allow_patterns=list(MODEL_FILES), local_files_only=True))
 
 
 def load_tts_model() -> Model:

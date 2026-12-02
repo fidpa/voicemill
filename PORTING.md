@@ -15,9 +15,9 @@ language requires otherwise. Such places are listed below with a reason.
 | Field | Value |
 |---|---|
 | Repository | `fidpa/stimmwerk` |
-| Tag | `v0.30.0` |
-| Commit | `656f290e0f7d577c5a929360c7f35a821e2f5cdb` |
-| Read from | the tag (`git show v0.30.0:<path>`), never the working tree |
+| Tag | `v0.35.0` |
+| Commit | `999f982a055466b45c1cd80a115501ca4ee1e1fa` |
+| Read from | the tag (`git show v0.35.0:<path>`), never the working tree |
 
 ## Port status
 
@@ -34,7 +34,7 @@ Update this table at the end of each session; a new session continues from here.
 
 ## File map
 
-Every tracked file of Stimmwerk `v0.30.0` (93 files) and its counterpart.
+Every tracked file of Stimmwerk `v0.35.0` (96 files) and its counterpart.
 
 | Stimmwerk | voicemill | How |
 |---|---|---|
@@ -54,6 +54,9 @@ Every tracked file of Stimmwerk `v0.30.0` (93 files) and its counterpart.
 | `app/README.md` | `app/README.md` | ported |
 | `app/bauen.sh` | `app/build.sh` | ported; core paths of voicemill |
 | `app/bundle_pruefen.py` | `app/check_bundle.py` | ported |
+| `app/icon.icns` | `app/icon.icns` | copied unchanged (binary, generated from `icon.svg`) |
+| `app/icon.sh` | `app/icon.sh` | ported |
+| `app/icon.svg` | `app/icon.svg` | ported; same drawing, comment and gradient IDs English |
 | `app/kennung.sh` | `app/identity.sh` | ported; name, bundle ID, core, build directory of voicemill |
 | `app/pakete.lock` | `app/packages.lock` | copied; only the command in the header changes |
 | `app/pakete.txt` | `app/packages.txt` | ported |
@@ -149,6 +152,9 @@ voicemill and Stimmwerk share no file, directory, socket, lock or variable on on
 | Playback log and lock | `…/wiedergabe.log`, `…/wiedergabe.lock` | `…/playback.log`, `…/playback.lock` |
 | Playback marker | `…/laeuft-<id>-<pid>` | `…/running-<id>-<pid>` |
 | Spoken marker per session | `…/gesprochen/<id>` | `…/spoken/<id>` |
+| Announcement of a question or approval per session (since Stimmwerk v0.32.0) | `…/angesagt/<id>` | `…/announced/<id>` |
+| Abort by an error announced, per account or per session and error (since Stimmwerk v0.33.0) | `…/abgebrochen/konto-<id>`, `…/abgebrochen/<id>-<error>` | `…/aborted/account-<id>`, `…/aborted/<id>-<error>` |
+| Deadline of the mute switch (second line, seconds since 1970; since Stimmwerk v0.34.0) and its intermediate files | `stumm`, `stumm.alt.<pid>`, `.stumm.<pid>` | `mute`, `mute.old.<pid>`, `.mute.<pid>` |
 | Audio files of `file` without MLX (Linux) | `${XDG_CACHE_HOME:-~/.cache}/stimmwerk/dateien/sprechen-*` | `${XDG_CACHE_HOME:-~/.cache}/voicemill/files/speak-*` |
 | Socket | `~/Library/Caches/stimmwerk/sprechdienst.sock` | `~/Library/Caches/voicemill/speech_service.sock` |
 | Socket, lock, state file and audio files on Linux and Windows (since Stimmwerk v0.24.0) | `~/.cache/stimmwerk/sprechdienst.sock`, `…/dateien/` | `~/.cache/voicemill/speech_service.sock`, `…/files/` |
@@ -216,6 +222,7 @@ uses them.
 | `STIMMWERK_BAU` (build directory of the app) | `VOICEMILL_BUILD` |
 | `SIGNATUR_ID`, `NOTAR_PROFIL`, `NOTAR_SCHLUESSEL`, `NOTAR_SCHLUESSEL_ID`, `NOTAR_AUSSTELLER`, `NOTAR_FRIST` (`app/signieren.sh`) | `SIGNING_ID`, `NOTARY_PROFILE`, `NOTARY_KEY`, `NOTARY_KEY_ID`, `NOTARY_ISSUER`, `NOTARY_DEADLINE` |
 | `SPRECHEN_VERLAUF_GEMERKT` (set by the hook script for its children, since v0.30.0) | `SPEAK_HISTORY_NOTED` |
+| `SPRECHEN_STUMM_DAUER` (deadline of a mute without a duration, settings file only; since v0.34.0) | `SPEAK_MUTE_DURATION` |
 | `HF_HUB_VERBOSITY`, `XDG_*`, `CLAUDE_*`, `TMPDIR`, `MLX_PTX_CACHE_DIR`, `PYTHONUTF8`, `CUDA_VISIBLE_DEVICES`; since v0.29.0 `UV_VENV_CLEAR`, `MSYS2_ARG_CONV_EXCL`, `SYSTEMROOT`; since v0.30.0 `SSH_CONNECTION` | unchanged |
 
 ### Scripts, options and subcommands
@@ -244,6 +251,7 @@ uses them.
 | `sprechen.sh --status` | `--status` |
 | `sprechen.sh --beenden` | `--quit` |
 | `sprechen.sh --vorstart` (also `sprechdienst.py`) | `--prestart` |
+| `sprechen.sh --vorrang` (also `sprechdienst.py`, since v0.33.0) | `--priority` |
 | `sprechdienst.py --dienst` (hidden) | `speech_service.py --serve` |
 | `sprechdienst.py --leerlauf` (hidden) | `--idle` |
 | `qwen.py --voice`, `--keep-breath` | unchanged |
@@ -270,6 +278,10 @@ uses them.
 | `claude_sprechen.py verlauf [--json] [--anzahl N] [--loeschen]` (since v0.30.0) | `history [--json] [--count N] [--delete]` |
 | `qwen_gguf.py llama`, `geraete`, `probe` (since v0.29.0, for `einrichten.sh` on Windows) | `qwen_gguf.py llama`, `devices`, `probe` |
 | `claude_sprechen.py taste-stumm` | `key-mute` |
+| `claude_sprechen.py taste-stumm DAUER` (since v0.35.0) | `key-mute DURATION` |
+| `claude_sprechen.py frage`, `freigabe` (since v0.32.0), `abbruch` (since v0.33.0) | `question`, `approval`, `abort` |
+| `$sprechen` (the command in Codex, since v0.33.0) | `$speak` |
+| `/sprechen stumm DAUER` (since v0.34.0): words `für`, `bis`, `morgen`, `uhr`/`h`, `eine`, `halbe stunde`/`eine halbe stunde`, units `m`, `min`, `minute`, `minuten`, `h`, `std`, `stunde`, `stunden` | `/speak mute DURATION`: `for`, `until`, `tomorrow`, `o'clock`/`h`, `an`, `half an hour`/`a half hour`/`half hour`, units `m`, `min`, `mins`, `minute`, `minutes`, `h`, `hr`, `hrs`, `hour`, `hours` (see "Rewritten") |
 | `claude_sprechen.py datei TEXT` (file without MLX) | `file TEXT` |
 | `claude_sprechen.py datei -v, --stimme`, `-t, --tempo`, `--lauter`, `--datei` (hidden) | `-v, --voice`, `-t, --tempo`, `--louder`, `--file` |
 | `/sprechen` arguments `aus`, `datei`, `stumm`, `laut` | `/speak` arguments `off`, `file`, `mute`, `unmute` |
@@ -288,6 +300,7 @@ uses them.
 | stop reply `getroffen`: `eigene`, `aktuell`, `nichts`, `alle` | `hit`: `own`, `current`, `none`, `all` |
 | deliver header `format`, `rate`, `kanaele` | `format`, `rate`, `channels` |
 | job result `stuecke`, `ausgelassen`, `erster_ton_s`, `rechenzeit_s`, `atem_s`, `audio_s`, `abgebrochen`, `geliefert`; since v0.27.0 `atemzuege` | `chunks`, `skipped`, `first_audio_s`, `compute_s`, `breath_s`, `audio_s`, `aborted`, `delivered`; `breaths` |
+| since v0.33.0: request field `vorrang`; job result `angehalten`, `fortsetzung`, `teile` | `priority`; `paused`, `continuation`, `parts` |
 | status `version`, `kern`, `atem` (values `lädt`, `an`, `fehlt`, `fehler`, `ungeprüft`) | `version`, `core`, `breath` (values `loading`, `on`, `missing`, `error`, `unchecked`) |
 | state file: `zustand` (values `lädt`, `bereit`, `spricht`, `fehler`), `pid`, `version`, `kern` | `state` (values `loading`, `ready`, `speaking`, `error`), `pid`, `version`, `core` |
 | Windows (since v0.29.0): request field `token`; address file `port`, `token`, `pid` | unchanged |
@@ -515,6 +528,10 @@ except these locals:
 | `Dienst.modell`, `token`, `_server_oeffnen()`, `_token_passt()`, `_rechenweg_tot()` | `Service.model`, `token`, `_server_open()`, `_token_matches()`, `_compute_path_dead()` |
 | history (since v0.30.0): `VERLAUF_SKRIPT`, `VERLAUF_GEMERKT`, `ANSAGE_PROJEKT`, `fremden_auftrag_merken()` | `HISTORY_SCRIPT`, `HISTORY_NOTED`, `ANNOUNCE_PROJECT`, `note_foreign_job()` |
 | locals of the new functions: `adresse`, `ziel`, `neu`, `ort`, `befehl`, `projekt`, `modul`, `datei` | `address`, `target`, `new`, `place`, `command`, `project`, `module`, `file` |
+| mute with a deadline (since v0.34.0): `_stumm()`; local `frist`; constant `VERLAUF_QUELLE` (since v0.31.0) | `_muted()`; `deadline`; `HISTORY_SOURCE` |
+| priority (since v0.33.0): `VORRANG`, `FORTSETZUNG`, `NORMAL`, `ABLAUF_RUNDE`, `_ansage_faellig()`, `plan_mit_ansage()`, class `Warteschlange` (`_zaehler`) | `PRIORITY`, `CONTINUATION`, `NORMAL`, `DRAIN_ROUND`, `_announcement_due()`, `plan_with_announcement()`, `JobQueue` (`_counter`) |
+| `Auftrag.vorrang`, `fortsetzung`, `plan`, `angehalten`, `beginn`, `stufe`, `nummer`; `Dienst._vorrang_wartet()`, `_anhalten()`, `_ablaufen()`; argparse dest `vorrang` | `Job.priority`, `continuation`, `plan`, `paused`, `begin`, `level`, `number`; `Service._priority_waiting()`, `_pause()`, `_drain()`; `priority` |
+| locals of the priority: `wartend`, `geordnet`, `zuruecknehmen`, `behalten`, `stueck`, `eigen`, `eingereiht`, `fortsetzung`, `ereignis`, `anhalten` (bool in `_ausgeben()`, `_ablaufen()`), `pause` (seconds), `vorab`, `werte`, `start`, `satz`, `absatzende` | `queued`, `ordered`, `take_back`, `keep`, `chunk`, `own`, `enqueued`, `continuation`, `event`, `may_pause` (`pause` is taken by the seconds of the pause), `pause`, `precomputed`, `values`, `start`, `sentence`, `paragraph_end` |
 
 ### `integrations/claude-code/claude_speak.py`
 
@@ -690,6 +707,16 @@ except these locals:
 | history (since v0.30.0): `VERLAUF_ORDNER`, `VERLAUF_ALTER`, `VERLAUF_MAX`, `VERLAUF_KENNUNG`, `VERLAUF_ANFANG`, `VERLAUF_QUELLE`, `VERLAUF_GEMERKT`, `STILL_STUMM`, `STILL_KEIN_GERAET` | `HISTORY_DIR`, `HISTORY_AGE`, `HISTORY_MAX`, `HISTORY_ID`, `HISTORY_PREVIEW`, `HISTORY_SOURCE`, `HISTORY_NOTED`, `SILENT_MUTE`, `SILENT_NO_DEVICE` |
 | `vertonen()`, `verlauf_ordner()`, `_verlauf_schreiben()`, `_verlauf_aufraeumen()`, `verlauf_merken(…, projekt_name=)`, `verlauf_still()`, `verlauf_lesen()`, `_wann()`, `_anfang()`, `verlauf_befehl()`, `verlauf_spielen()`, `nochmal_befehl()` | `render()`, `history_dir()`, `_history_write()`, `_history_clean()`, `history_note(…, project_name=)`, `history_silent()`, `history_read()`, `_when()`, `_preview()`, `history_command()`, `history_play()`, `replay_command()` |
 | parameters `marke` (`sprechen_lassen`), `kennung` (`wiedergabe_starten`, job field `kennung`); locals `kennung`, `eintrag`, `eintraege`, `grenze`, `bleiben`, `zeit`, `jetzt`, `schnitt`, `gezeigt`, `breite`, `nummer`, `still`, `gruppe`, argparse `nummer`, `--kennung`, `--anzahl`, `--loeschen` | `marker`, `entry_id` (job field `entry_id`); `entry_id`, `entry`, `entries`, `limit`, `keep`, `moment`, `now`, `cut`, `shown`, `width`, `number`, `silent`, `group`, `number`, `--id`, `--count`, `--delete` |
+| speech marker (since v0.33.0): `ZAUN`, `MARKE_EINZUG`, `_ohne_codebloecke()`, `marke_finden()`; locals `teile`, `offen`, `zaun`, `letzte`, `treffer`, `davor`, `zeilenanfang`, in `main()` `antwort`, `gefunden`, `grund` | `FENCE`, `MARKER_INDENT`, `_without_code_blocks()`, `marker_find()`; `parts`, `fence_open`, `fence`, `last`, `hit`, `before`, `line_start`, `reply`, `found`, `reason` |
+| mute with a deadline (since v0.34.0): `STUMM_FUER`, `STUMM_BIS`, `STUMM_MORGEN`, `STUMM_UHR`, `STUMM_EINE`, `STUMM_HALBE_STUNDE`, `STUMM_MINUTEN`, `STUMM_STUNDEN`, `STUMM_DAUER_GRENZEN`, `STUMM_HINWEIS_MAX`, `STUMM_DAUER` | `MUTE_FOR`, `MUTE_UNTIL`, `MUTE_TOMORROW`, `MUTE_OCLOCK`, `MUTE_ONE`, `MUTE_HALF_HOUR`, `MUTE_MINUTES`, `MUTE_HOURS`, `MUTE_DURATION_LIMITS`, `MUTE_NOTICE_MAX`, `MUTE_DURATION` |
+| `_worte()`, `_dauer_text()`, `dauer_sekunden()`, `stumm_dauer(text, jetzt)`, `stumm_aus_eingabe()`, `stumm_standard()`, `_stumm_frist()`, `stumm_lesen()`, `_abgelaufene_wegraeumen()`, `_bis_text()`, `fern_stumm_an(frist)` (replaces `FERN_STUMM_AN`), `stumm_schalten(stumm, frist, unverstanden)`, `taste_stumm(dauer)` | `_word_alternation()` (`_words()` is taken by the setup), `_duration_text()`, `duration_seconds()`, `mute_duration(text, now)`, `mute_from_input()`, `mute_default()`, `_mute_deadline()`, `mute_read()`, `_clear_expired()`, `_until_text()`, `remote_mute_on(deadline)` (replaces `REMOTE_MUTE_ON`), `mute_set(mute, deadline, not_understood)`, `key_mute(duration)` |
+| locals of the mute deadline: `stunden`, `minuten`, `sekunden`, `gemischt`, `einfach`, `zahl`, `roh`, `uhrzeit`, `stunde`, `minute`, `um(tage)`, `frist`, `schalter`, `unverstanden`, `wert`, `gelesen`, `seit`, `alt`, `ziel`, `heute`, `uhr`, `morgen`, `ordner`, `neu`, `zeilen`, `inhalt`, `zeiten`, `dauer`, `woanders`, `fehlen` (in `pruefen()`, where `fehlt` is `missing` already) | `hours`, `minutes`, `seconds`, `mixed`, `simple`, `number`, `raw`, `clock`, `hour`, `minute`, `at(days)`, `deadline`, `switch`, `not_understood`, `value`, `read`, `since`, `old`, `target`, `today`, `hhmm`, `tomorrow`, `dir`, `new`, `lines`, `content`, `times`, `duration`, `elsewhere`, `lacking` |
+| question and approval (since v0.32.0): `FRAGE_MATCHER`, `FRAGE_WERKZEUGE`, `PLAN`, `ORDNUNGSZAHLEN`, `WEITERE_FRAGEN`, `EMPFOHLEN`, `FRAGE_MAX`, `FREIGABE_GRUND_MAX`, `FREIGABE`, `FREIGABE_ZWECK`, `FREIGABE_MCP`, `ANSAGE_FENSTER`, `TRANSKRIPT_WARTEN`, `HOOKS_WARTEN`, `MATCHER` | `QUESTION_MATCHER`, `QUESTION_TOOLS`, `PLAN`, `ORDINALS`, `MORE_QUESTIONS`, `RECOMMENDED`, `QUESTION_MAX`, `APPROVAL_REASON_MAX`, `APPROVAL`, `APPROVAL_PURPOSE`, `APPROVAL_MCP`, `ANNOUNCE_WINDOW`, `TRANSCRIPT_WAIT`, `HOOKS_WAITING`, `MATCHER` |
+| `_sprechbar()`, `_mit_punkt()`, `frage_satz()`, `freigabe_satz()`, `_angesagt_pfad()`, `angesagt_merken()`, `kuerzlich_angesagt()`, `angesagt_vergessen()`, `ansage_beim_warten(eingabe, ereignis)`, `_zug_rueckwaerts()`, `werkzeug_im_zug()`, `transkript_abwarten()`; parameter `vorrang` (`wiedergabe_starten`, `sprechen_lassen`, `vertonen`, job field `vorrang`) | `_speakable()`, `_with_period()`, `question_sentence()`, `approval_sentence()`, `_announced_path()`, `announced_record()`, `recently_announced()`, `announced_forget()`, `announcement_while_waiting(payload, event)`, `_turn_backwards()`, `tool_in_turn()`, `transcript_await()`; `priority` (job field `priority`) |
+| locals of question and approval: `werkzeug`, `werte`, `fragen`, `erste`, `frage`, `optionen`, `namen`, `weitere`, `satz`, `zweck`, `grund`, `zeit`, `bloecke`, `kennung` (the `tool_use_id`) | `tool`, `values`, `questions`, `first`, `question`, `options`, `names`, `extra`, `sentence`, `purpose`, `reason`, `moment`, `blocks`, `tool_id` |
+| abort by an error (since v0.33.0): `ABBRUCH_SAETZE`, `ABBRUCH_KONTO`, `ABBRUCH_KONTO_SATZ`, `ABBRUCH_SONST`, `LIMIT_TEXT`, `LIMIT_NAME`, `ZAHLWOERTER`, `ZEHNER`, `ABBRUCH_FENSTER`, `HOOKS_GRUND`; error key without a value `ohne` | `ABORT_SENTENCES`, `ABORT_ACCOUNT`, `ABORT_ACCOUNT_SENTENCE`, `ABORT_OTHER`, `LIMIT_TEXT`, `LIMIT_NAME`, `NUMBER_WORDS`, `TENS`, `ABORT_WINDOW`, `HOOKS_BASE`; `none` |
+| `_zahlwort()`, `_limit_satz()`, `abbruch_fehler()`, `abbruch_satz()`, `_abbruch_pfad()`, `abbruch_neu()`, `abgebrochen_vergessen()`, `abbruch_ansage()`; locals `zehner`, `einer`, `art`, `tageszeit`, `fehler`, `zusatz`, `zeile`, `zustand` | `_number_word()`, `_limit_sentence()`, `abort_error()`, `abort_sentence()`, `_abort_path()`, `abort_new()`, `aborted_forget()`, `abort_announcement()`; `tens`, `ones`, `kind`, `meridiem`, `error`, `suffix`, `line`, `state` |
+| credentials (since v0.32.0): `GEHEIMNIS`, `LANGE_KETTE`, `VERDACHT_MARKE`, `geheimnis_verdacht()`; in `plan_eintragen()` locals `stop_praefix`, `praefix` | `SECRET`, `LONG_STRING`, `SUSPECT_MARKER`, `secret_suspected()`; `stop_prefix`, `prefix` |
 | locals of the setup: `gebuendelt`, `gefunden`, `alle`, `installationen`, `anzahl`, `woerter`, `skripte`, `folgt`, `unter`, `liste`, `optionen`, `roh`, `modus`, `stempel`, `weg`, `lage`, `hatte_hooks`, `beruehrt`, `ueberzaehlig`, `leer`, `settings_neu`, `link_neu`, `ziel_link`, `stelle`, `neue`, `ueberstimmt` | `bundled`, `found`, `all_entries`, `installations`, `count`, `words`, `scripts`, `follows`, `sub`, `items`, `options`, `raw`, `mode`, `stamp`, `gone`, `state`, `had_hooks`, `touched`, `surplus`, `empty`, `settings_new`, `link_new`, `target_link`, `position`, `new_line`, `overridden` |
 
 ### `tools/models.py`
@@ -752,6 +779,9 @@ except these locals:
 | menu Tempo (since v0.28.0): `Kennung.tempoWerte`, `tempoBereich`; in `Menue` `tempo`, `tempoUngueltig`, `tempoBekannt`, `lesung`, `tempoMenue`, `tempoMenueFuellen()`, `gleich()`, `standardTempo`, `einstellungenLesen()`, `eingestellt(_:gewaehlt:bisher:)` returning `(gilt, wirkt)`, `tempoWaehlen()`, computed `probeTempo` | `Identity.tempoValues`, `tempoArea`; in `MenuBar` `tempo`, `tempoInvalid`, `tempoKnown`, `reading`, `tempoMenu`, `tempoMenuFill()`, `equal()`, `defaultTempo`, `settingsRead()`, `applied(_:chosen:previous:)` returning `(effective, takesEffect)`, `tempoChoose()`, computed `sampleTempo` |
 | locals of the menu Tempo: `tempi`, `geltend`, `getroffen`, `wert`, `standard`, `trifft`, `an`, `zeilen`, `bereich`, `stufe`, `gewaehlt`, `start` | `tempos`, `effective`, `matched`, `value`, `isDefault` (`default` is a keyword in Swift), `matches`, `checked`, `lines`, `area`, `level`, `chosen`, `start` |
 | `Texte.tempo`, `tempoEintrag(_:standard:)`, `tempoVonHand()`, `tempoUngueltig()`, `dieStimme`, `dasTempo`, `ueberstimmtText(_ was:, _ quellen:)`, `ueberstimmtEntferntText()`; local `zahl` | `Texts.tempo`, `tempoEntry(_:isDefault:)`, `tempoByHand()`, `tempoInvalid()`, `theVoice`, `theTempo`, `overriddenText(_ what:, _ sources:)`, `overriddenRemovedText()`; `number` |
+| menu "Mute for" (since v0.35.0): `Kennung.stummMinuten`, `stummEinheit`, `symbolStummFuer`; `Texte.stummBis(_:)`, `stummFuer`, `stummDauer(_:)`, `stummKernZuAlt`; in `Menue` `stummFuerMenue`, `stummFuer(_:)`; locals `minuten`, `lauf`, `bis`, `format`, `uhr` | `Identity.muteMinutes`, `muteUnit`, `symbolMuteFor`; `Texts.muteUntil(_:)`, `muteFor`, `muteDuration(_:)`, `muteCoreTooOld`; in `MenuBar` `muteForMenu`, `muteFor(_:)`; `minutes`, `run`, `until`, `format`, `clock` |
+| mute with a deadline in `Zustand` (since v0.34.0): `stummBis`, `fristTimer`, `stummLesen(jetzt:)`, `fristStellen(_:)`; locals `neuBis`, `zeilen`, `sekunden`, `bis`, `jetzt`, `timer`, `text` | `ServiceState.muteUntil`, `deadlineTimer`, `muteRead(now:)`, `deadlineSet(_:)`; `newUntil`, `lines`, `seconds`, `until`, `now`, `timer`, `text` |
+| app icon (since v0.31.0): `icon.sh` `APP_ORDNER`, `fehler()`, `ARBEIT`, `SATZ`, `groesse`, `doppelt`; `icon.svg` gradients `grund`, `zinn` | `APP_DIR`, `error()`, `WORK`, `ICONSET`, `size`, `double`; `ground`, `tin` |
 | menu History and new structure (since v0.30.0): `Kennung.verlaufImMenue`, `symbolStatus`, `symbolStumm`, `symbolStopp`, `symbolNochmal`, `symbolVerlauf`, `symbolStimme`, `symbolTempo`, `symbolProbe`, `symbolGespraechsmodus`, `symbolEinrichten`, `symbolPruefen`, `symbolEntfernen`, `symbolDienstBeenden`, `symbolAnmeldung`, `symbolProtokoll`, `symbolUeber`, `symbolUpdates`, `symbolBeenden` | `Identity.historyInMenu`, `symbolStatus`, `symbolMute`, `symbolStop`, `symbolReplay`, `symbolHistory`, `symbolVoice`, `symbolTempo`, `symbolSample`, `symbolConversationMode`, `symbolSetUp`, `symbolCheck`, `symbolRemove`, `symbolQuitService`, `symbolLogin`, `symbolLog`, `symbolAbout`, `symbolUpdates`, `symbolQuit` |
 | `Texte.verlauf`, `verlaufLaedt`, `verlaufLeer`, `verlaufNichtLesbar`, `verlaufOhneAntwort`, `verlaufAbstand`, `nichtGespielt`, `verlaufEintrag(wann:projekt:anfang:still:)`, `verlaufWeitere()`, `verlaufLoeschen`, `verlaufLoeschenTitel`, `verlaufLoeschenText`, `loeschen`, `tempoZahl()`, `mitWert()`, `ungueltig`, `dienstStand()` | `Texts.history`, `historyLoading`, `historyEmpty`, `historyUnreadable`, `historyNoReply`, `historyGap`, `notPlayed`, `historyEntry(when:project:preview:silent:)`, `historyMore()`, `historyDelete`, `historyDeleteTitle`, `historyDeleteText`, `delete`, `tempoNumber()`, `withValue()`, `invalid`, `serviceStatus()` |
 | in `Menue`: `kernStand`, `stimmenEintrag`, `tempoEintrag`, `dienstBeendenEintrag`, `protokollEintrag`, `verlaufMenue`, `verlauf`, `verlaufWeitere`, `verlaufFehler`, `verlaufLiest`, `untermenue()`, `symbol()`, `verlaufLesen()`, `verlaufSchluessel()`, `verlaufTitel()`, `verlaufFuellen()`, `verlaufSpielen()`, `verlaufLoeschen()`, `werteInTitel()`; locals `wahltaste`, `neu`, `fehler`, `weitere`, `geaendert`, `liste`, `schrift`, `fett`, `kursiv`, `teil()`, `grau()`, `tipp`, `wann`, `projekt`, `anfang`, `still`, `kennung`, `wert`, `zahl` | `coreState`, `voicesEntry`, `tempoEntry`, `quitServiceEntry`, `logEntry`, `historyMenu`, `history`, `historyMore`, `historyError`, `historyReading`, `submenu()`, `symbol()`, `historyRead()`, `historyKey()`, `historyTitle()`, `historyFill()`, `historyPlay()`, `historyDelete()`, `valuesInTitle()`; `option`, `new`, `error`, `more`, `changed`, `entries`, `font`, `bold`, `italic`, `part()` (font parameter `partFont`), `gray()`, `tip`, `when`, `project`, `preview`, `silent`, `id`, `value`, `number` |
@@ -940,6 +970,14 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_im_klon_kein_neustart_wegen_des_kerns` | `test_in_the_clone_no_restart_because_of_the_core` |
 | `test_im_bundle_neustart_erst_nach_ruhe` | `test_in_the_bundle_restart_only_after_rest` |
 | class `FremderVerlauf` (since v0.30.0): `_eintraege()`, `test_auftrag_eines_anderen_geraets`, `test_nur_ueber_ssh_mit_quelle_und_nicht_vom_eigenen_hook`, `test_fehlendes_hook_skript_kostet_nur_den_eintrag`, `test_liefern_schreibt_vor_dem_ton`; `self.ordner`, `self.module`, temp prefix `fremd`, locals `umgebung`, `eintrag`, `empfangen` | `ForeignHistory`: `_entries()`, `test_job_of_another_device`, `test_only_over_ssh_with_source_and_not_from_own_hook`, `test_missing_hook_script_costs_only_the_entry`, `test_deliver_writes_before_the_audio`; `self.dir`, `self.modules`, `foreign`, `environment`, `entry`, `receive` |
+| in `FremderVerlauf` (since v0.31.0): `test_wiederholung_aus_dem_verlauf_kein_neuer_eintrag`; local `hook` | `test_replay_from_the_history_no_new_entry`; `hook` |
+| in `Stummschalter` (since v0.34.0): `test_frist_in_der_zweiten_zeile`; locals `inhalt`, `stumm`, value `bald` | `test_deadline_in_the_second_line`; `content`, `muted`, `soon` |
+| class `PufferPlayer` (since v0.33.0): `startet_sofort`, `anspielen()`, `zu_ende()`; helper `_warten_bis(bedingung, frist)`, local `ende` | `BufferPlayer`: `starts_at_once`, `play_some()`, `finish()`; `_wait_until(condition, deadline)`, `end` |
+| class `Vorrang` (since v0.33.0): `S1`, `S2`, `S3`, `_auftrag(quelle, text, **weitere)`, `_reihe()`, `_ausgeben(auftrag, player, beim_rechnen)`, `_ohne_anhalten()`; `self.dienst`, `self.ordner`, temp prefix `vorrang`, file `unbenutzt.sock` | `Priority`: `S1`, `S2`, `S3` (English sentences), `_job(source, text, **extra)`, `_order()`, `_output(job, player, while_computing)`, `_without_pause()`; `self.service`, `self.dir`, `priority`, `unused.sock` |
+| `test_vorrang_zieht_die_wartenden_seiner_quelle_mit`, `test_fortsetzung_vor_neueren_auftraegen_ihrer_quelle`, `test_vorrang_ohne_quelle_zieht_nichts_mit`, `test_stopp_je_quelle_trifft_eine_wartende_fortsetzung`, `test_verworfene_fortsetzung_meldet_abgebrochen_im_gemeinsamen_ergebnis`, `test_protokoll_nimmt_vorrang_nur_als_wahrheitswert`, `test_ansage_vor_dem_ersten_satz_der_fortsetzung` | `test_priority_takes_the_queued_ones_of_its_source_along`, `test_continuation_before_newer_jobs_of_its_source`, `test_priority_without_source_takes_nothing_along`, `test_stop_per_source_hits_a_queued_continuation`, `test_dropped_continuation_reports_aborted_in_the_shared_result`, `test_protocol_takes_priority_only_as_a_boolean`, `test_announcement_before_the_first_sentence_of_the_continuation` |
+| `test_im_ablaufen_geht_der_nicht_begonnene_rest_zurueck`, `test_vor_dem_naechsten_satz_auf_langsamem_geraet`, `test_fortsetzung_spielt_den_zurueckgenommenen_ton_ohne_neu_zu_rechnen`, `test_kein_anhalten_fuer_vorrang_derselben_quelle`, `test_kein_anhalten_fuer_einen_gestoppten_vorrang`, `test_kein_anhalten_einer_laufenden_ansage`, `test_sprecher_setzt_fertig_erst_nach_der_fortsetzung` | `test_while_draining_the_unstarted_rest_goes_back`, `test_before_the_next_sentence_on_a_slow_device`, `test_continuation_plays_the_audio_taken_back_without_computing_anew`, `test_no_pause_for_priority_of_the_same_source`, `test_no_pause_for_a_stopped_priority`, `test_no_pause_of_a_running_announcement`, `test_speaker_sets_done_only_after_the_continuation` |
+| locals of the priority tests: `aufrufe`, `rechnen()`, `faden`, `ton`, `gerechnet`, `modul(name, **inhalt)`, `stille`, `attrappen` (module `atem`), `gesprochen`, `sprechen()` | `calls`, `compute()`, `worker`, `sound`, `computed`, `module(name, **content)`, `silence`, `fakes` (module `breath`), `spoken`, `speak()` |
+| class `VorrangMitEchtemPlayer` (since v0.33.0): `_fall(gespielt)`, inner `OhneGeraet`, `test_angespielter_satz_bleibt_ein_unberuehrter_geht_zurueck`; locals `saetze`, `eingereiht`, `satz`, `ende`, `ton`; sentences `eins`, `zwei`, `drei`; subtests `angespielt`, `ganz gespielt, der nächste unberührt` | `PriorityWithRealPlayer`: `_case(played)`, `NoDevice`, `test_started_sentence_stays_an_untouched_one_goes_back`; `sentences`, `enqueued`, `sentence`, `end`, `sound`; `one`, `two`, `three`; `started`, `played entirely, the next one untouched` |
 
 ### `tests/test_claude_code.py`
 
@@ -1154,6 +1192,21 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_stop_mit_marke_legt_einen_eintrag_an`, `test_feste_saetze_kommen_nicht_in_den_verlauf`, `test_stumm_vermerkt_die_stille_antwort`, `test_verlauf_ohne_ordner_ist_leer`, `test_nicht_lesbarer_verlauf_ist_ein_fehler`, `test_liste_neueste_zuerst_mit_anzahl_und_kurzem_anfang`, `test_falscher_aufruf_endet_mit_2`, `test_loeschen` | `test_stop_with_marker_creates_an_entry`, `test_fixed_sentences_do_not_go_into_the_history`, `test_mute_notes_the_silent_answer`, `test_history_without_directory_is_empty`, `test_unreadable_history_is_an_error`, `test_list_newest_first_with_count_and_short_preview`, `test_wrong_call_ends_with_2`, `test_delete` |
 | `test_alte_eintraege_raeumt_das_naechste_schreiben_weg`, `test_hoechstzahl`, `test_nochmal_vertont_einen_eintrag_neu`, `test_nochmal_ohne_passenden_eintrag`, `test_nochmal_bei_stummem_geraet`, `test_hook_sagt_dem_dienst_dass_er_selbst_merkt`, `test_nochmal_liest_die_einstellungsdatei` | `test_old_entries_are_cleared_by_the_next_write`, `test_maximum`, `test_replay_renders_an_entry_anew`, `test_replay_without_matching_entry`, `test_replay_on_a_muted_device`, `test_hook_tells_the_service_that_it_notes_itself`, `test_replay_reads_the_settings_file` |
 | locals of the history tests: `pfad`, `argumente`, `eingabe`, `eintrag`, `datei`, `transkript`, `hinweis`, `frage`, `jetzt`, `lang`, `liste`, `neu`, `mitte`, `alt`, `teil`, `kennungen`, `konfig`, `verlauf` | `path`, `arguments`, `payload`, `entry`, `file`, `transcript`, `notice`, `question`, `now`, `long`, `listing`, `new`, `middle`, `old`, `part`, `ids`, `config`, `history` |
+| speech marker (since v0.33.0): `ZAUN3`, `MARKEN_FAELLE` (case names translated word by word, `voicemill` becomes `stimmwerk`), `Marke.test_faelle`, `test_marken_in_sprechen_md_sind_beispiele`; locals `antwort`, `gesprochen`, `erkannt`, `block`, subtest `fall` | `FENCE3`, `MARKER_CASES`, `Marker.test_cases`, `test_markers_in_speak_md_are_examples`; `reply`, `spoken`, `recognized`, `block`, `case` |
+| class `Zugangsdaten` (since v0.32.0): `test_treffer`, `test_deutsche_saetze_gehen_durch` | `Credentials`: `test_hits`, `test_ordinary_sentences_pass` (English sentences that check the same) |
+| class `Abbruch` (since v0.33.0): `_satz(fehler, text)`, `test_limit_mit_uhrzeit`, `test_limit_ohne_uhrzeit_und_andere_fehler`; locals `erwartet`, `limit` | `Abort`: `_sentence(error, text)`, `test_limit_with_time`, `test_limit_without_time_and_other_errors`; `expected`, `limit` |
+| in `Vorgaben` (since v0.35.0): `test_stumm_dauern_der_app`; locals `einheit`, `minuten` | `test_mute_durations_of_the_app`; `unit`, `minutes` |
+| constant `FARBE` (since v0.32.0, question `Welche Farbe?`, options `Rot (Empfohlen)`, `Blau`) | `COLOR` (`Which color?`, `Red (Recommended)`, `Blue`) |
+| in `Hook` (since v0.32.0 and v0.33.0): `test_vorrang_nur_mit_festem_satz`, `test_kein_vorrang_im_weg_ueber_liefern`, `_warten(ereignis, werkzeug, werte, *eintraege, aufruf_da)`, `test_marke_noch_nicht_im_transkript_klingt_mit_der_notification`, `test_frage_wartet_auf_den_aufruf_im_transkript`, `test_frage_mit_nummerierten_optionen`, `test_frage_mehrfachauswahl_und_weitere_fragen`, `test_frage_ohne_lesbare_optionen_nennt_das_fenster`, `test_frage_zu_lang_oder_kaputt_spricht_festen_satz`, `test_frage_mit_zugangsdaten_spricht_festen_satz`, `test_plan_freigeben`, `test_frage_bei_anderem_werkzeug_stumm`, `test_frage_ohne_gespraechsmodus_stumm`, `test_frage_spricht_zuerst_die_offene_marke` | `test_priority_only_with_a_fixed_sentence`, `test_no_priority_on_the_way_over_deliver`, `_wait(event, tool, values, *entries, call_there)`, `test_marker_not_yet_in_the_transcript_sounds_with_the_notification`, `test_question_waits_for_the_call_in_the_transcript`, `test_question_with_numbered_options`, `test_question_multi_select_and_more_questions`, `test_question_without_readable_options_names_the_window`, `test_question_too_long_or_broken_speaks_a_fixed_sentence`, `test_question_with_credentials_speaks_a_fixed_sentence`, `test_plan_approve`, `test_question_for_another_tool_silent`, `test_question_without_conversation_mode_silent`, `test_question_speaks_the_open_marker_first` |
+| `test_nach_der_frage_schweigen_freigabe_und_notification`, `test_neue_eingabe_hebt_die_ansage_auf`, `test_alte_ansage_haelt_notification_nicht_auf`, `test_freigabe_mit_beschreibung_ohne_befehl`, `test_freigabe_je_werkzeug`, `test_freigabe_beschreibung_mit_zugangsdaten_bleibt_weg`, `test_freigabe_ohne_gespraechsmodus_stumm`, `test_marke_mit_zugangsdaten_wird_verworfen`, `test_offene_marke_mit_zugangsdaten_bleibt_still` | `test_after_the_question_approval_and_notification_stay_silent`, `test_new_input_lifts_the_announcement`, `test_old_announcement_does_not_hold_up_notification`, `test_approval_with_description_without_command`, `test_approval_per_tool`, `test_approval_description_with_credentials_stays_out`, `test_approval_without_conversation_mode_silent`, `test_marker_with_credentials_is_dropped`, `test_open_marker_with_credentials_stays_silent` |
+| `test_marke_nur_als_beispiel_spricht_den_ersatzsatz_mit_eigener_zeile`, `_abbruch(sitzung, fehler, text, transcript)`, `test_abbruch_spricht_den_satz_nie_den_fehlertext`, `test_abbruch_ohne_gespraechsmodus_still_mit_zeile`, `test_abbruch_spricht_zuerst_eine_offene_marke`, `test_abbruch_einmal_je_konto_oder_sitzung` | `test_marker_only_as_an_example_speaks_the_fallback_with_its_own_line`, `_abort(session, error, text, transcript)`, `test_abort_speaks_the_sentence_never_the_error_text`, `test_abort_without_conversation_mode_silent_with_a_line`, `test_abort_speaks_an_open_marker_first`, `test_abort_once_per_account_or_session` |
+| locals of the new `Hook` tests: `starten`, `gerufen`, `werkzeug`, `werte`, `satz`, `beginn`, `marke`, `argument`, `limit`, `sitzung` | `start`, `called`, `tool`, `values`, `sentence`, `begin`, `marker`, `argument`, `limit`, `session` |
+| in `SperreAmPlayer` (since v0.34.0): `test_abgelaufene_frist_spielt_und_raeumt_auf`, `test_laufende_oder_kaputte_frist_bleibt_stumm`, `test_fern_stumm_lesen_nennt_beginn_und_frist`; locals `stumm`, `inhalt`, `still` | `test_expired_deadline_plays_and_clears_away`, `test_running_or_broken_deadline_stays_muted`, `test_remote_mute_read_names_start_and_deadline`; `mute`, `content`, `silent` |
+| in `Stummschalter` (since v0.34.0 and v0.35.0): `_zeilen(ort)`, `_taste_lauf(*dauer)`, `_taste(*dauer)`, `test_taste_mit_dauer_schaltet_immer_stumm`, `test_taste_mit_unverstandener_dauer_schaltet_nichts`, `test_frist_auf_allen_geraeten`, `test_unverstandene_dauer_schaltet_trotzdem`, `test_standarddauer_nur_aus_der_einstellungsdatei`, `test_abgelaufene_frist_gilt_als_laut`; locals `vorher`, `conf`, `beginn`, `frist`, `satz`; values `bitte`, `bald` | `_lines(place)`, `_key_run(*duration)`, `_key(*duration)`, `test_key_with_duration_always_mutes`, `test_key_with_duration_not_understood_switches_nothing`, `test_deadline_on_all_devices`, `test_duration_not_understood_mutes_anyway`, `test_default_duration_only_from_the_settings_file`, `test_expired_deadline_counts_as_unmuted`; `previous`, `conf`, `start`, `deadline`, `sentence`; `please`, `soon` |
+| class `Dauer` (since v0.34.0): `_bis(text, jetzt)`, `test_dauern`, `test_uhrzeiten`, `test_unverstaendlich_zu_kurz_oder_zu_lang`, `test_morgen_ueber_die_zeitumstellung`, `test_bis_text_mit_datum`, `test_eingabe`, `test_dauer_fuer_die_einstellung`; `self.jetzt`, locals `alt`, `zurueck()`, `rest` | `Duration`: `_until(text, now)`, `test_durations`, `test_times_of_day`, `test_not_understood_too_short_or_too_long`, `test_tomorrow_over_the_clock_change`, `test_until_text_with_date`, `test_input`, `test_duration_for_the_setting`; `self.now`, `old`, `restore()`, `rest` (durations and times in the English words of the parser, see the glossary of `claude_speak.py`) |
+| class `StummLesen` (since v0.34.0): `test_ohne_datei_laut`, `test_ohne_frist_oder_kaputt_stumm`, `test_abgelaufen_laut_und_aufgeraeumt`, `test_neues_stumm_beim_aufraeumen_kommt_zurueck`; `self.stumm`, temp prefix `stummlesen` | `MuteRead`: `test_without_file_unmuted`, `test_without_deadline_or_broken_muted`, `test_expired_unmuted_and_cleared_away`, `test_new_mute_while_clearing_away_comes_back`; `self.mute`, `muteread` |
+| in `Pruefen` (since v0.34.0): `test_stumm_mit_frist`, `test_stumm_dauer_aus_der_datei_und_anderswo`; ssh fake target `abgelaufen`, local `praefix` | `test_mute_with_deadline`, `test_mute_duration_from_the_file_and_elsewhere`; `expired`, `prefix` |
+| in `Einrichtung` (since v0.33.0 and v0.34.0): `test_stopfailure_bekommt_das_praefix_des_stop_hooks_und_fremdes_bleibt`, `test_einstellen_prueft_die_stumm_dauer`; locals `abbruch`, `frage`, `freigabe`, `schutz`, `aufruf`, `gruppen` | `test_stopfailure_gets_the_prefix_of_the_stop_hook_and_foreign_stays`, `test_set_checks_the_mute_duration`; `abort`, `question`, `approval`, `guard`, `call`, `groups` |
 
 ### Word list for local names and helpers
 
@@ -1271,7 +1324,7 @@ word; where a German word has two meanings, both are listed with their context.
 
 ## Rewritten, not translated
 
-Places in Stimmwerk `v0.30.0` that depend on German and get English replacements instead of a
+Places in Stimmwerk `v0.35.0` that depend on German and get English replacements instead of a
 translation. Line numbers refer to the upstream file at the tag.
 
 | Upstream place | What it does | English replacement |
@@ -1312,47 +1365,53 @@ translation. Line numbers refer to the upstream file at the tag.
 | `hoerfassung.py:123` `ordinal(n, ending)` | ordinal with a case ending | `ordinal(n, written)`: the word from `_ORD`, else the written form unchanged |
 | `hoerfassung.py:754-774` `_drop_english_quotes()` | besides dropping quotes it capitalizes every sentence start | the capitalization stays as `_sentence_case()`; the dropping is gone |
 | `werkzeuge/qwen.py:190` | `lang_code="german"` | `lang_code="english"` |
-| `werkzeuge/sprechdienst.py:367` sentence split | no split after `digit.` (German ordinals: `am 26. November`) | no split after common English abbreviations (`Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `No.`, `vs.`, `e.g.`, `i.e.`); English ordinals have no period |
-| `integrationen/claude-code/claude_sprechen.py:158-173` | headings and preambles quoted from `sprechen.md` | the English headings of `speak.md` |
-| `claude_sprechen.py:182-198` `HINWEISE`, `RUECKFRAGE`, `ERSATZ` | spoken notices | `Claude is waiting for your approval.`, `Claude is waiting for your input.`, `Claude has a question for you.`, `Done, the answer is in the text.` |
-| `claude_sprechen.py:205-207` `MARKE` | reads `sprechen` and, since v0.19.1, `speak`, the marker of voicemill | mirrored: reads `speak` and `sprechen`, the marker of Stimmwerk; the comment says the measurement (20 of 52) was taken in the opposite direction |
-| `claude_sprechen.py:229` `STOPPWORTE` | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
-| `claude_sprechen.py:654` `ansage()` | `Aus <Projekt>.` | `From <Project>.` |
-| `claude_sprechen.py:1618-1624`, `:3278` | replies of the mute switch and stop word | English sentences |
-| `claude_sprechen.py:2417` | `Hinweis`/`Hinweise` plural | `notice`/`notices` |
-| `claude_sprechen.py:258`, `:321`, `:2401`, `:2952` | `Stimmwerk.app` in the app path and the player messages; `Stimmwerk läuft aus …` | `voicemill.app`; `voicemill runs from …, first drag the app into the Applications folder` |
-| `claude_sprechen.py:2688` `pruefwert()` | salt bytes `b"leer"`, `b"datei\0"` | `b"empty"`, `b"file\0"`; the check value is only compared within one installation |
-| `claude_sprechen.py:1557` `_seit()` | mute time as `%d.%m. %H:%M` (German date order, no year) | `%Y-%m-%d %H:%M` (ISO, unambiguous in English) |
-| `claude_sprechen.py:2439-2442` `PORT_SKRIPT`, `:2295-2298` | path of the hook script of voicemill; `auch voicemill ist eingetragen …` | mirrored: `ORIGINAL_SCRIPT` with the path of the hook script of Stimmwerk; `Stimmwerk is registered too …`; the test asserts the mirrored sentence and a path of Stimmwerk |
-| `claude_sprechen.py:2792` comment `vor v0.21.0` | version in which the guard came | `before v0.3.0`, the voicemill release that ported it |
-| `integrationen/claude-code/sprechen.md:63-126` | rules for spoken German (`Du-Ansprache`, numbers as spoken German, `Täg`) | rules for spoken English; the rule "write by ear where the voice reads German" is dropped |
+| `werkzeuge/sprechdienst.py:405` sentence split | no split after `digit.` (German ordinals: `am 26. November`) | no split after common English abbreviations (`Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `No.`, `vs.`, `e.g.`, `i.e.`); English ordinals have no period |
+| `integrationen/claude-code/claude_sprechen.py:190-205` | headings and preambles quoted from `sprechen.md` | the English headings of `speak.md` |
+| `claude_sprechen.py:232-324` `HINWEISE`, `RUECKFRAGE`, `ERSATZ` | spoken notices | `Claude is waiting for your approval.`, `Claude is waiting for your input.`, `Claude has a question for you.`, `Done, the answer is in the text.` |
+| `claude_sprechen.py:335-336` `MARKE` | reads `sprechen` and, since v0.19.1, `speak`, the marker of voicemill | mirrored: reads `speak` and `sprechen`, the marker of Stimmwerk; the comment says the measurement (20 of 52) was taken in the opposite direction |
+| `claude_sprechen.py:363` `STOPPWORTE` | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
+| `claude_sprechen.py:946` `ansage()` | `Aus <Projekt>.` | `From <Project>.` |
+| `claude_sprechen.py:1995-2001`, `:4028` | replies of the mute switch and stop word | English sentences |
+| `claude_sprechen.py:3135` | `Hinweis`/`Hinweise` plural | `notice`/`notices` |
+| `claude_sprechen.py:392`, `:457`, `:3109`, `:3681` | `Stimmwerk.app` in the app path and the player messages; `Stimmwerk läuft aus …` | `voicemill.app`; `voicemill runs from …, first drag the app into the Applications folder` |
+| `claude_sprechen.py:3411` `pruefwert()` | salt bytes `b"leer"`, `b"datei\0"` | `b"empty"`, `b"file\0"`; the check value is only compared within one installation |
+| `claude_sprechen.py:1897` `_seit()` | mute time as `%d.%m. %H:%M` (German date order, no year) | `%Y-%m-%d %H:%M` (ISO, unambiguous in English) |
+| `claude_sprechen.py:3162-3165` `PORT_SKRIPT`, `:2990-2993` | path of the hook script of voicemill; `auch voicemill ist eingetragen …` | mirrored: `ORIGINAL_SCRIPT` with the path of the hook script of Stimmwerk; `Stimmwerk is registered too …`; the test asserts the mirrored sentence and a path of Stimmwerk |
+| `claude_sprechen.py:3519` comment `vor v0.21.0` | version in which the guard came | `before v0.3.0`, the voicemill release that ported it |
+| `integrationen/claude-code/sprechen.md:61-129` | rules for spoken German (`Du-Ansprache`, numbers as spoken German, `Täg`) | rules for spoken English; the rule "write by ear where the voice reads German" is dropped |
 | `stimmen/*.txt` | German reference texts | English reference texts (Phase 4) |
 | `tests/beispiel_pdf.py` | German sample script | English sample script with the English cases |
 | `tests/erwartet/*.txt` | expected German output | regenerated from the English sample |
 | tests asserting German strings (`test_claude_code.py`, `test_sprechdienst.py`) | `Aus Notizen.`, `Fertig, …`, stop words, `Gesprächsmodus: stumm hier …`, check output, markers before a question (`Version null Komma fünfzehn ist draußen.`), messages of `datei` (`Kein Rechner zum Rechnen`, `Kein Ton von`, since v0.24.0), messages of `einrichten.sh` in `test_linux.py` | English strings from the replacements above (`Version zero point fifteen is out.`, `No computer to compute`, `No sound from`), the English messages of `setup.sh` |
 | all scripts and docs | German messages, help texts, comments | English |
-| `app/Quellen/Stimmwerk/Texte.swift:7-163` | menu, messages and setup window, sample sentence | English texts of the same length and tone; sample sentence `This is how voicemill sounds when Claude answers.`; `Lokale deutsche Sprachausgabe` becomes `Local English speech output`, `/sprechen` becomes `/speak`, `vorlesen.sh` becomes `narrate.sh` |
+| `app/Quellen/Stimmwerk/Texte.swift:7-183` | menu, messages and setup window, sample sentence | English texts of the same length and tone; sample sentence `This is how voicemill sounds when Claude answers.`; `Lokale deutsche Sprachausgabe` becomes `Local English speech output`, `/sprechen` becomes `/speak`, `vorlesen.sh` becomes `narrate.sh` |
 | `app/Quellen/Stimmwerk/Kern.swift:49` | `LANG` default `de_DE.UTF-8` | `en_US.UTF-8` |
 | `app/Quellen/Stimmwerk/Einrichtung.swift:118`, `:139` | conflict recognized by `andere Installation` (text of `eintragen`); `Command /sprechen` | `other installation` (text of `register`); `Command /speak` |
-| `app/Quellen/Stimmwerk/Menue.swift:483` | levels shown as `FEHLER: `, `Hinweis: ` | `ERROR: `, `Notice: ` as in `check` |
+| `app/Quellen/Stimmwerk/Menue.swift:507` | levels shown as `FEHLER: `, `Hinweis: ` | `ERROR: `, `Notice: ` as in `check` |
 | `tests/test_zeiten.py:25-39`, `:60-70` | sample texts `Eins.`, `Zwei.`, `Erster Satz. Zweiter Satz.`, `Dritter Satz.` | `One.`, `Two.`, `First sentence. Second sentence.`, `Third sentence.` |
 | `app/Info.plist:6` | `CFBundleDevelopmentRegion` `de` | `en` |
 | `app/signieren.sh:9` | version example `0.19.1-dirty` instead of `0.20.0` | `0.2.0-dirty` instead of `0.3.0` |
 | `werkzeuge/modelle.py` messages | `Keine Verbindung zu Hugging Face …`, `Zu wenig Platz …`, `… wird schon geladen.` | `No connection to Hugging Face …`, `Too little space …`, `… is already being loaded.`; the tests assert the English sentences |
-| `app/Quellen/Stimmwerk/Texte.swift:48-54` `tempoZahl()`, `tempoEintrag()` | tempo with a decimal comma (`1,10 (Standard)`, since v0.30.0 also in the title `Tempo: 1,00`) | decimal point (`1.10 (default)`, `Tempo: 1.00`); `Identity.tempoValues` keeps the values as `set` writes them, as upstream |
-| `app/Quellen/Stimmwerk/Menue.swift:392` comment `Ein Kern vor v0.28.0` | version that brought `gilt` | `A core before v0.6.0`, the voicemill release that ports it |
-| `tests/test_claude_code.py:153` | README line starts with `- \`<name>\`: „` (German opening quote) | `- \`<name>\`: "` as in the English README |
+| `app/Quellen/Stimmwerk/Texte.swift:66-72` `tempoZahl()`, `tempoEintrag()` | tempo with a decimal comma (`1,10 (Standard)`, since v0.30.0 also in the title `Tempo: 1,00`) | decimal point (`1.10 (default)`, `Tempo: 1.00`); `Identity.tempoValues` keeps the values as `set` writes them, as upstream |
+| `app/Quellen/Stimmwerk/Menue.swift:403` comment `Ein Kern vor v0.28.0` | version that brought `gilt` | `A core before v0.6.0`, the voicemill release that ports it |
+| `tests/test_claude_code.py:294` | README line starts with `- \`<name>\`: „` (German opening quote) | `- \`<name>\`: "` as in the English README |
 | `tests/test_atem.py:134-149` | error messages matched by `Länge`, `zusammenhängend`, `hinaus`, `Schlüssel` | `length`, `contiguous`, `beyond`, `keys`, words of the English messages in `breath.py` |
 | `tests/atem_referenz.py:86` comment `atem.py in v0.26.0` | last version with the PyTorch rebuild | `breath.py in v0.5.0`, the last voicemill release with it |
-| `claude_sprechen.py:1773` `_wann()` | history time as `%d.%m. %H:%M` when not from today | `%m/%d %H:%M` (American order, no month names, so independent of the locale); `test_list_newest_first_with_count_and_short_preview` asserts it |
-| `claude_sprechen.py:1824`, `:1840`, `:1845` | `Einträge gelöscht.`, `Der Verlauf ist leer.`, `(nicht gespielt)` | `entries deleted.`, `The history is empty.`, `(not played)`; the tests and `Texts.notPlayed` match them |
+| `claude_sprechen.py:2175` `_wann()` | history time as `%d.%m. %H:%M` when not from today | `%m/%d %H:%M` (American order, no month names, so independent of the locale); `test_list_newest_first_with_count_and_short_preview` asserts it |
+| `claude_sprechen.py:2226`, `:2242`, `:2247` | `Einträge gelöscht.`, `Der Verlauf ist leer.`, `(nicht gespielt)` | `entries deleted.`, `The history is empty.`, `(not played)`; the tests and `Texts.notPlayed` match them |
 | `claude_sprechen.py` `STILL_STUMM`, `STILL_KEIN_GERAET`, `VERLAUF_QUELLE` | values `stumm`, `kein-geraet`, `verlauf` in the history files | `muted`, `no-device`, `history` |
-| `werkzeuge/sprechdienst.py:177` `ANSAGE_PROJEKT` | project from the announcement `Aus <Projekt>.` | `From (.+?)\.?`, the announcement of `claude_speak.py` |
+| `werkzeuge/sprechdienst.py:196` `ANSAGE_PROJEKT` | project from the announcement `Aus <Projekt>.` | `From (.+?)\.?`, the announcement of `claude_speak.py` |
 | `werkzeuge/qwen_gguf.py:78` `SPRACHE` | `"german"` for `clone()` | `"english"` |
 | `qwen_gguf.py:90-94` `PROBE_SAETZE` | three German sentences of the conversation mode for the probe | three English sentences of the same kind and length |
-| `qwen_gguf.py:99`, `:336-343` `FERNBETRIEB`, `einordnen()` | German ratings of the measured factor | English sentences; `test_rate` asserts `fluently`, `pauses`, `Not recommended` |
+| `qwen_gguf.py:99`, `:340-347` `FERNBETRIEB`, `einordnen()` | German ratings of the measured factor | English sentences; `test_rate` asserts `fluently`, `pauses`, `Not recommended` |
 | `werkzeuge/qwen3_tts_gguf/` | comments, docstrings, messages and identifiers that Stimmwerk added in German to the adopted code (`DATEIEN`, `ELTERN_TAKT`, `STILLSTAND_FRIST`, `abbruch`, `Abgebrochen`, `_abbrechbar`, `schritte`, `eltern`, `dateien`, `namen`) | English (`FILES`, `PARENT_TICK`, `STALL_LIMIT`, `abort`, `Aborted`, `_abortable`, `steps`, `parent`, `files`, `names`); the Chinese comments of the original stay |
 | `tests/test_windows.py` | German strings (`Hallo Welt.`, `Größe.`, `flüssig`, `Fernbetrieb`, `modelle.py laden`) | `Hello world.`, `Café.` (still not ASCII), `fluently`, `remote mode`, `models.py load` |
+| `claude_sprechen.py:214-224` `STUMM_*` | words of the mute duration (`für`, `bis`, `morgen`, `uhr`, `eine`, `halbe stunde`, `minuten`, `stunden`) | `for`, `until`, `tomorrow`, `o'clock`, `an`, `half an hour`, `minutes`, `hours` plus `mins`, `hr`, `hrs`; `MUTE_ONE` stays a single word as upstream, so `an hour` counts and `a minute` does not; times stay on the 24-hour clock and a decimal comma (`1,5h`) is still accepted, as upstream; `compare_structure.py` reports the tuples of other length as one unit |
+| `claude_sprechen.py:1901` `_bis_text()`, `Texte.swift:21` `stummBis()` | end of the deadline with a date as `%d.%m.` (`dd.MM.`) | `%m/%d` (`MM/dd`), as `_when()` |
+| `claude_sprechen.py:1935`, `:2009` | messages of `stumm_schalten()` (`bis 17:30`, the duration not understood) and of `taste-stumm` | English sentences (`until 17:30`, `I did not understand the duration …`, `key-mute: "…" is not a duration`) |
+| `claude_sprechen.py:247-263`, `:2336`, `:2375` | announcements of a question and an approval (`Claude fragt:`, `Erstens` … `Viertens`, `empfohlen`, `Dazu kommt eine weitere Frage`, `Claude wartet auf deine Freigabe für einen Befehl`) | `Claude asks:`, `First` … `Fourth`, `recommended`, `There is one more question in the window.`, `Claude is waiting for your approval for a command`; `RECOMMENDED` mirrored: matches `(Recommended)` and `(Empfohlen)` |
+| `claude_sprechen.py:269-291`, `:2446-2470` `ABBRUCH_*`, `LIMIT_NAME`, `ZAHLWOERTER`, `ZEHNER`, `_zahlwort()`, `_limit_satz()` | fixed sentences of an abort; time of the limit as spoken German on the 24-hour clock (`dreiundzwanzig Uhr vierzig`, `ein Uhr`) | English sentences; the time stays on the 12-hour clock of the message (`eleven forty PM`, `one PM`, minutes below ten as `oh five`), English number words with a hyphen (`twenty-one`); `compare_structure.py` reports `_number_word` and `_limit_sentence` as different, not yet checked by listening |
+| `claude_sprechen.py:1864` comment `die App vor v0.34.0`, `Zustand.swift:88`, `app/README.md:99`, `integrationen/claude-code/README.md:347`, `:351` | version that brought the mute deadline | `v0.8.0`, the voicemill release that ports it |
 
 Language-neutral (ported by glossary only): `.github/workflows/*.yml`, `.gitignore`, `LICENSE`,
 `requirements.txt`, `ruff.toml`, `einrichten.sh`, `sprechen.sh`, `vorlesen.sh`,
@@ -1369,8 +1428,11 @@ reference values in `tests/erwartet/atem_referenz.json` (copied, keys translated
 v0.29.0 `werkzeuge/sperre.py`, `requirements-windows.txt`, the Windows code of `einrichten.sh`,
 `sprechen.sh`, `vorlesen.sh`, `werkzeuge/sprechdienst.py`, `werkzeuge/modelle.py` and
 `werkzeuge/qwen.py`, and the code of `werkzeuge/qwen3_tts_gguf/` (copied, then the German parts
-translated); since v0.30.0 the history of `claude_sprechen.py` and of the app; each except the
-places listed above.
+translated); since v0.30.0 the history of `claude_sprechen.py` and of the app; since v0.35.0 the
+priority of `werkzeuge/sprechdienst.py`, the mute deadline in the hook script, service and app,
+the marker rules (`marke_finden()`), the credential filter `GEHEIMNIS` (kept with its German
+keywords `passwort` and `kennwort`, which do no harm in English text) and `app/icon.*`; each
+except the places listed above.
 
 ## Deliberate differences
 
@@ -1404,6 +1466,7 @@ places listed above.
 | Model files on Windows (`qwen_gguf.MODEL`) | the Hugging Face repo of Stimmwerk, `fidpa/stimmwerk-qwen3-tts-1.7b-base-gguf`, in the same revision | the GGUF and ONNX files are converted from the base model and do not depend on the language; the Hugging Face cache is shared on purpose (see "Runtime names") |
 | Windows (Stimmwerk v0.29.0): speed and memory on the Intel Arc A310, the test on 2026-12-01, the note on the speech service and `narrate.sh` at the same time | taken over, marked as measured or tested on Stimmwerk with German text; README says that voicemill has not run on Windows yet | the code is the same, but voicemill was never run there |
 | Module `werkzeuge/sperre.py` | `tools/file_lock.py` with `try_lock()`, `release()` | `lock.py` would collide with locals named `lock`, `filelock.py` with the package of huggingface_hub; isort then puts `import file_lock` before `import numpy as np` in `speech_service.py`, which `compare_structure.py` reports as two units (`insert`/`delete` of an import) |
+| Measurements of Stimmwerk v0.32.0 to v0.35.0: order of the hooks PreToolUse, PermissionRequest and Notification, StopFailure against a rebuilt server, the marker rule on about 1,000 answers, the priority on the M4 Pro (4.4 to 4.6 s) and the M1 (11 s instead of about 60), the Codex test with 0.172.0 and 0.173.0, the end-to-end tests of the mute deadline | taken over, marked as measured or checked in Stimmwerk | the code is the same; the hooks of voicemill and its menu "Mute for" have not been measured on their own |
 | Adopted package `werkzeuge/qwen3_tts_gguf/` | copied from the tag, then the German comments, messages and identifiers translated; code, Chinese comments and line structure unchanged, except the docstrings of `__init__.py` (37 lines instead of 34) and `proxy.py` (304 instead of 305) | voicemill is English in the repo; the package stays close to the original so that a comparison with new versions stays easy |
 
 ## Voices
@@ -1448,3 +1511,4 @@ One line per run: date, Stimmwerk tag from and to, voicemill version.
 | 2026-11-30 | v0.22.1 | v0.25.0 | 0.5.0 |
 | 2026-11-30 | v0.25.0 | v0.28.0 | 0.6.0 |
 | 2026-12-02 | v0.28.0 | v0.30.0 | 0.7.0 |
+| 2026-12-02 | v0.30.0 | v0.35.0 | 0.8.0 |

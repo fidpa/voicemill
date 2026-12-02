@@ -8,7 +8,7 @@ an abort).
 
 Usage:
     .venv/bin/python tools/speech_service.py [-v VOICE] [-t TEMPO] [--louder DB] [--keep-breath]
-        [--wait | --deliver | --file] [--source ID [--announce TEXT]] [TEXT | -]
+        [--wait | --deliver | --file] [--source ID [--announce TEXT]] [--priority] [TEXT | -]
     .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]] | --status
     .venv/bin/python tools/speech_service.py --quit | --prestart
 
@@ -24,6 +24,17 @@ Design:
       spoken in order; --stop aborts the current output and drops the queue. With
       --source, jobs carry an ID of the caller, and --stop --source hits only that
       caller's jobs. --announce names the caller when another one spoke last.
+    - --priority (questions and approvals of the hook script) puts a job ahead of the queued
+      jobs of other sources and takes the queued jobs of its own source along (JobQueue).
+      If the service is playing an answer of another source itself right now, it pauses
+      after the sentence that is sounding (_pause): what has not started in the buffer of
+      the player yet it takes out there and lines it up with the uncomputed rest as a
+      continuation behind the priority job, with the finished audio. The service computes
+      faster than it speaks (M4 Pro 0.43 of the playing time, measured on Stimmwerk),
+      therefore the whole answer often lies in the buffer already; it checks before every
+      sentence and while draining (_drain). Accesses audio_buffer, buffer_lock and
+      drain_event of the AudioPlayer of mlx-audio 0.6.1; if they are missing, it pauses only
+      before the next sentence.
     - The text is split into sentences and produced sentence by sentence while the
       previous one is already playing. Short sentences are merged with the next one,
       otherwise the output sounds choppy. Synthesis, check per chunk and voice clone
@@ -53,7 +64,8 @@ Design:
       (such as T3 Code on a phone). What the service plays itself it stores as PCM in
       LAST_PCM, also when aborted; the "Replay" shortcut of the hook script plays it again.
       If the file MUTE lies next to it (/speak mute of the hook script), it plays nothing
-      itself and ends such jobs before the next sentence; --deliver stays.
+      itself and ends such jobs before the next sentence; --deliver stays. If its second
+      line names a deadline that is over, it no longer counts (_muted).
       While it plays itself, it also holds the lock LOCK there, which the player of the
       hook script takes. Answers of other computers that play on this device thus run
       before or after its own, not over it.
@@ -70,13 +82,16 @@ Design:
 
 Protocol: one JSON line per connection, one JSON line as the reply.
     {"cmd": "speak", "text": "...", "voice": "narrator", "tempo": 1.2, "louder": 0,
-     "source": "", "announce": "", "keep_breath": false, "wait": false}
+     "source": "", "announce": "", "keep_breath": false, "wait": false, "priority": false}
     {"cmd": "stop", "source": "", "else_current": false} | {"cmd": "status"} | {"cmd": "quit"}
     The reply to status names state, error, load_time_s, speaking, queue, last_job, plus
     version (VERSION in the bundle, empty in a clone), core (path of this file) and breath
     ("loading", "on", "missing", "error"; "unchecked" if the model did not load at all).
     last_job (like the result with wait) names under breaths the attenuated breaths; null
     means nothing was attenuated (keep_breath, attenuation off or failed).
+    If a job was paused for a priority job, its first part carries "paused": true, the
+    continuation "continuation": true and "parts"; the result with wait comes only after the
+    continuation and names its values. The service ignores "priority" with "deliver".
     On Windows every request also carries "token" from the address file.
     Next to the socket, as long as the service runs, lies speech_service.state with one JSON
     line {"state": "loading" | "ready" | "speaking" | "error", "pid": ..., "version": ...,
@@ -98,6 +113,7 @@ import argparse
 import hmac
 import importlib.util
 import io
+import itertools
 import json
 import logging
 import math
@@ -172,12 +188,30 @@ LAST_PCM = Path.home() / ".cache" / "voicemill" / "last.pcm"
 # and place stand only there. In the bundle it lies at the same place (app/build.sh)
 HISTORY_SCRIPT = SCRIPT.parents[1] / "integrations" / "claude-code" / "claude_speak.py"
 HISTORY_NOTED = "SPEAK_HISTORY_NOTED"  # as in the hook script
+# Source with which the hook script renders an entry of the history anew (HISTORY_SOURCE
+# there). A constant of its own, because the hook script is loaded only when an entry is due
+HISTORY_SOURCE = "history"
 # Announcement of the hooks (announcement in the hook script): "From <Project>."
 ANNOUNCE_PROJECT = re.compile(r"From (.+?)\.?")
 # Mute switch of the hook script (/speak mute), in the same directory as LAST_PCM: while the
-# file lies there, the service plays nothing itself. Delivery goes on, the device that
-# plays then decides about the sound
+# file lies there and its deadline is not over (_muted), the service plays nothing itself.
+# Delivery goes on, the device that plays then decides about the sound
 MUTE = "mute"
+
+
+def _muted() -> bool:
+    """Whether the mute switch applies, by the same rules as mute_read in the hook script:
+    without a file unmuted; the second line is the deadline in seconds since 1970, digits only,
+    and if it is over, the file no longer counts. Without a deadline, with a line that is not a
+    number, or unreadable it counts as muted. The service does not clear it away, the hooks do."""
+    try:
+        content = LAST_PCM.with_name(MUTE).read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    deadline = (content.splitlines()[1:2] or [""])[0].strip()
+    return not (deadline and not deadline.strip("0123456789") and int(deadline) <= time.time())
 # Lock of the device that plays, as in the hook script (LOCK_PY). Another computer plays its
 # answers over ssh with this lock on this Mac. The service takes it while it plays itself,
 # otherwise both would sound over each other: a delivered job it ticks off as soon as the
@@ -188,6 +222,10 @@ LOCK = "player.lock"
 LOCK_HOLDER = "service"
 LOCK_AGE = 600  # seconds; an older holder with a PID counts as hung, as in LOCK_PY
 LOCK_ROUND = 0.2  # seconds between two attempts
+# Order of the queue (JobQueue): first jobs with priority together with the queued ones of
+# their source, then continuations of paused answers, then the rest, per level by arrival
+PRIORITY, CONTINUATION, NORMAL = 0, 1, 2
+DRAIN_ROUND = 0.2  # seconds in which the draining of an answer checks for priority
 
 log = logging.getLogger("speech_service")
 
@@ -385,13 +423,33 @@ def chunks(text: str) -> list[tuple[str, bool]]:
     return plan
 
 
+def _announcement_due(job: "Job", last_source: str) -> bool:
+    return bool(job.announce and job.source and last_source
+                and job.source != last_source)
+
+
 def text_with_announcement(job: "Job", last_source: str) -> str:
     """Put the announcement in front when another source spoke last. Not for the first job
     after the start: with only one caller it would be pure noise then."""
-    if (job.announce and job.source and last_source
-            and job.source != last_source):
+    if _announcement_due(job, last_source):
         return f"{job.announce} {job.text}"
     return job.text
+
+
+def plan_with_announcement(job: "Job", last_source: str) -> list[tuple]:
+    """Like text_with_announcement for a continuation: the announcement before the first
+    sentence as long as the chunk stays below qwen.MAX_CHARS and has no audio yet, otherwise as
+    a chunk of its own. An entry is (sentence, paragraph_end) or (sentence, paragraph_end,
+    audio) for one computed already."""
+    plan = list(job.plan or [])
+    if not plan or not _announcement_due(job, last_source):
+        return plan
+    sentence, paragraph_end = plan[0][0], plan[0][1]
+    if len(plan[0]) == 2 and len(job.announce) + 1 + len(sentence) <= qwen.MAX_CHARS:
+        plan[0] = (f"{job.announce} {sentence}", paragraph_end)
+    else:
+        plan.insert(0, (job.announce, False))
+    return plan
 
 
 def voices() -> list[str]:
@@ -538,16 +596,53 @@ class Job:
     # Waits for the lock of the player because another computer is speaking there: then this
     # job is not the one playing, and a stop with else_current does not hit it
     waiting: bool = False
+    # Announcement someone is to answer (question, approval): it pauses an answer of another
+    # source that the service plays itself after the running sentence (Service._pause)
+    priority: bool = False
+    # Rest of a paused answer: sentences as (sentence, paragraph_end) instead of text, so that
+    # the paragraph pauses stay; shares done, abort and result with the original
+    continuation: bool = False
+    plan: list | None = None
+    paused: bool = False  # has handed its rest to a continuation
+    begin: float = 0.0  # taken over by the speaker, for first_audio_s of a continuation
+    level: int = NORMAL  # set by the queue
+    number: int = 0  # arrival number, set by the queue; a continuation inherits it
 
     def over(self, round: int) -> bool:
         return self.round != round or self.abort.is_set()
+
+
+class JobQueue(queue.Queue):
+    """Jobs by (level, number). A job with priority takes the queued jobs of its source along
+    to the front: otherwise a question would stand behind the answer it follows, and a paused
+    answer would pause again sentence by sentence. A continuation keeps the number of the
+    original and so comes before newer jobs of the same source."""
+
+    def _init(self, maxsize):
+        super()._init(maxsize)
+        self._counter = itertools.count(1)
+
+    def _put(self, job):
+        if not job.number:
+            job.number = next(self._counter)
+        if job.priority:
+            job.level = PRIORITY
+            for queued in self.queue:
+                if job.source and queued.source == job.source:
+                    queued.level = PRIORITY
+        elif job.continuation:
+            job.level = CONTINUATION
+        self.queue.append(job)
+        ordered = sorted(self.queue, key=lambda a: (a.level, a.number))
+        self.queue.clear()
+        self.queue.extend(ordered)
 
 
 class Service:
     def __init__(self, path: Path, idle: float):
         self.path = path
         self.idle = idle
-        self.jobs: queue.Queue[Job] = queue.Queue()
+        self.jobs: queue.Queue[Job] = JobQueue()
         self.round = 0  # --stop counts up; older jobs are dropped
         self.state = "loading"
         self.error = ""
@@ -760,6 +855,7 @@ class Service:
             keep_breath = _field(request, "keep_breath", bool, False)
             wait = _field(request, "wait", bool, False)
             deliver = _field(request, "deliver", bool, False)
+            priority = _field(request, "priority", bool, False)
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": str(e)}
         if deliver and (wait or conn is None):
@@ -779,9 +875,11 @@ class Service:
         # also stops in sessions without conversation mode, with SPEAK_INTERRUPT=1 on every
         # input, and would otherwise keep the service and its model alive without limit
         self.active = time.monotonic()
+        # Priority only for what the service plays itself: a delivered job sounds on another
+        # device, there the locks of the hook script order the sequence
         job = Job(text=text, voice=voice, tempo=tempo, keep_breath=keep_breath,
                   round=self.round, louder=louder, source=source, announce=announce,
-                  target=conn if deliver else None)
+                  target=conn if deliver else None, priority=priority and not deliver)
         if deliver:
             return self._deliver(job, conn)
         self.jobs.put(job)
@@ -879,6 +977,10 @@ class Service:
             job.abort.set()
         if job.over(self.round):
             self.current = None
+            if job.continuation:
+                # It shares the result with the original, which did not say aborted yet
+                job.result["aborted"] = True
+                log.info("Continuation dropped (stopped)")
             job.done.set()
             return False
         return True
@@ -924,7 +1026,11 @@ class Service:
             try:
                 if job.voice not in refs:
                     refs[job.voice] = qwen.load_reference(model, job.voice)
-                job.text = text_with_announcement(job, self.last_source)
+                job.begin = time.monotonic()
+                if job.plan is not None:
+                    job.plan = plan_with_announcement(job, self.last_source)
+                else:
+                    job.text = text_with_announcement(job, self.last_source)
                 self._speak(model, job, *refs[job.voice],
                             None if job.keep_breath else self.attenuate)
                 if job.result.get("audio_s"):
@@ -933,7 +1039,9 @@ class Service:
                 # Without this the speaker thread ended, say when there is no output device,
                 # and the service would keep accepting jobs without ever speaking
                 log.exception("Job failed")
-                job.result = {"aborted": True, "error": str(e)}
+                # In place: a continuation shares the result with the original
+                job.result.clear()
+                job.result.update({"aborted": True, "error": str(e)})
                 if self._compute_path_dead():
                     break
                 with self._player_lock:
@@ -946,7 +1054,9 @@ class Service:
                 self.current = None
                 self.speaking = False
                 self.active = time.monotonic()
-                job.done.set()
+                if not job.paused:
+                    # Paused: the continuation shares the event and sets it at the end
+                    job.done.set()
                 self._state_report()
 
     def _compute_path_dead(self) -> bool:
@@ -1037,56 +1147,139 @@ class Service:
             log.info("Waited %.1f s for the player lock", waited)
         return file
 
+    def _priority_waiting(self, job: Job) -> bool:
+        """Whether a job with priority of another source is queued that still counts (not
+        stopped, not dropped); reason to pause job."""
+        with self.jobs.mutex:
+            for queued in self.jobs.queue:
+                if (queued.priority and queued.source != job.source
+                        and not queued.over(self.round)
+                        and not (queued.source and queued.received
+                                 <= self._stopped.get(queued.source, -1.0))):
+                    return True
+        return False
+
+    def _pause(self, job: Job, rest: list, enqueued: list) -> bool:
+        """Put the rest of job as a continuation behind the queued priority job: the sentences
+        not computed yet (rest), and those that lie in the buffer of the player but have not
+        started yet. A started sentence is a new piece in the buffer (the player cuts off what
+        it has played) and stays; what lies there unchanged goes back (identity). enqueued: per
+        sentence [audio, sentence, paragraph_end, taken_back]. True if a continuation is queued."""
+        player = self.player
+        take_back = all(hasattr(player, n) for n in ("audio_buffer", "buffer_lock"))
+        with self._player_lock:
+            # Once more under the lock: a stop marks under it
+            if job.over(self.round) or not self._priority_waiting(job):
+                return False
+            if take_back and enqueued:
+                with player.buffer_lock:
+                    keep = []
+                    for chunk in player.audio_buffer:
+                        own = next((e for e in enqueued if e[0] is chunk), None)
+                        if own is None:
+                            keep.append(chunk)
+                        else:
+                            own[3] = True
+                    player.audio_buffer.clear()
+                    player.audio_buffer.extend(keep)
+        # Sentences taken back keep their audio: on a slow device (M1: 8 s for one sentence,
+        # measured on Stimmwerk) computing anew would cost as much as the announcement itself
+        plan = [(e[1], e[2], e[0]) for e in enqueued if e[3]] + list(rest)
+        if not plan:
+            return False
+        continuation = Job(
+            text=" ".join(e[0] for e in plan), voice=job.voice, tempo=job.tempo,
+            keep_breath=job.keep_breath, round=job.round, louder=job.louder,
+            source=job.source, announce=job.announce, received=job.received,
+            done=job.done, abort=job.abort, result=job.result,
+            continuation=True, plan=plan, number=job.number)
+        # Queue first, then mark as paused: otherwise nobody would set done if something went
+        # wrong in between
+        self.jobs.put(continuation)
+        job.paused = True
+        log.info("Paused for an announcement, %d chunk(s) follow afterwards", len(plan))
+        return True
+
+    def _drain(self, job: Job, enqueued: list, may_pause: bool) -> None:
+        """Like wait_for_drain, but in rounds: if a job with priority comes while the rest
+        drains (the service computes faster than it speaks), job pauses here too."""
+        event = getattr(self.player, "drain_event", None)
+        if event is None or not may_pause:
+            self.player.wait_for_drain()
+            return
+        while getattr(self.player, "stream", None) is not None and not event.wait(DRAIN_ROUND):
+            if job.over(self.round):
+                return
+            if not job.paused and self._priority_waiting(job):
+                self._pause(job, [], enqueued)
+
     def _output(self, model, job: Job, ref_audio, ref_text: str, attenuate) -> None:
-        plan = chunks(job.text)
-        sound: list[bytes] = []  # what the speaker gets, for LAST_PCM
+        plan = job.plan if job.plan is not None else chunks(job.text)
+        # Per sentence in the buffer: [audio, sentence, paragraph_end, taken_back], for _pause
+        # and LAST_PCM (what the speaker gets)
+        enqueued: list[list] = []
+        # Pause for an announcement only what the service plays itself and has no priority
+        # itself; at most once per part
+        may_pause = job.target is None and not job.priority
         first_audio = None
         compute = breath = audio_s = 0.0
         skipped = 0
         breaths = None if attenuate is None else 0  # None: not attenuated
-        for sentence, paragraph_end in plan:
-            if job.target is None and LAST_PCM.with_name(MUTE).exists():
+        for i, entry in enumerate(plan):
+            sentence, paragraph_end = entry[0], entry[1]
+            # Audio of a sentence that _pause took back from the buffer computed already
+            precomputed = entry[2] if len(entry) > 2 else None
+            if job.target is None and _muted():
                 # Also for a job that arrived after the stop of the mute switch
                 log.info("Muted, job ended without sound")
                 job.abort.set()
             if job.over(self.round):
                 break
-            t = time.monotonic()
-            audio = None
-            try:
-                for _ in range(qwen.MAX_ATTEMPTS):
-                    audio = qwen.synthesize_chunk(model, sentence, ref_audio, ref_text,
-                                                  abort=job.abort)
-                    if audio is not None:
-                        break
-            except Exception:  # on Windows a stop in the middle of a sentence ends with an exception
-                if not job.over(self.round):
-                    raise
+            if (i and may_pause and self._priority_waiting(job)
+                    and self._pause(job, plan[i:], enqueued)):
                 break
-            compute += time.monotonic() - t
-            if audio is None:
-                skipped += 1
-                log.error("Chunk skipped: %.80s", sentence)
-                continue
-            if attenuate is not None:
+            if precomputed is not None:
+                audio = precomputed
+            else:
                 t = time.monotonic()
+                audio = None
                 try:
-                    audio, n = attenuate(audio, qwen.SAMPLE_RATE)
-                    breaths += n
-                except Exception:
-                    # Say the model of the detection cannot be loaded because the network is
-                    # missing: the sentence then sounds with breath instead of the whole job
-                    # failing. Afterwards the attenuation stays off until the service restarts,
-                    # otherwise every sentence would retry the download and write the same error
-                    # into the log
-                    log.exception("Breath not attenuated, off until the service restarts")
-                    self.breath = "error"
-                    self.attenuate = attenuate = None
-                    breaths = None
-                breath += time.monotonic() - t
-            audio = postprocess(audio, job.tempo, job.louder)
-            pause = PAUSE_PARAGRAPH if paragraph_end else PAUSE_SENTENCE
-            audio = np.concatenate([audio, np.zeros(int(qwen.SAMPLE_RATE * pause), np.float32)])
+                    for _ in range(qwen.MAX_ATTEMPTS):
+                        audio = qwen.synthesize_chunk(model, sentence, ref_audio, ref_text,
+                                                      abort=job.abort)
+                        if audio is not None:
+                            break
+                except Exception:  # on Windows a stop in the middle of a sentence ends so
+                    if not job.over(self.round):
+                        raise
+                    break
+                compute += time.monotonic() - t
+                if audio is None:
+                    skipped += 1
+                    log.error("Chunk skipped: %.80s", sentence)
+                    continue
+                if attenuate is not None:
+                    t = time.monotonic()
+                    try:
+                        audio, n = attenuate(audio, qwen.SAMPLE_RATE)
+                        breaths += n
+                    except Exception:
+                        # Say the model of the detection cannot be loaded because the network
+                        # is missing: the sentence then sounds with breath instead of the whole
+                        # job failing. Afterwards the attenuation stays off until the service
+                        # restarts, otherwise every sentence would retry the download and write
+                        # the same error into the log
+                        log.exception("Breath not attenuated, off until the service restarts")
+                        self.breath = "error"
+                        self.attenuate = attenuate = None
+                        breaths = None
+                    breath += time.monotonic() - t
+                audio = postprocess(audio, job.tempo, job.louder)
+                pause = PAUSE_PARAGRAPH if paragraph_end else PAUSE_SENTENCE
+                # float32 and contiguous: then queue_audio queues exactly this object, and
+                # _pause recognizes it in the buffer
+                audio = np.ascontiguousarray(np.concatenate(
+                    [audio, np.zeros(int(qwen.SAMPLE_RATE * pause), np.float32)]), np.float32)
             if job.target is not None:
                 # Audio to the caller instead of the speaker. If its connection breaks
                 # (player ended, network gone), the job ends here
@@ -1100,10 +1293,13 @@ class Service:
                     if job.over(self.round):
                         break
                     self.player.queue_audio(audio)
-                sound.append(pcm(audio))
+                enqueued.append([audio, sentence, paragraph_end, False])
             audio_s += len(audio) / qwen.SAMPLE_RATE
             if first_audio is None:
-                first_audio = time.monotonic() - job.received
+                # A continuation from its takeover: from the arrival of the original it would
+                # count the answer before and the announcement along
+                start = job.begin if job.continuation else job.received
+                first_audio = time.monotonic() - start
         if job.target is None:
             # A short job never reaches the buffer limit of the player, then only
             # wait_for_drain starts the stream. That happens here under the lock: without it
@@ -1113,17 +1309,28 @@ class Service:
                         and self.player.buffered_samples() > 0):
                     self.player.start_stream()
             if not job.over(self.round):
-                self.player.wait_for_drain()
+                self._drain(job, enqueued, may_pause)
             with self._player_lock:
                 self.player.stop_stream()
-            last_write(b"".join(sound))
-        job.result = self.last = {
+            last_write(b"".join(pcm(e[0]) for e in enqueued if not e[3]))
+            audio_s -= sum(len(e[0]) for e in enqueued if e[3]) / qwen.SAMPLE_RATE
+        values = {
             "chunks": len(plan), "skipped": skipped,
             "first_audio_s": round(first_audio or 0.0, 2),
             "compute_s": round(compute, 2), "breath_s": round(breath, 2), "breaths": breaths,
             "audio_s": round(audio_s, 1), "aborted": job.over(self.round),
             "delivered": job.target is not None}
-        log.info("Job: %s", json.dumps(self.last, ensure_ascii=False))
+        if job.paused:
+            values["paused"] = True
+        if job.continuation:
+            values["continuation"] = True
+            values["parts"] = job.result.get("parts", 1) + 1
+        # In place: original and continuation share the result that --wait returns; at the
+        # end it carries the values of the last part
+        job.result.clear()
+        job.result.update(values)
+        self.last = job.result
+        log.info("Job: %s", json.dumps(values, ensure_ascii=False))
 
 
 def pcm(audio: np.ndarray) -> bytes:
@@ -1136,10 +1343,12 @@ def note_foreign_job(text: str, voice: str, source: str, announce: str) -> None:
     history_note): the session runs there, its hook writes the history there, and it would
     otherwise be missing in the menu of the app here. Only over ssh (SSH_CONNECTION), only with
     a source (an answer, not a sample) and not when a hook of this computer calls
-    (HISTORY_NOTED): that one has the entry already. The project comes from the announcement
-    ("From Notes."), which the hooks sent along before this state as well; so the other device
-    needs no update. An error costs only the entry."""
-    if not source or not os.environ.get("SSH_CONNECTION") or os.environ.get(HISTORY_NOTED):
+    (HISTORY_NOTED): that one has the entry already. Not with HISTORY_SOURCE either: replay N on
+    the other device renders an entry anew that is in the history already. The project comes
+    from the announcement ("From Notes."), which the hooks sent along before this state as
+    well; so the other device needs no update. An error costs only the entry."""
+    if (not source or source == HISTORY_SOURCE or not os.environ.get("SSH_CONNECTION")
+            or os.environ.get(HISTORY_NOTED)):
         return
     project = ANNOUNCE_PROJECT.fullmatch(announce.strip())
     try:
@@ -1410,6 +1619,11 @@ def main() -> int:
     parser.add_argument("--announce", default="",
                         help="with --source: sentence put in front when another source spoke "
                              "last, such as \"From project X.\"")
+    parser.add_argument("--priority", action="store_true",
+                        help="queue ahead of all waiting jobs of other sources; an answer of "
+                             "another source that the service is playing itself right now "
+                             "pauses after the running sentence and follows afterwards (for "
+                             "questions and approvals)")
     parser.add_argument("--idle", type=float, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -1481,6 +1695,8 @@ def main() -> int:
     request = {"cmd": "speak", "text": text, "voice": args.voice, "tempo": args.tempo,
                "louder": args.louder, "source": args.source, "announce": args.announce,
                "keep_breath": args.keep_breath}
+    if args.priority:
+        request["priority"] = True
     if args.deliver:
         note_foreign_job(text, args.voice, args.source, args.announce)
         try:

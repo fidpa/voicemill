@@ -481,6 +481,19 @@ class MuteSwitch(unittest.TestCase):
         self.assertNotEqual(self.played, [])
         self.assertFalse(job.result["aborted"])
 
+    def test_deadline_in_the_second_line(self):
+        # As mute_read in the hook script: over means unmuted, running or broken means muted.
+        # The service does not clear the file away
+        for content, muted in (("1700000000\n1700000100\n", False),
+                               (f"1700000000\n{int(time.time()) + 600}\n", True),
+                               ("1700000000\nsoon\n", True), ("", True)):
+            with self.subTest(content=content):
+                self.mute.write_text(content, encoding="utf-8")
+                self.assertEqual(self.s._muted(), muted)
+                self.assertTrue(self.mute.exists())
+        self.mute.unlink()
+        self.assertFalse(self.s._muted())
+
     def test_delivery_continues(self):
         job = self._job(target=self.service_end)
         # Read in a thread of its own as with deliver: the buffer of a socketpair holds only
@@ -756,6 +769,367 @@ class SpeakerSurvives(unittest.TestCase):
         self.assertIn("no output device", jobs[0].result["error"])
 
 
+class BufferPlayer:
+    """Like the AudioPlayer of mlx-audio 0.6.1, as far as _pause and _drain use it: buffer as a
+    deque under a lock, drain_event, stream. Played is only what the test plays: play_some cuts
+    into the front sentence as the callback does, finish empties the buffer as the end of the
+    stream does."""
+
+    def __init__(self, starts_at_once: bool = False):
+        import collections
+        self.audio_buffer = collections.deque()
+        self.buffer_lock = threading.Lock()
+        self.drain_event = threading.Event()
+        self.drain_event.set()
+        self.stream = None
+        self.playing = False
+        self.starts_at_once = starts_at_once  # slow device: plays as soon as something is there
+
+    def queue_audio(self, audio):
+        with self.buffer_lock:
+            self.audio_buffer.append(audio)
+        if self.starts_at_once and not self.playing:
+            self.start_stream()
+            self.play_some()
+
+    def play_some(self, n: int = 10):
+        with self.buffer_lock:
+            self.audio_buffer[0] = self.audio_buffer[0][n:]
+
+    def finish(self):
+        with self.buffer_lock:
+            self.audio_buffer.clear()
+        self.playing = False
+        self.drain_event.set()
+
+    def buffered_samples(self):
+        with self.buffer_lock:
+            return sum(map(len, self.audio_buffer))
+
+    def start_stream(self):
+        self.stream = object()
+        self.playing = True
+        self.drain_event.clear()
+
+    def stop_stream(self, *, abort=False):
+        self.stream = None
+        self.playing = False
+        self.drain_event.set()
+
+    def wait_for_drain(self):
+        self.drain_event.wait()
+
+    def flush(self):
+        with self.buffer_lock:
+            self.audio_buffer.clear()
+        self.stop_stream()
+
+
+def _wait_until(condition, deadline: float = 5.0) -> bool:
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+@unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
+class Priority(unittest.TestCase):
+    """Questions and approvals (priority) before queued answers of other sessions; an answer
+    the service is playing itself right now pauses after the running sentence, and its rest
+    follows as a continuation. The service computes faster than it speaks (M4 Pro 0.43 of the
+    playing time, measured on Stimmwerk): what lies in the buffer already and has not started
+    goes into the continuation."""
+
+    S1 = "Sentence one is long enough for a chunk of its own in the plan."
+    S2 = "Sentence two is likewise long enough for a chunk of its own."
+    S3 = "Sentence three ends the answer and is long enough as well."
+
+    def setUp(self):
+        import numpy as np
+        import speech_service
+        self.np = np
+        self.s = speech_service
+        self.service = speech_service.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+        self.dir = Path(tempfile.mkdtemp(prefix="priority"))
+        self.patches = [unittest.mock.patch.object(speech_service, "LAST_PCM",
+                                                   self.dir / "last.pcm")]
+        for patch in self.patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in self.patches:
+            patch.stop()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _job(self, source: str, text: str = "", **extra):
+        return self.s.Job(text=text or f"{self.S1}\n\n{self.S2} {self.S3}", voice="narrator",
+                          tempo=1.0, keep_breath=True, round=self.service.round, source=source,
+                          **extra)
+
+    def _order(self) -> list:
+        with self.service.jobs.mutex:
+            return list(self.service.jobs.queue)
+
+    # Queue
+
+    def test_priority_takes_the_queued_ones_of_its_source_along(self):
+        a1, b0 = self._job("a"), self._job("b")
+        bv = self._job("b", "Claude asks.", priority=True)
+        for x in (a1, b0, bv):
+            self.service.jobs.put(x)
+        # The question never before the answer of its session, both before the foreign one
+        self.assertEqual(self._order(), [b0, bv, a1])
+
+    def test_continuation_before_newer_jobs_of_its_source(self):
+        a = self._job("a")
+        self.service.jobs.put(a)
+        self.assertIs(self.service.jobs.get_nowait(), a)
+        a2, bv = self._job("a"), self._job("b", "Claude asks.", priority=True)
+        self.service.jobs.put(a2)
+        self.service.jobs.put(bv)
+        rest = self._job("a", continuation=True, plan=[(self.S2, False)], number=a.number)
+        self.service.jobs.put(rest)
+        self.assertEqual(self._order(), [bv, rest, a2])
+
+    def test_priority_without_source_takes_nothing_along(self):
+        x, y = self._job(""), self._job("")
+        self.service.jobs.put(x)
+        self.service.jobs.put(y)
+        v = self._job("", "Announcement.", priority=True)
+        self.service.jobs.put(v)
+        self.assertEqual(self._order(), [v, x, y])
+
+    def test_stop_per_source_hits_a_queued_continuation(self):
+        rest = self._job("a", continuation=True, plan=[(self.S2, False)])
+        self.service.jobs.put(rest)
+        self.service._stop("a")
+        self.assertFalse(self.service._take(self.service.jobs.get_nowait()))
+        self.assertTrue(rest.done.is_set())
+
+    def test_dropped_continuation_reports_aborted_in_the_shared_result(self):
+        a = self._job("a")
+        a.result.clear()
+        a.result.update({"aborted": False, "audio_s": 3.0, "paused": True})
+        rest = self._job("a", continuation=True, plan=[(self.S2, False)], done=a.done,
+                         result=a.result, received=a.received)
+        self.service._stop("a")
+        with self.assertLogs("speech_service", "INFO") as log:
+            self.assertFalse(self.service._take(rest))
+        self.assertTrue(a.result["aborted"])
+        self.assertTrue(a.done.is_set())
+        self.assertIn("Continuation dropped", "\n".join(log.output))
+
+    def test_protocol_takes_priority_only_as_a_boolean(self):
+        reply = self.service._handle({"cmd": "speak", "text": "Hello.", "priority": "yes"})
+        self.assertFalse(reply["ok"])
+        self.assertIn("priority", reply["error"])
+
+    def test_announcement_before_the_first_sentence_of_the_continuation(self):
+        rest = self._job("a", announce="From A.", continuation=True,
+                         plan=[(self.S2, False), (self.S3, True)])
+        self.assertEqual(self.s.plan_with_announcement(rest, "b")[0],
+                         (f"From A. {self.S2}", False))
+        self.assertEqual(self.s.plan_with_announcement(rest, "a"), rest.plan)
+        long = "x" * self.s.qwen.MAX_CHARS
+        rest.plan = [(long, True)]
+        self.assertEqual(self.s.plan_with_announcement(rest, "b"),
+                         [("From A.", False), (long, True)])
+
+    # Pausing
+
+    def _output(self, job, player, while_computing=None):
+        """Output job in a thread; while_computing runs while the n-th sentence is computed."""
+        self.service.player = player
+        # As in the service over the queue, which assigns the arrival number
+        self.service.jobs.put(job)
+        self.assertIs(self.service.jobs.get_nowait(), job)
+        calls = []
+
+        def compute(*_, **__):
+            calls.append(1)
+            if while_computing:
+                while_computing(len(calls))
+            return self.np.ones(2400, self.np.float32)
+
+        patch = unittest.mock.patch.object(self.s.qwen, "synthesize_chunk", side_effect=compute)
+        patch.start()
+        self.addCleanup(patch.stop)
+        worker = threading.Thread(target=self.service._output,
+                                  args=(None, job, None, "", None), daemon=True)
+        worker.start()
+        return worker
+
+    def test_while_draining_the_unstarted_rest_goes_back(self):
+        # Fast device: everything computed, the player still plays the first sentence
+        a, player = self._job("a", announce="From A."), BufferPlayer()
+        worker = self._output(a, player)
+        self.assertTrue(_wait_until(lambda: player.stream is not None))
+        player.play_some()
+        b = self._job("b", "Claude asks.", priority=True)
+        self.service.jobs.put(b)
+        self.assertTrue(_wait_until(lambda: a.paused))
+        self.assertEqual(len(player.audio_buffer), 1)  # the started first sentence stays
+        player.finish()
+        worker.join(timeout=5)
+        b_, rest = self._order()
+        self.assertIs(b_, b)
+        self.assertEqual([e[:2] for e in rest.plan], [(self.S2, False), (self.S3, True)])
+        # The audio taken back goes along, the continuation does not compute it anew
+        self.assertTrue(all(len(e) == 3 for e in rest.plan))
+        self.assertTrue(rest.continuation)
+        self.assertIs(rest.done, a.done)
+        self.assertIs(rest.result, a.result)
+        self.assertEqual(rest.number, a.number)
+        self.assertTrue(a.result["paused"])
+        self.assertFalse(a.result["aborted"])
+        # For "Replay" only what the speaker got
+        self.assertEqual((self.dir / "last.pcm").stat().st_size, a.result["audio_s"] *
+                         self.s.qwen.SAMPLE_RATE * 2)
+
+    def test_before_the_next_sentence_on_a_slow_device(self):
+        # Slow device (M1, Arc A310): the player plays as soon as something is there, the
+        # service still computes; the announcement comes while the first sentence is computed
+        a, player = self._job("a"), BufferPlayer(starts_at_once=True)
+        b = self._job("b", "Claude asks.", priority=True)
+        worker = self._output(a, player,
+                              lambda n: n == 1 and self.service.jobs.put(b))
+        self.assertTrue(_wait_until(lambda: a.paused))
+        player.finish()
+        worker.join(timeout=5)
+        self.assertEqual(self._order()[1].plan, [(self.S2, False), (self.S3, True)])
+        self.assertEqual(self.service.jobs.qsize(), 2)  # only one pause per part
+
+    def test_continuation_plays_the_audio_taken_back_without_computing_anew(self):
+        sound = self.np.ones(4800, self.np.float32)
+        rest = self._job("a", announce="From A.", continuation=True,
+                         plan=[(self.S2, False, sound), (self.S3, True)])
+        player = BufferPlayer()
+        rest.plan = self.s.plan_with_announcement(rest, "b")
+        # The announcement cannot go into a finished audio, it becomes a chunk of its own
+        self.assertEqual(rest.plan[0], ("From A.", False))
+        computed = []
+        worker = self._output(rest, player, computed.append)
+        self.assertTrue(_wait_until(lambda: len(player.audio_buffer) == 3))
+        self.assertIs(player.audio_buffer[1], sound)
+        player.finish()
+        worker.join(timeout=5)
+        self.assertEqual(len(computed), 2)  # announcement and third sentence, not the second
+
+    def _without_pause(self, a, b):
+        player = BufferPlayer(starts_at_once=True)
+        worker = self._output(a, player, lambda n: n == 1 and self.service.jobs.put(b))
+        self.assertTrue(_wait_until(lambda: len(player.audio_buffer) == 3))
+        time.sleep(0.3)  # one round of _drain
+        player.finish()
+        worker.join(timeout=5)
+        self.assertFalse(a.paused)
+        self.assertEqual(self._order(), [b])
+
+    def test_no_pause_for_priority_of_the_same_source(self):
+        self._without_pause(self._job("a"), self._job("a", "Question.", priority=True))
+
+    def test_no_pause_for_a_stopped_priority(self):
+        b = self._job("b", "Question.", priority=True)
+        b.abort.set()
+        self._without_pause(self._job("a"), b)
+
+    def test_no_pause_of_a_running_announcement(self):
+        self._without_pause(self._job("a", priority=True),
+                            self._job("b", "Question.", priority=True))
+
+    def test_speaker_sets_done_only_after_the_continuation(self):
+        # Over _speaker with fakes instead of MLX: A pauses, B speaks, then the rest of A with
+        # announcement, because B spoke last; whoever waits for A with --wait returns only then
+        import types
+
+        def module(name, **content):
+            m = types.ModuleType(name)
+            m.__dict__.update(content)
+            return m
+
+        silence = self.np.zeros(10, self.np.float32)
+        fakes = {
+            "mlx_audio": module("mlx_audio"), "mlx_audio.tts": module("mlx_audio.tts"),
+            "mlx_audio.tts.audio_player": module("mlx_audio.tts.audio_player",
+                                                 AudioPlayer=lambda **_: BufferPlayer()),
+            "mlx_audio.tts.utils": module("mlx_audio.tts.utils", load_model=lambda _: object()),
+            "mlx_audio.utils": module("mlx_audio.utils", load_audio=lambda *_, **__: silence),
+            "breath": module("breath", attenuate=None, load=lambda: None)}
+        a = self._job("a", announce="From A.")
+        b = self._job("b", "Claude asks.", announce="From B.", priority=True)
+        spoken = []
+
+        def speak(_model, job, *_):
+            spoken.append((job.text if job.plan is None else job.plan, a.done.is_set()))
+            if job is a:
+                self.service.jobs.put(b)
+                rest = self._job("a", announce="From A.", continuation=True,
+                                 plan=[(self.S3, True)], done=a.done,
+                                 result=a.result, number=a.number, received=a.received)
+                self.service.jobs.put(rest)
+                a.paused = True
+            job.result.update({"aborted": False, "audio_s": 1.0})
+
+        self.service.jobs.put(a)
+        with unittest.mock.patch.dict(sys.modules, fakes), \
+                unittest.mock.patch.object(self.service, "_speak", speak):
+            worker = threading.Thread(target=self.service._speaker, daemon=True)
+            worker.start()
+            self.assertTrue(a.done.wait(5))
+            self.service.end.set()
+            worker.join(timeout=5)
+        self.assertEqual(spoken, [
+            (a.text, False), ("From B. Claude asks.", False),
+            ([(f"From A. {self.S3}", True)], False)])
+
+
+@unittest.skipUnless(MLX_AUDIO, "mlx-audio missing (only in the .venv on the Mac)")
+class PriorityWithRealPlayer(unittest.TestCase):
+    """_pause against the AudioPlayer of mlx-audio itself: the callback replaces a started
+    sentence by a slice (a new object) and removes one played entirely. If an update of
+    mlx-audio breaks these assumptions, the test fails."""
+
+    def _case(self, played: int) -> tuple:
+        import numpy as np
+        import speech_service
+        from mlx_audio.tts.audio_player import AudioPlayer
+
+        class NoDevice(AudioPlayer):
+            def start_stream(self):
+                self.playing = True
+
+            def stop_stream(self, *, abort=False):
+                self.playing = False
+
+        service = speech_service.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+        player = service.player = NoDevice(sample_rate=speech_service.qwen.SAMPLE_RATE)
+        sentences = [("one", False), ("two", False), ("three", True)]
+        enqueued = []
+        for sentence, end in sentences:
+            sound = np.ones(1000, np.float32)
+            player.queue_audio(sound)
+            enqueued.append([sound, sentence, end, False])
+        player.callback(np.zeros((played, 1), np.float32), played, None, None)
+        a = speech_service.Job(text="x", voice="narrator", tempo=1.0, keep_breath=True,
+                               round=service.round, source="a")
+        service.jobs.put(speech_service.Job(text="Question.", voice="narrator", tempo=1.0,
+                                            keep_breath=True, round=service.round, source="b",
+                                            priority=True))
+        self.assertTrue(service._pause(a, [], enqueued))
+        with service.jobs.mutex:
+            rest = list(service.jobs.queue)[1]
+        return len(player.audio_buffer), [e[:2] for e in rest.plan]
+
+    def test_started_sentence_stays_an_untouched_one_goes_back(self):
+        # One test, not two: without mlx-audio (CI) it skips itself, and lint.yml counts that
+        with self.subTest("started"):
+            self.assertEqual(self._case(300), (1, [("two", False), ("three", True)]))
+        with self.subTest("played entirely, the next one untouched"):
+            self.assertEqual(self._case(1000), (0, [("two", False), ("three", True)]))
+
+
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
 class ForeignHistory(unittest.TestCase):
     """Jobs of other devices (over ssh, with source) are written by the call with --deliver into
@@ -801,6 +1175,22 @@ class ForeignHistory(unittest.TestCase):
             self.s.note_foreign_job("Hook.", "colleague", "abc", "From X.")
         del os.environ["SSH_CONNECTION"]
         self.s.note_foreign_job("Local.", "colleague", "abc", "From X.")
+        self.assertEqual(self._entries(), [])
+
+    def test_replay_from_the_history_no_new_entry(self):
+        # replay N on the other device: --deliver over ssh with the source that the hook script
+        # sets when rendering anew. The value comes from the hook script itself, so that the test
+        # notices constants drifting apart
+        spec = importlib.util.spec_from_file_location("claude_speak", self.s.HISTORY_SCRIPT)
+        hook = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = hook
+        spec.loader.exec_module(hook)
+        argv = ["speech_service.py", "--deliver", "--source", hook.HISTORY_SOURCE, "Hello."]
+        with unittest.mock.patch.object(sys, "argv", argv), \
+                unittest.mock.patch.object(self.s, "service_start", return_value=True), \
+                unittest.mock.patch.object(self.s, "receive", return_value=0) as receive:
+            self.assertEqual(self.s.main(), 0)
+        receive.assert_called_once()
         self.assertEqual(self._entries(), [])
 
     def test_missing_hook_script_costs_only_the_entry(self):

@@ -31,10 +31,15 @@ enum Identity {
     static let tempoArea = "Tempo"
     /// Entries in the menu History; older ones are listed by history in the terminal
     static let historyInMenu = 25
+    /// Choice in the menu "Mute for", in minutes; to key-mute the number goes with muteUnit
+    /// ("30m"), as /speak mute 30m understands it (MUTE_MINUTES, MUTE_DURATION_LIMITS)
+    static let muteMinutes = [5, 15, 30, 60, 120, 360]
+    static let muteUnit = "m"
 
     /// SF Symbols of the menu entries, all present since macOS 13 (minimum macOS is 15)
     static let symbolStatus = "waveform"
     static let symbolMute = "speaker.slash"
+    static let symbolMuteFor = "timer"
     static let symbolStop = "stop"
     static let symbolReplay = "arrow.counterclockwise"
     static let symbolHistory = "clock.arrow.circlepath"

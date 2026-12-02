@@ -16,6 +16,24 @@ enum Texts {
     static let fromTheApp = "from the app"
     static let fromTheClone = "from the clone"
     static let mute = "Mute"
+    /// Menu entry for mute with a deadline: "Mute until 17:30", "Mute until tomorrow 07:00",
+    /// otherwise with a date, as _until_text in the hook script
+    static func muteUntil(_ until: Date) -> String {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "HH:mm"
+        let clock = format.string(from: until)
+        if Calendar.current.isDateInToday(until) { return "\(mute) until \(clock)" }
+        if Calendar.current.isDateInTomorrow(until) { return "\(mute) until tomorrow \(clock)" }
+        format.dateFormat = "MM/dd HH:mm"
+        return "\(mute) until \(format.string(from: until))"
+    }
+    static let muteFor = "Mute for"
+    /// Entry in the menu "Mute for": "5 minutes", "1 hour", "6 hours"
+    static func muteDuration(_ minutes: Int) -> String {
+        if minutes % 60 != 0 { return "\(minutes) minutes" }
+        return minutes == 60 ? "1 hour" : "\(minutes / 60) hours"
+    }
     static let stop = "Stop"
     static let replay = "Replay"
     static let history = "History"
@@ -88,6 +106,8 @@ enum Texts {
         "\(what) is no longer in the settings file. "
             + "\(sources.joined(separator: ", ")) takes precedence."
     }
+    static let muteCoreTooOld = "The registered installation does not know a duration for Mute "
+        + "yet. Update it or switch the conversation mode to the app."
     static let checkTitle = "Check of the conversation mode"
     static let checkAllPresent = "All present."
     static func checkProblems(_ n: Int) -> String { "\(n) problem(s) found." }
@@ -146,7 +166,7 @@ enum Texts {
     static let alwaysOn = "Every session speaks from the start"
     static let alwaysOnNotice = "Costs about 1,000 tokens per session (measured in Stimmwerk), also in sessions that work "
         + "in the background. Without it, /speak turns the mode on per session."
-    static let announceWaiting = "Announcement when Claude waits for an approval"
+    static let announceWaiting = "Announcement when Claude asks or waits for an approval"
     static let showChange = "Show change"
     static let register = "Register"
     static let otherInstallation = "Claude Code already speaks through another installation of "
