@@ -85,6 +85,27 @@ final class ServiceState {
         return until > now ? (true, until) : (false, nil)
     }
 
+    /// Volume in percent as volume_read in the hook script: without a file, unreadable or
+    /// without a number in the first line 100, above 100 counts as 100. Read when the menu
+    /// opens; it is only written through the core
+    static func volumeRead() -> Int {
+        let path = Identity.muteDir.appendingPathComponent(Identity.volumeFile).path
+        guard let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else { return 100 }
+        let line = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+            .first.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        guard !line.isEmpty, line.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return 100 }
+        // Too large for Int means nil, so 100 as well
+        return min(Int(line) ?? 100, 100)
+    }
+
+    /// Pause while the microphone is busy is on: the file lies there (microphone_on in the hook
+    /// script)
+    static func microphoneOn() -> Bool {
+        FileManager.default.fileExists(
+            atPath: Identity.muteDir.appendingPathComponent(Identity.microphoneFile).path)
+    }
+
     /// Read anew once at the deadline, not switch to unmuted itself: a hook before v0.8.0 may
     /// have overwritten the file in place in the meantime, and the directory does not report
     /// that. The wall clock keeps running in sleep; one second extra, so that the deadline is

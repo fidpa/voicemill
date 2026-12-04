@@ -108,7 +108,8 @@ readonly TARGET="${RES}/${CORE}"
 # would have to be signed on its own
 CODE="$(git -C "${REPO}" ls-files --cached --others --exclude-standard -- speak.sh LICENSE \
     THIRD_PARTY_LICENSES.md tools/speech_service.py tools/qwen.py tools/breath.py \
-    tools/models.py tools/file_lock.py integrations/claude-code/claude_speak.py \
+    tools/models.py tools/file_lock.py tools/microphone.py \
+    integrations/claude-code/claude_speak.py \
     integrations/claude-code/speak.md integrations/claude-code/README.md)" \
     || error "git ls-files failed"
 VOICES="$(git -C "${REPO}" ls-files -- voices)" || error "git ls-files failed"
@@ -116,6 +117,7 @@ CORE_FILES="${CODE}"$'\n'"${VOICES}"
 [[ "${CORE_FILES}" == *tools/models.py* ]] || error "Core incomplete: ${CORE_FILES}"
 [[ "${CORE_FILES}" == *tools/speech_service.py* ]] || error "Core incomplete: ${CORE_FILES}"
 [[ "${CORE_FILES}" == *tools/file_lock.py* ]] || error "Core incomplete: ${CORE_FILES}"
+[[ "${CORE_FILES}" == *tools/microphone.py* ]] || error "Core incomplete: ${CORE_FILES}"
 while read -r file; do
     mkdir -p "${TARGET}/$(dirname "${file}")" && cp "${REPO}/${file}" "${TARGET}/${file}" \
         || error "cannot be copied: ${file}"

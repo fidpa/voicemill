@@ -1672,6 +1672,45 @@ class LockAtPlayer(unittest.TestCase):
                 self.assertEqual(mute.read_text(encoding="utf-8"), content)
         self.assertEqual(self._sequence(), [])
 
+    def _played_with(self, volume: str | None, parts: list[bytes]) -> bytes:
+        """Passes parts one by one to a holder whose player writes everything into a file, and
+        returns what the player got."""
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        file = self.lock.parent / "volume"
+        if volume is None:
+            file.unlink(missing_ok=True)
+        else:
+            file.write_text(volume, encoding="utf-8")
+        played = self.tmp / "played.pcm"
+        a = self._player("a", player_proc=f'cat > "{played}"')
+        for part in parts:
+            a.stdin.write(part)
+            a.stdin.flush()
+            time.sleep(0.05)
+        a.stdin.close()
+        self.assertEqual(a.wait(timeout=10), 0)
+        return played.read_bytes()
+
+    def test_volume_makes_the_sound_quieter_and_records_it_unchanged(self):
+        import array
+        sound = array.array("h", [1000, -1000, 32767, -32768, 7, 0, 400, -400])
+        raw = sound.tobytes()
+        # Odd parts: a sample that reaches over two blocks must not slip
+        played = self._played_with("50\n", [raw[:3], raw[3:9], raw[9:]])
+        self.assertEqual(list(array.array("h", played)), [int(x * 0.25) for x in sound])
+        self.assertEqual((self.lock.parent / "last.pcm").read_bytes(), raw)
+
+    def test_without_or_with_broken_volume_the_sound_stays_the_same(self):
+        # An odd length also arrives in full, as before
+        for content in (None, "", "loud\n", "-5\n", "100\n", "250\n"):
+            with self.subTest(content=content):
+                self.assertEqual(self._played_with(content, [b"PC", b"M"]), b"PCM")
+
+    def test_volume_zero_is_silent(self):
+        import array
+        raw = array.array("h", [1000, -1000, 32767]).tobytes()
+        self.assertEqual(self._played_with("0", [raw]), bytes(len(raw)))
+
     def test_without_python3_the_shell_checks_the_mute_switch(self):
         # REMOTE_PLAYER on a device whose python3 knows no fcntl: without a lock, but silent
         bin_ = self.tmp / "bin"
@@ -3001,6 +3040,21 @@ class Check(unittest.TestCase):
         self.assertNotIn("office since", out)
         self.assertIn("Result: all present (2 notices)", out)
 
+    def test_quieter_is_a_notice(self):
+        # At 0 % nothing plays, and the symbol in the menu bar does not show it
+        self._default()
+        file = self.tmp / ".cache" / "voicemill" / "volume"
+        file.parent.mkdir(parents=True)
+        for content, text in (("0\n", "at 0 %, so silent;"), ("40\n", "at 40 %;")):
+            with self.subTest(content=content):
+                file.write_text(content, encoding="utf-8")
+                rc, out = self._check()
+                self.assertEqual(rc, 0, out)
+                self.assertIn(f"Volume    Notice: the voice plays here {text}", out)
+                self.assertIn("Result: all present (1 notice", out)
+        file.write_text("100\n", encoding="utf-8")
+        self.assertNotIn("Volume", self._check()[1])
+
     def test_mute_with_deadline(self):
         # Running deadline here, expired one on a device: check names both and clears nothing
         self._default("office expired")
@@ -3786,6 +3840,490 @@ class Prestart(unittest.TestCase):
         mute.parent.mkdir(parents=True)
         mute.write_text("0\n", encoding="utf-8")
         self.assertEqual(self._prestart(1.0), "")
+
+
+class Volume(unittest.TestCase):
+    """volume [PERCENT] [--json]: writes the file next to player.lock on this device only, 100
+    deletes it; the slider of the app reads the result as JSON."""
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.tmp = Path(tempfile.mkdtemp(prefix="volume"))
+        self.file = self.tmp / "voicemill" / "volume"
+        patch = mock.patch.object(claude_speak, "player_lock",
+                                  return_value=self.tmp / "voicemill" / "player.lock")
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def _call(self, *arguments: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+            try:
+                rc = self.c.volume_command(list(arguments))
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue()
+
+    def test_set_read_and_100_deletes(self):
+        self.assertEqual(self._call("--json"), (0, '{"volume": 100}\n'))
+        self.assertEqual(self._call("40", "--json"), (0, '{"volume": 40}\n'))
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "40\n")
+        self.assertEqual(self._call(), (0, "Volume 40 %\n"))
+        self.assertEqual(self._call("0 %"), (0, "Volume 0 %\n"))
+        self.assertEqual(self._call("100"), (0, "Volume 100 %\n"))
+        self.assertFalse(self.file.exists())
+
+    def test_wrong_value_writes_nothing(self):
+        self._call("30")
+        for value in ("101", "-1", "loud", "", "4.5", "²"):
+            with self.subTest(value=value):
+                self.assertEqual(self._call(value, "--json"), (2, ""))
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "30\n")
+
+    def test_read_as_the_holder(self):
+        # Same rules as LOCK_PY and the service: broken means 100, above 100 means 100
+        self.file.parent.mkdir(parents=True)
+        for content, value in (("55\nrest", 55), ("", 100), ("loud", 100), (" 7 \n", 7),
+                               ("250", 100), ("-3", 100)):
+            with self.subTest(content=content):
+                self.file.write_text(content, encoding="utf-8")
+                self.assertEqual(self.c.volume_read(), value)
+
+    def test_app_names_the_same_file(self):
+        import re
+        identity = (SCRIPT.parent.parent.parent / "app" / "Sources" / "voicemill"
+                    / "Identity.swift").read_text(encoding="utf-8")
+        values = dict(re.findall(r'static let (\w+) = "([^"]*)"', identity))
+        self.assertEqual(values.get("volumeFile"), self.c.VOLUME)
+
+
+class Microphone(unittest.TestCase):
+    """microphone [on|off] [--json]: the switch of the pause while the microphone is busy next
+    to player.lock, the list of exceptions only from the settings file and the line in check."""
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.tmp = Path(tempfile.mkdtemp(prefix="microphone"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.file = self.tmp / "voicemill" / "microphone"
+        for name, value in (("player_lock", self.tmp / "voicemill" / "player.lock"),
+                            ("config_path", self.tmp / "speak.conf")):
+            patch = mock.patch.object(claude_speak, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _call(self, *arguments: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+            try:
+                rc = self.c.microphone_command(list(arguments))
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue()
+
+    def test_on_off_and_read(self):
+        with mock.patch.object(self.c, "microphone_possible", return_value=True):
+            self.assertEqual(self._call("--json"), (0, '{"microphone": false}\n'))
+            self.assertEqual(self._call("on", "--json"), (0, '{"microphone": true}\n'))
+            self.assertTrue(self.file.exists())
+            self.assertEqual(self._call(), (0, "Pause while the microphone is busy on\n"))
+            self.assertEqual(self._call("off"), (0, "Pause while the microphone is busy off\n"))
+        self.assertFalse(self.file.exists())
+
+    def test_on_refuses_where_the_query_does_not_work(self):
+        with mock.patch.object(self.c.sys, "platform", "linux"), \
+                self.assertLogs("claude_speak", "ERROR"):
+            self.assertEqual(self._call("on", "--json"), (1, ""))
+        self.assertFalse(self.file.exists())
+        self.assertEqual(self._call("loud"), (2, ""))
+
+    def test_possible_only_on_macos(self):
+        # On macOS this really asks microphone.py (macOS from 14.2), otherwise False; no skip
+        self.assertEqual(self.c.microphone_possible(), sys.platform == "darwin")
+
+    def test_exceptions_apply_only_from_the_file(self):
+        settings = {"env": {self.c.MICROPHONE_IGNORE: "zoom.us"}}
+        with mock.patch.object(self.c, "settings_read", return_value=(settings, b"")), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            rc = self.c.config_set([f"{self.c.MICROPHONE_IGNORE}=com.apple.VoiceMemos rec",
+                                    "--json"])
+        self.assertEqual(rc, 0)
+        result = json.loads(out.getvalue())
+        self.assertEqual((result["overridden"], result["effective"]),
+                         ([], "com.apple.VoiceMemos rec"))
+
+    def _line(self, target: str = "", status: dict | None = None, run=None):
+        with mock.patch.object(self.c.sys, "platform", "darwin"), \
+                mock.patch.object(self.c, "core_python", return_value=Path("/core/python3")), \
+                mock.patch.object(self.c, "_run", side_effect=run or AssertionError):
+            return self.c._microphone_check(target, status)
+
+    def test_check_with_running_service(self):
+        ready = {"ok": True, "state": "ready"}
+        free = {"on": True, "query": "ok", "busy": [], "since_s": None}
+        self.assertEqual(self._line(status={**ready, "microphone": free}),
+                         ("Pause on, microphone free", False, False))
+        text, problem, notice = self._line(status={**ready, "microphone": {
+            **free, "busy": ["zoom.us"], "since_s": 42}})
+        self.assertIn("paused for 42 s: in use by zoom.us", text)
+        self.assertIn(self.c.MICROPHONE_IGNORE, text)
+        self.assertEqual((problem, notice), (False, True))
+        self.assertEqual(self._line(status={**ready, "microphone": {**free, "query": "missing"}})
+                         [1:], (True, False))
+        self.assertIn("does not know it yet", self._line(status=ready)[0])
+
+    def test_check_without_service_asks_microphone_py(self):
+        calls = []
+
+        def run(command, deadline):
+            calls.append(command)
+            return 0, json.dumps({"available": True, "busy": [
+                {"pid": 1, "bundle": "us.zoom.xos", "name": "zoom.us", "display": "zoom.us"}]}), ""
+
+        text, _, notice = self._line(status={"ok": True, "state": "off"}, run=run)
+        self.assertEqual((calls[0][:3], calls[0][-1]),
+                         (["/core/python3", "-I", "-B"], "--ignore="))
+        self.assertIn("in use by zoom.us (us.zoom.xos)", text)
+        self.assertTrue(notice)
+
+    def test_app_names_the_same_file(self):
+        import re
+        identity = (SCRIPT.parent.parent.parent / "app" / "Sources" / "voicemill"
+                    / "Identity.swift").read_text(encoding="utf-8")
+        values = dict(re.findall(r'static let (\w+) = "([^"]*)"', identity))
+        self.assertEqual(values.get("microphoneFile"), self.c.MICROPHONE)
+
+    def test_check_where_it_does_not_work(self):
+        self.assertIn("does not work here", self._line(target="mac")[0])
+        with mock.patch.object(self.c.sys, "platform", "linux"):
+            self.assertIn("only on macOS", self.c._microphone_check("", None)[0])
+
+
+class ProjectMute(unittest.TestCase):
+    """Projects muted for a while: file, mark SPEAK_PROJECT, check in the stop branch,
+    subcommands and prompt hook. A fake speak.sh records the mark and its arguments, a fake
+    ssh as well."""
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.tmp = Path(tempfile.mkdtemp(prefix="project"))
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.log_file = self.tmp / "call.txt"
+        (self.tmp / "speak.sh").write_text(
+            f'printf "%s|%s\\n" "${{SPEAK_PROJECT-}}" "$*" > "{self.log_file}"\n'
+            f'cat >> "{self.log_file}"\n', encoding="utf-8")
+        self.ssh = self.tmp / "ssh.txt"
+        self._ssh('printf "%s\\n" "$*" >> "$SSH_LOG"; echo "Sentence from there"')
+        self.file = self.tmp / ".cache" / "voicemill" / "muted-projects"
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.tmp)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _ssh(self, body: str) -> None:
+        ssh = self.bin / "ssh"
+        ssh.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        ssh.chmod(0o755)
+
+    def _env(self, env: dict | None = None) -> dict:
+        return {"VOICEMILL_DIR": str(self.tmp), "PATH": f"{self.bin}:/usr/bin:/bin",
+                "HOME": str(self.tmp), "XDG_RUNTIME_DIR": str(self.tmp / "run"),
+                "SSH_LOG": str(self.ssh), **(env or {})}
+
+    def _hook(self, event: str, payload: dict | None = None, *arguments: str,
+              env: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPT), event, *arguments],
+                              input=json.dumps(payload or {}), text=True, capture_output=True,
+                              env=self._env(env), timeout=30)
+
+    def _call(self) -> str:
+        return self.log_file.read_text(encoding="utf-8") if self.log_file.exists() else ""
+
+    def _stop(self, dir: str, text: str = "<!-- speak: Hello. -->",
+              env: dict | None = None) -> str:
+        self.log_file.unlink(missing_ok=True)
+        run = self._hook("stop", {"session_id": "abc", "cwd": f"/x/{dir}",
+                                  "last_assistant_message": text}, env=env)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return self._call()
+
+    def _history(self) -> list[dict]:
+        return self.c.history_read()
+
+    def test_key_for_directory_and_announcement(self):
+        for name in ("dta-agent", "Dta agent", "DTA_Agent", "dta.agent", " dta  agent "):
+            self.assertEqual(self.c.project_key(name), "dta agent", name)
+        self.assertEqual(self.c.project_key("a--b"), self.c.project_key("A b"))
+        # The same rule in the speech service; without numpy the import is missing, then the
+        # comparison with announcement() is enough, from which foreign names come
+        self.assertEqual(self.c.project_key(announcement({"cwd": "/x/dta-agent"})[5:-1]),
+                         "dta agent")
+
+    def test_switch_read_and_deadline(self):
+        now = time.time()
+        self.assertEqual(self.c.muted_projects_read(), {})
+        self.c.project_mute_set("Dta agent", int(now) + 600)
+        self.c.project_mute_set("notes", int(now) + 60)
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.c.project_muted_until("dta-agent"), int(now) + 600)
+        self.assertIsNone(self.c.project_muted_until("other"))
+        self.assertIsNone(self.c.project_muted_until(""))
+        # After the deadline it plays again; the next write clears the line away
+        self.assertIsNone(self.c.project_muted_until("notes", now + 61))
+        self.c.project_mute_set("notes", None)
+        self.assertNotIn("notes", self.file.read_text(encoding="utf-8"))
+        # A broken line drops out, the rest applies
+        with open(self.file, "a", encoding="utf-8") as f:
+            f.write("tomorrow\tbroken\n\twithout deadline\n123\n")
+        self.assertEqual(list(self.c.muted_projects_read()), ["dta agent"])
+        self.c.project_mute_set(None, None)
+        self.assertFalse(self.file.exists())
+
+    def test_unreadable_file_means_nothing_muted(self):
+        self.file.mkdir(parents=True)
+        self.assertEqual(self.c.muted_projects_read(), {})
+        with self.assertRaises(OSError):
+            self.c.muted_projects_read(strict=True)
+        with self.assertRaises(OSError):
+            self.c.project_mute_set("notes", int(time.time()) + 60)
+
+    def test_simultaneous_writers_lose_no_line(self):
+        runs = [subprocess.Popen([sys.executable, str(SCRIPT), "project-mute", f"p{i}", "30m"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 env=self._env()) for i in range(8)]
+        self.assertEqual([p.wait(timeout=30) for p in runs], [0] * 8)
+        self.assertEqual(sorted(self.c.muted_projects_read()), [f"p{i}" for i in range(8)])
+
+    def test_stop_stays_silent_in_a_muted_project_and_notes_the_marker(self):
+        self.c.project_mute_set("notes", int(time.time()) + 600)
+        self.assertEqual(self._stop("notes"), "")
+        entry = self._history()[0]
+        self.assertEqual((entry["text"], entry["silent"], entry["project"]),
+                         ("Hello.", "project", "notes"))
+        # Without a marker no fallback sentence plays either, and nothing goes into the history
+        self.assertEqual(self._stop("notes", "Only text."), "")
+        # A marker suspected of credentials stays out of the history as otherwise
+        self.assertEqual(self._stop("notes", "<!-- speak: Password: Summer2026! -->"), "")
+        self.assertEqual(len(self._history()), 1)
+        # Another project plays and carries its mark
+        self.assertEqual(self._stop("others"), "others|-v colleague -t 1.1 --louder 8 --source abc "
+                         "--announce From Others. -\nHello.")
+
+    def test_questions_never_carry_the_mark(self):
+        # Not even if Claude Code passes on a value from settings.json
+        self.c.project_mute_set("notes", int(time.time()) + 600)
+        transcript = self.tmp / "t.jsonl"
+        transcript.write_text(json.dumps(START) + "\n", encoding="utf-8")
+        inherited = {"SPEAK_PROJECT": "notes"}
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.tmp / "run")}):
+            for session in ("abc", "xyz"):
+                self.c.mode_write(session, "on")
+        run = self._hook("question", {"session_id": "abc", "cwd": "/x/notes",
+                                      "tool_name": "AskUserQuestion", "tool_input": COLOR},
+                         env=inherited)
+        self.assertEqual(run.returncode, 0)
+        self.assertTrue(self._call().startswith("|"), self._call())
+        self.assertIn("Which color?", self._call())
+        self.log_file.unlink()
+        run = self._hook("abort", {"session_id": "abc", "cwd": "/x/notes",
+                                   "error": "server_error", "last_assistant_message": "x"},
+                         env=inherited)
+        self.assertEqual(run.returncode, 0)
+        self.assertTrue(self._call().startswith("|"), self._call())
+        self.log_file.unlink()
+        # Own session: after the question above the notice in abc would stay silent (announced/)
+        run = self._hook("notification", {"session_id": "xyz", "cwd": "/x/notes",
+                                          "notification_type": "permission_prompt",
+                                          "message": "Claude needs your permission",
+                                          "transcript_path": str(transcript)}, env=inherited)
+        self.assertEqual(run.returncode, 0)
+        self.assertEqual(self._call(), "|-v colleague -t 1.1 --louder 8 --source xyz --announce "
+                         "From Notes. --priority -\nClaude is waiting for your approval.")
+
+    def test_remote_mode_sends_the_mark_as_env(self):
+        # Path over play and ssh; nothing checks here, the file lies on the computer there
+        self.c.project_mute_set("notes", int(time.time()) + 600)
+        self._ssh('printf "%s\\n" "$*" >> "$SSH_LOG"; cat >/dev/null; printf PCM')
+        sound = self.tmp / "sound.raw"
+        env = {"SPEAK_REMOTE": "mac", "SPEAK_PLAYER": f"/bin/sh -c 'cat > {sound}'"}
+        self._stop("notes", env=env)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (sound.exists() and sound.stat().st_size):
+            time.sleep(0.05)
+        call = self.ssh.read_text(encoding="utf-8")
+        self.assertIn("env SPEAK_PROJECT=notes ", call)
+        self.assertTrue(call.rstrip().endswith("--deliver -"), call)
+        # Without a mark no env: stop and status stay as they were
+        command = self.c.remote_command("mac", ["--stop"])
+        self.assertNotIn("env", command[-1])
+
+    def test_muted_rc_notes_the_history(self):
+        entry_id = self.c.history_note({"session_id": "abc"}, "Hello.", "colleague", "notes")
+        with mock.patch.object(self.c, "invoke", return_value=self.c.MUTED_PROJECT_RC), \
+                mock.patch.object(self.c, "devices", return_value=[]), \
+                mock.patch.object(self.c, "muted_since", return_value=None), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SPEAK_REMOTE", None)
+            self.assertEqual(self.c.render("Hello.", "colleague", "abc", entry_id=entry_id), 0)
+        self.assertEqual(self._history()[0]["silent"], "project")
+        entry_id = self.c.history_note({"session_id": "abc"}, "Two.", "colleague", "notes")
+        with mock.patch.object(self.c, "invoke", return_value=self.c.MUTED_PROJECT_RC), \
+                mock.patch.object(self.c, "devices", return_value=["here"]), \
+                mock.patch.object(self.c, "choose_device", return_value="here"), \
+                mock.patch.object(self.c, "state_dir", return_value=self.tmp), \
+                mock.patch.object(self.c, "muted_since", return_value=None), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SPEAK_REMOTE", None)
+            self.assertEqual(self.c.play({"args": ["-v", "colleague"], "text": "Two.",
+                                          "source": "abc", "entry_id": entry_id}), 0)
+        self.assertEqual(self._history()[0]["silent"], "project")
+
+    def test_muted_rc_over_deliver_notes_the_history(self):
+        # Even if the player fails on the empty input
+        self._ssh('cat >/dev/null; echo "Project notes is muted" >&2; exit 76')
+        for player in ("cat >/dev/null", "cat >/dev/null; exit 1"):
+            entry_id = self.c.history_note({"session_id": "abc"}, "Hello.", "colleague",
+                                           "notes")
+            env = {"SPEAK_REMOTE": "mac", "SPEAK_PLAYER": f"/bin/sh -c '{player}'",
+                   "PATH": f"{self.bin}:/usr/bin:/bin"}
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(self.c, "state_dir", return_value=self.tmp):
+                self.assertEqual(self.c.play({"args": ["-v", "colleague"], "text": "Hello.",
+                                              "source": "abc", "entry_id": entry_id}), 0)
+            self.assertEqual(self._history()[0]["silent"], "project", player)
+
+    def test_prompt_switches_the_project_of_the_session(self):
+        run = self._hook("prompt", {"session_id": "abc", "cwd": "/x/notes",
+                                    "prompt": "/speak mute project 30m"})
+        reply = json.loads(run.stdout)
+        self.assertEqual(reply["decision"], "block")
+        self.assertIn("notes muted until", reply["reason"])
+        until = self.c.project_muted_until("notes")
+        self.assertAlmostEqual(until, time.time() + 1800, delta=60)
+        self.assertFalse(self.tmp.joinpath(".cache", "voicemill", "mute").exists())
+        # Without a duration one hour, a duration not understood with a notice
+        self._hook("prompt", {"session_id": "abc", "cwd": "/x/notes",
+                              "prompt": "/speak mute project"})
+        self.assertAlmostEqual(self.c.project_muted_until("notes"), time.time() + 3600, delta=60)
+        run = self._hook("prompt", {"session_id": "abc", "cwd": "/x/notes",
+                                    "prompt": "/speak mute project please"})
+        self.assertIn("the duration \"please\"", json.loads(run.stdout)["reason"])
+        run = self._hook("prompt", {"session_id": "abc", "cwd": "/x/notes",
+                                    "prompt": "/speak unmute project"})
+        self.assertIn("notes unmuted again", json.loads(run.stdout)["reason"])
+        self.assertIsNone(self.c.project_muted_until("notes"))
+
+    def test_prompt_in_remote_mode_switches_there(self):
+        run = self._hook("prompt", {"session_id": "abc", "cwd": "/x/notes",
+                                    "prompt": "/speak mute project 30m"},
+                         env={"SPEAK_REMOTE": "mac"})
+        self.assertEqual(json.loads(run.stdout)["reason"], "Sentence from there")
+        call = self.ssh.read_text(encoding="utf-8")
+        self.assertIn("--project-mute notes ", call)
+        self.assertFalse(self.file.exists())
+
+    def test_projects_list(self):
+        now = time.time()
+        for name in ("old", "notes", "dta-agent", "Dta agent"):
+            self.c.history_note({"session_id": "abc"}, "x", "colleague", name)
+        old = self._history()[-1]
+        path = self.tmp / ".cache" / "voicemill" / "history" / f"{old['id']}.json"
+        entry = json.loads(path.read_text(encoding="utf-8"))
+        entry["time"] = now - self.c.PROJECTS_PERIOD - 10
+        path.write_text(json.dumps(entry), encoding="utf-8")
+        self.c.project_mute_set("remote", int(now) + 600)
+        listing = self.c.projects_list()
+        # Names as in the announcement, whether directory name or name of another device
+        self.assertEqual([(p["name"], p["muted_until"]) for p in listing["projects"]],
+                         [("Dta agent", None), ("Notes", None), ("Remote", int(now) + 600)])
+        last = [p["last"] for p in listing["projects"]]
+        self.assertIsNone(last[2])
+        self.assertTrue(all(abs(t - now) < 60 for t in last[:2]), last)
+        self.assertEqual(listing["more"], 0)
+        with mock.patch.object(self.c, "PROJECTS_MAX", 1):
+            self.assertEqual(self.c.projects_list()["more"], 1)
+            # A muted project beyond the limit still stands there and does not count
+            self.c.project_mute_set("notes", int(now) + 600)
+            listing = self.c.projects_list()
+            self.assertIn("Notes", [p["name"] for p in listing["projects"]])
+            self.assertEqual(listing["more"], 0)
+
+    def test_all_unmute_clears_away_an_unreadable_file(self):
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text("123\tnotes\n", encoding="utf-8")
+        self.file.chmod(0)
+        try:
+            if os.access(self.file, os.R_OK):
+                self.skipTest("root reads every file")
+            with self.assertRaises(OSError):
+                self.c.project_mute_set("x", int(time.time()) + 60)
+            self.c.project_mute_set(None, None)
+            self.assertFalse(self.file.exists())
+        finally:
+            if self.file.exists():
+                self.file.chmod(0o600)
+
+    def test_error_from_there_with_reason(self):
+        remote = {"SPEAK_REMOTE": "mac"}
+        self._ssh("echo '{\"ok\": false, \"error\": \"History not readable: broken\"}'; exit 1")
+        run = self._hook("projects", None, "--json", env=remote)
+        self.assertEqual(json.loads(run.stdout)["error"], "History not readable: broken")
+        self._ssh("echo '17:31:02 Projects not writable: full' >&2; exit 1")
+        run = self._hook("project-unmute", None, "notes", env=remote)
+        self.assertIn("Conversation mode: Projects not writable: full.", run.stderr)
+
+    def test_subcommands(self):
+        run = self._hook("project-mute", None, "Dta agent", "30m")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("Dta agent muted until", run.stdout)
+        self.assertIsNotNone(self.c.project_muted_until("dta-agent"))
+        for arguments in (["notes"], ["notes", "please"], []):
+            self.assertEqual(self._hook("project-mute", None, *arguments).returncode, 2,
+                             arguments)
+        run = self._hook("projects", None, "--json")
+        self.assertEqual(json.loads(run.stdout)["projects"][0]["name"], "Dta agent")
+        self.assertEqual(self._hook("project-unmute", None, "dta-agent").returncode, 0)
+        self.assertIsNone(self.c.project_muted_until("Dta agent"))
+        self.assertEqual(self._hook("project-unmute", None, "--all").returncode, 0)
+        self.assertEqual(self._hook("project-unmute").returncode, 2)
+
+    def test_subcommands_in_remote_mode(self):
+        remote = {"SPEAK_REMOTE": "mac"}
+        self._ssh('printf "%s\\n" "$*" >> "$SSH_LOG"; '
+                  'echo \'{"ok": true, "projects": [], "more": 0}\'')
+        run = self._hook("projects", None, "--json", env=remote)
+        self.assertEqual(json.loads(run.stdout), {"ok": True, "projects": [], "more": 0})
+        self.assertTrue(self.ssh.read_text(encoding="utf-8").rstrip().endswith("--projects"))
+        # Not reached, an older version there and empty output are errors
+        for body, message in (("exit 255", "not reached"),
+                              ("echo 'error: unrecognized arguments: --projects' >&2; exit 2",
+                               "not know muted projects yet"),
+                              ("exit 0", "without output")):
+            self._ssh(body)
+            run = self._hook("project-mute", None, "notes", "30m", env=remote)
+            self.assertEqual(run.returncode, 1, body)
+            self.assertIn(message, run.stderr, body)
+            run = self._hook("projects", None, "--json", env=remote)
+            self.assertEqual((run.returncode, json.loads(run.stdout)["ok"]), (1, False), body)
+
+    def test_check_names_muted_projects(self):
+        self.c.project_mute_set("notes", int(time.time()) + 600)
+        run = self._hook("check", None, "--json")
+        texts = [line["text"] for line in json.loads(run.stdout)["lines"]]
+        self.assertTrue(any(t.startswith("Project notes until") for t in texts), texts)
+        self.file.unlink()
+        self.file.mkdir()
+        run = self._hook("check", None, "--json")
+        texts = [line["text"] for line in json.loads(run.stdout)["lines"]
+                 if line["level"] == "error"]
+        self.assertTrue(any("muted-projects not readable" in t for t in texts), texts)
 
 
 if __name__ == "__main__":

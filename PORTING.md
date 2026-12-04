@@ -15,9 +15,9 @@ language requires otherwise. Such places are listed below with a reason.
 | Field | Value |
 |---|---|
 | Repository | `fidpa/stimmwerk` |
-| Tag | `v0.35.0` |
-| Commit | `999f982a055466b45c1cd80a115501ca4ee1e1fa` |
-| Read from | the tag (`git show v0.35.0:<path>`), never the working tree |
+| Tag | `v0.38.0` |
+| Commit | `c64157dc050c04d04bbe5b85ecbad5f44eef5157` |
+| Read from | the tag (`git show v0.38.0:<path>`), never the working tree |
 
 ## Port status
 
@@ -34,7 +34,7 @@ Update this table at the end of each session; a new session continues from here.
 
 ## File map
 
-Every tracked file of Stimmwerk `v0.35.0` (96 files) and its counterpart.
+Every tracked file of Stimmwerk `v0.38.0` (98 files) and its counterpart.
 
 | Stimmwerk | voicemill | How |
 |---|---|---|
@@ -89,6 +89,7 @@ Every tracked file of Stimmwerk `v0.35.0` (96 files) and its counterpart.
 | `tests/test_claude_code.py` | `tests/test_claude_code.py` | ported |
 | `tests/test_hoerfassung.py` | `tests/test_readaloud.py` | ported |
 | `tests/test_linux.py` | `tests/test_linux.py` | ported; messages of `setup.sh` English |
+| `tests/test_mikrofon.py` | `tests/test_microphone.py` | ported (since v0.37.0) |
 | `tests/test_modelle.py` | `tests/test_models.py` | ported |
 | `tests/test_sprechdienst.py` | `tests/test_speech_service.py` | ported |
 | `tests/test_windows.py` | `tests/test_windows.py` | ported; messages of `setup.sh` and `qwen_gguf.py` English |
@@ -96,6 +97,7 @@ Every tracked file of Stimmwerk `v0.35.0` (96 files) and its counterpart.
 | `vorlesen.sh` | `narrate.sh` | ported |
 | `werkzeuge/atem.py` | `tools/breath.py` | ported (since v0.27.0 numpy and scipy instead of PyTorch) |
 | `werkzeuge/hoerfassung.py` | `tools/readaloud.py` | rewritten for English text (see below); structure kept |
+| `werkzeuge/mikrofon.py` | `tools/microphone.py` | ported (since v0.37.0); messages English |
 | `werkzeuge/modelle.py` | `tools/models.py` | ported |
 | `werkzeuge/pdf_zu_text.py` | `tools/pdf_to_text.py` | ported; page and margin-note markers English |
 | `werkzeuge/pruefen.py` | `tools/check.py` | ported |
@@ -173,6 +175,10 @@ voicemill and Stimmwerk share no file, directory, socket, lock or variable on on
 | Service log | `~/Library/Logs/stimmwerk/sprechdienst.log` | `~/Library/Logs/voicemill/speech_service.log` |
 | Audio files (`--file`) | `~/Library/Caches/stimmwerk/dateien/sprechen-*.mp3` | `~/Library/Caches/voicemill/files/speak-*.mp3` |
 | Lock holder word of the service | `dienst` | `service` |
+| Projects muted for a while, one line `DEADLINE<TAB>NAME` each, and the lock of their writers (since Stimmwerk v0.38.0) | `~/.cache/stimmwerk/stumm-projekte`, `…/stumm-projekte.lock` | `~/.cache/voicemill/muted-projects`, `…/muted-projects.lock` |
+| Volume of this device in percent (since Stimmwerk v0.36.0) | `~/.cache/stimmwerk/lautstaerke` | `~/.cache/voicemill/volume` |
+| Switch of the pause while the microphone is busy (since Stimmwerk v0.37.0) | `~/.cache/stimmwerk/mikrofon` | `~/.cache/voicemill/microphone` |
+| UserDefaults key of the app (duration of a click in the menu "Projects", since Stimmwerk v0.38.0) | `projektDauer` | `projectDuration` |
 | Command | `/sprechen [aus \| datei \| stumm \| laut]` | `/speak [off \| file \| mute \| unmute]` |
 | Speech marker | `<!-- sprechen: … -->` | `<!-- speak: … -->` |
 | Marker also read (since Stimmwerk v0.19.1) | `<!-- speak: … -->` | `<!-- sprechen: … -->` |
@@ -223,6 +229,8 @@ uses them.
 | `SIGNATUR_ID`, `NOTAR_PROFIL`, `NOTAR_SCHLUESSEL`, `NOTAR_SCHLUESSEL_ID`, `NOTAR_AUSSTELLER`, `NOTAR_FRIST` (`app/signieren.sh`) | `SIGNING_ID`, `NOTARY_PROFILE`, `NOTARY_KEY`, `NOTARY_KEY_ID`, `NOTARY_ISSUER`, `NOTARY_DEADLINE` |
 | `SPRECHEN_VERLAUF_GEMERKT` (set by the hook script for its children, since v0.30.0) | `SPEAK_HISTORY_NOTED` |
 | `SPRECHEN_STUMM_DAUER` (deadline of a mute without a duration, settings file only; since v0.34.0) | `SPEAK_MUTE_DURATION` |
+| `SPRECHEN_PROJEKT` (mark of a finished answer, set by the stop branch only, over ssh as `env` in front of `sprechen.sh`; since v0.38.0) | `SPEAK_PROJECT` |
+| `SPRECHEN_MIKROFON_IGNORIEREN` (bundle IDs or program names the microphone pause ignores, settings file only; since v0.37.0) | `SPEAK_MICROPHONE_IGNORE` |
 | `HF_HUB_VERBOSITY`, `XDG_*`, `CLAUDE_*`, `TMPDIR`, `MLX_PTX_CACHE_DIR`, `PYTHONUTF8`, `CUDA_VISIBLE_DEVICES`; since v0.29.0 `UV_VENV_CLEAR`, `MSYS2_ARG_CONV_EXCL`, `SYSTEMROOT`; since v0.30.0 `SSH_CONNECTION` | unchanged |
 
 ### Scripts, options and subcommands
@@ -282,6 +290,13 @@ uses them.
 | `claude_sprechen.py frage`, `freigabe` (since v0.32.0), `abbruch` (since v0.33.0) | `question`, `approval`, `abort` |
 | `$sprechen` (the command in Codex, since v0.33.0) | `$speak` |
 | `/sprechen stumm DAUER` (since v0.34.0): words `für`, `bis`, `morgen`, `uhr`/`h`, `eine`, `halbe stunde`/`eine halbe stunde`, units `m`, `min`, `minute`, `minuten`, `h`, `std`, `stunde`, `stunden` | `/speak mute DURATION`: `for`, `until`, `tomorrow`, `o'clock`/`h`, `an`, `half an hour`/`a half hour`/`half hour`, units `m`, `min`, `mins`, `minute`, `minutes`, `h`, `hr`, `hrs`, `hour`, `hours` (see "Rewritten") |
+| `claude_sprechen.py lautstaerke [PROZENT] [--json]` (since v0.36.0) | `volume [PERCENT] [--json]` |
+| `claude_sprechen.py mikrofon [an\|aus] [--json]` (since v0.37.0) | `microphone [on\|off] [--json]` |
+| `claude_sprechen.py projekte [--json]`, `projekt-stumm NAME DAUER`, `projekt-laut NAME \| --alle` (since v0.38.0) | `projects [--json]`, `project-mute NAME DURATION`, `project-unmute NAME \| --all` |
+| `/sprechen stumm projekt [DAUER]`, `/sprechen laut projekt` (word `projekt`, since v0.38.0) | `/speak mute project [DURATION]`, `/speak unmute project` (word `project`) |
+| `sprechen.sh --projekte`, `--projekt-stumm NAME FRIST`, `--projekt-laut NAME`, `--projekte-laut` (also `sprechdienst.py`, since v0.38.0) | `--projects`, `--project-mute NAME DEADLINE`, `--project-unmute NAME`, `--projects-unmute` |
+| `mikrofon.py [--json] [--ignorieren "…"]` (since v0.37.0) | `microphone.py [--json] [--ignore "…"]` |
+| Exit code of `sprechen.sh` for an answer of a muted project (`STUMM_PROJEKT_RC`, since v0.38.0) | `76`, unchanged |
 | `claude_sprechen.py datei TEXT` (file without MLX) | `file TEXT` |
 | `claude_sprechen.py datei -v, --stimme`, `-t, --tempo`, `--lauter`, `--datei` (hidden) | `-v, --voice`, `-t, --tempo`, `--louder`, `--file` |
 | `/sprechen` arguments `aus`, `datei`, `stumm`, `laut` | `/speak` arguments `off`, `file`, `mute`, `unmute` |
@@ -304,6 +319,8 @@ uses them.
 | status `version`, `kern`, `atem` (values `lädt`, `an`, `fehlt`, `fehler`, `ungeprüft`) | `version`, `core`, `breath` (values `loading`, `on`, `missing`, `error`, `unchecked`) |
 | state file: `zustand` (values `lädt`, `bereit`, `spricht`, `fehler`), `pid`, `version`, `kern` | `state` (values `loading`, `ready`, `speaking`, `error`), `pid`, `version`, `core` |
 | Windows (since v0.29.0): request field `token`; address file `port`, `token`, `pid` | unchanged |
+| since v0.37.0: status `mikrofon` with `an`, `abfrage` (values `ok`, `unbekannt`, `fehlt`, `ungeprüft`), `belegt`, `seit_s`; state file `mikrofon_belegt` | `microphone` with `on`, `query` (`ok`, `unknown`, `missing`, `unchecked`), `busy`, `since_s`; `microphone_busy` |
+| since v0.38.0: request field `projekt`; status `projekt` | `project`; `project` |
 
 ### JSON output of the setup commands and of `models.py`
 
@@ -319,6 +336,11 @@ uses them.
 | `modelle.py pruefen --json`: `vollstaendig`, `cache`, `modelle`; per model `modell`, `vollstaendig`, `geladen` | `models.py check --json`: `complete`, `cache`, `models`; per model `model`, `complete`, `loaded` |
 | `verlauf --json` (since v0.30.0): `ok`, `eintraege`, `weitere`, `geloescht`, `fehler`; per entry `kennung`, `wann`, `projekt`, `anfang`, `text`, `still` | `history --json`: `ok`, `entries`, `more`, `deleted`, `error`; per entry `id`, `when`, `project`, `preview`, `text`, `silent` |
 | history file `<kennung>.json`: `zeit`, `projekt`, `stimme`, `quelle`, `text`, `still` (values `stumm`, `kein-geraet`) | `<id>.json`: `time`, `project`, `voice`, `source`, `text`, `silent` (values `muted`, `no-device`) |
+| history value `still` `projekt` (answer of a muted project, since v0.38.0) | `silent` `project` |
+| `projekte --json` (since v0.38.0): `ok`, `projekte`, `weitere`, `fehler`; per project `name`, `stumm_bis`, `zuletzt` | `projects --json`: `ok`, `projects`, `more`, `error`; `name`, `muted_until`, `last` |
+| `lautstaerke --json` (since v0.36.0): `lautstaerke`; `mikrofon --json` (since v0.37.0): `mikrofon` | `volume --json`: `volume`; `microphone --json`: `microphone` |
+| `mikrofon.py --json` (since v0.37.0): `verfuegbar`, `geraete`, `prozesse` (per process `pid`, `bundle`, `name`, `anzeige`, `ignoriert`), `belegt`, `dauer_ms` | `microphone.py --json`: `available`, `devices`, `processes` (`pid`, `bundle`, `name`, `display`, `ignored`), `busy`, `duration_ms` |
+| `check` areas `Lautstärke` (since v0.36.0), `Mikrofon` (since v0.37.0) | `Volume`, `Microphone` |
 | probe file of `qwen_gguf.py probe` (since v0.29.0): `faktor`, `geraet`, `zeit`; device list of `geraete()`: `name`, `beschreibung`, `typ`, `frei`, `gesamt` | `factor`, `device`, `time`; `devices()`: `name`, `description`, `type`, `free`, `total` |
 
 ### Files and directories inside the repo
@@ -456,6 +478,30 @@ except these locals:
 | `pruefe()` | `check_file()` |
 | locals `woerter`, `audio_min`, `rechen_min`, `kuerzel`, `titel`, `muster`, `treffer`, `lang` | `words`, `audio_min`, `compute_min`, `acronyms`, `title`, `pattern`, `hits`, `long` |
 
+### `tools/microphone.py` (`werkzeuge/mikrofon.py`, since v0.37.0)
+
+| Stimmwerk | voicemill |
+|---|---|
+| `IGNORIEREN_VORGABE`, `_COREAUDIO`, `_COREFOUNDATION`, `_SYSTEM`, `_UTF8` | `IGNORE_DEFAULT`, `_COREAUDIO`, `_COREFOUNDATION`, `_SYSTEM`, `_UTF8` |
+| `_vier()`, `_GLOBAL`, `_EINGANG`, `_GERAETE`, `_PROZESSE`, `_STROEME`, `_LAEUFT_IRGENDWO`, `_GERAETENAME`, `_PID`, `_BUNDLE`, `_NIMMT_AUF` | `_fourcc()`, `_GLOBAL`, `_INPUT`, `_DEVICES`, `_PROCESSES`, `_STREAMS`, `_RUNNING_SOMEWHERE`, `_DEVICE_NAME`, `_PID`, `_BUNDLE`, `_IS_RECORDING` |
+| class `Prozess` (`pid`, `bundle`, `name`), class `_Adresse`, `_bibliotheken` | `Process` (`pid`, `bundle`, `name`), `_Address`, `_libraries` |
+| `_laden()`, `_roh()`, `_zahlen()`, `_text()`, `_programmname()` | `_load()`, `_raw()`, `_numbers()`, `_text()`, `_program_name()` |
+| `verfuegbar()`, `geraete()`, `geraet_laeuft()`, `roh_prozesse()`, `anzeigename()`, `auswerten(roh, ignorieren, ohne_pid)`, `prozesse(ignorieren, ohne_pid)`, `belegt(ignorieren, ohne_pid)` | `available()`, `devices()`, `device_running()`, `raw_processes()`, `display_name()`, `evaluate(raw, ignore, except_pid)`, `processes(ignore, except_pid)`, `busy(ignore, except_pid)` |
+| locals `code`, `ca`, `cf`, `zeiger`, `u32p`, `objekt`, `adresse`, `groesse`, `puffer`, `daten`, `anzahl`, `bib`, `liste`, `laufend`, `geraet`, `wert`, `gefunden`, `pid`, `prozess`, `name`, `weg`, `laeuft`, `beginn`, `dauer_ms`, `ergebnis`, `gefiltert`, `vermerk`, `namen` | `code`, `ca`, `cf`, `pointer`, `u32p`, `obj`, `address`, `size`, `buffer`, `data`, `count`, `libs`, `entries`, `running`, `device`, `value`, `found`, `pid`, `process`, `name`, `gone`, `is_running`, `begin`, `duration_ms`, `result`, `filtered`, `note`, `names` |
+| argparse dest `ignorieren` | `ignore` |
+
+### Shared names of the volume, the microphone pause and the muted projects (since v0.36.0)
+
+Names that `claude_speak.py`, `speech_service.py`, the tests and the app share. The names that
+stay inside one file are in the section of that file.
+
+| Stimmwerk | voicemill |
+|---|---|
+| file constants `LAUTSTAERKE`, `MIKROFON`, `STUMM_PROJEKTE`, `STUMM_PROJEKTE_SPERRE` (hook script only), `PROJEKT_VARIABLE`, `STUMM_PROJEKT_RC`, `STILL_PROJEKT`, `MIKROFON_IGNORIEREN` | `VOLUME`, `MICROPHONE`, `MUTED_PROJECTS`, `MUTED_PROJECTS_LOCK`, `PROJECT_VARIABLE`, `MUTED_PROJECT_RC`, `SILENT_PROJECT`, `MICROPHONE_IGNORE` |
+| hook script: `projekt_schluessel()`, `projekt_anzeige()`, `projekte_stumm_lesen(jetzt, streng)`, `projekt_stumm_bis()`, `projekt_stumm_schalten(name, frist)`, `projekt_satz(name, frist)`, `projekte_liste(jetzt)`, `lautstaerke_lesen()`, `mikrofon_an()`, `mikrofon_skript()`, `mikrofon_moeglich()` | `project_key()`, `project_display()`, `muted_projects_read(now, strict)`, `project_muted_until()`, `project_mute_set(name, deadline)`, `project_sentence(name, deadline)`, `projects_list(now)`, `volume_read()`, `microphone_on()`, `microphone_script()`, `microphone_possible()` |
+| service: `_projekt_schluessel()`, `_projekt_anzeige()`, `_projekte_stumm()`, `_projekt_stumm()`, `lautstaerke_lesen()`, `lautstaerke_faktor(prozent)`, `mit_lautstaerke(basis)` (attributes `faktor`, `blende`) | `_project_key()`, `_project_display()`, `_muted_projects()`, `_project_muted()`, `volume_read()`, `volume_factor(percent)`, `with_volume(base)` (`factor`, `fade`) |
+| sentences: `Gesprächsmodus: <Name> wieder laut.`, `Gesprächsmodus: <Name> stumm bis …; Rückfragen, Freigaben und Abbrüche kommen durch. /sprechen laut projekt hebt es früher auf.`, `Gesprächsmodus: alle Projekte wieder laut.` | `Conversation mode: <Name> unmuted again.`, `Conversation mode: <Name> muted until …; questions, approvals and aborts still come through. /speak unmute project lifts it earlier.`, `Conversation mode: all projects unmuted again.` |
+
 ### `tools/speech_service.py`
 
 | Stimmwerk | voicemill |
@@ -532,6 +578,15 @@ except these locals:
 | priority (since v0.33.0): `VORRANG`, `FORTSETZUNG`, `NORMAL`, `ABLAUF_RUNDE`, `_ansage_faellig()`, `plan_mit_ansage()`, class `Warteschlange` (`_zaehler`) | `PRIORITY`, `CONTINUATION`, `NORMAL`, `DRAIN_ROUND`, `_announcement_due()`, `plan_with_announcement()`, `JobQueue` (`_counter`) |
 | `Auftrag.vorrang`, `fortsetzung`, `plan`, `angehalten`, `beginn`, `stufe`, `nummer`; `Dienst._vorrang_wartet()`, `_anhalten()`, `_ablaufen()`; argparse dest `vorrang` | `Job.priority`, `continuation`, `plan`, `paused`, `begin`, `level`, `number`; `Service._priority_waiting()`, `_pause()`, `_drain()`; `priority` |
 | locals of the priority: `wartend`, `geordnet`, `zuruecknehmen`, `behalten`, `stueck`, `eigen`, `eingereiht`, `fortsetzung`, `ereignis`, `anhalten` (bool in `_ausgeben()`, `_ablaufen()`), `pause` (seconds), `vorab`, `werte`, `start`, `satz`, `absatzende` | `queued`, `ordered`, `take_back`, `keep`, `chunk`, `own`, `enqueued`, `continuation`, `event`, `may_pause` (`pause` is taken by the seconds of the pause), `pause`, `precomputed`, `values`, `start`, `sentence`, `paragraph_end` |
+| volume and microphone pause (since v0.36.0, v0.37.0): `LAUTSTAERKE_RUNDE`, `MIKROFON_RUNDE`, `MIKROFON_PROZESSE`, `MIKROFON_ENTPRELLEN`, `MIKROFON_NACHLAUF`, `MIKROFON_HOECHSTENS`, `MIKROFON_HOECHSTENS_VORRANG`, `MIKROFON_WACH`, `MIKROFON_VERALTET`, `MIKROFON_VORAB`, `MIKROFON_SPERRE_FRIST`, `MIKROFON_SPERRE_RUNDE`, `MIKROFON_BLENDE_HOECHSTENS` | `VOLUME_ROUND`, `MICROPHONE_ROUND`, `MICROPHONE_PROCESSES`, `MICROPHONE_DEBOUNCE`, `MICROPHONE_RUN_ON`, `MICROPHONE_MAX`, `MICROPHONE_MAX_PRIORITY`, `MICROPHONE_AWAKE`, `MICROPHONE_STALE`, `MICROPHONE_AHEAD`, `MICROPHONE_LOCK_DEADLINE`, `MICROPHONE_LOCK_ROUND`, `MICROPHONE_FADE_MAX` |
+| `_projekte_stand`; in `mit_lautstaerke` class `Player`, `_angewendet`; locals `pfad`, `info`, `kennung`, `inhalt`, `projekte`, `zeile`, `frist`, `tab`, `prozent`, `basis`, `ziel` | `_projects_state`; `Player`, `_applied`; `path`, `info`, `ident`, `content`, `projects`, `line`, `deadline`, `tab`, `percent`, `base`, `target` |
+| `Auftrag.projekt`, `rest`, `wartet_seit` | `Job.project`, `rest`, `waiting_since` |
+| `Dienst.geraetesperre`, `_zustand_sperre`, `plattform`, `mikrofon_abfrage`, `mikrofon_stand`, `mikrofon_bestaetigt`, `pause`, `pause_seit`, `mikrofon_belegt`, `_mikrofon_treffer`, `_pausiert`, `_eingereiht`, `_pause_wechsel`, `_geweckt`, `_abfrage_bitte`, `_abfrage_fertig` | `Service.device_lock`, `_state_lock`, `platform`, `microphone_query`, `microphone_state`, `microphone_confirmed`, `pause`, `pause_since`, `microphone_busy`, `_microphone_hit`, `_paused`, `_enqueued`, `_pause_change`, `_woken`, `_query_request`, `_query_done` |
+| `Dienst._sprechendes_projekt()`, `_projekt_still()`, `_lautstaerke_setzen()`, `_lautstaerke_wache()`, `_mikrofon_an()`, `_mikrofon_status()`, `_mikrofon_laden()`, `_mikrofon_ignorieren()`, `_wache_aktiv(jetzt)`, `_mikrofon_wache()`, `_mikrofon_getroffen(namen, jetzt)`, `_pause_beginnen(namen)`, `_puffer_zuruecknehmen()`, `_pause_sperre_nehmen()`, `_pause_beenden(grund)`, `_mikrofon_haelt_an()`, `_pause_aufraeumen()`, `_zurueckstellen()`; `_anhalten(…, grund)` with value `"vorrang"` | `_speaking_project()`, `_project_silent()`, `_volume_set()`, `_volume_watch()`, `_microphone_on()`, `_microphone_status()`, `_microphone_load()`, `_microphone_ignore()`, `_watch_active(now)`, `_microphone_watch()`, `_microphone_hit_seen(names, now)`, `_pause_begin(names)`, `_buffer_take_back()`, `_pause_lock_take()`, `_pause_end(reason)`, `_microphone_holds()`, `_pause_clean_up()`, `_put_back()`; `_pause(…, reason)` with `"priority"` |
+| locals of the microphone pause: `abfrage`, `geraet_lief`, `letzte_prozesse`, `letzter_treffer`, `frei`, `prozesse_bekannt`, `bitte`, `geraet`, `gefunden`, `puffer`, `sperre_puffer`, `klingt`, `latenz`, `warten`, `im_puffer`, `beendet`, `kopf`, `dauer`, `weg`, `verfallen`, `juengste`, `grenze`, `zurueck`, `vorhanden`, `pausiert`, `gesperrt`, `gehalten` | `query`, `device_ran`, `last_processes`, `last_hit`, `free`, `processes_known`, `request`, `device`, `found`, `buffer`, `buffer_lock`, `sounding`, `latency`, `wait`, `in_buffer`, `ended`, `head`, `duration`, `gone`, `expired`, `youngest`, `limit`, `back`, `available`, `paused`, `locked`, `held` |
+| `_hook_modul()`, `fremden_auftrag_merken(…, projekt, still)` (returns the entry ID), `_fremd_still_vermerken(kennung)`, `projekte_befehl(args)`; locals `liste`, `frist_text`, `satz` | `_hook_module()`, `note_foreign_job(…, project, silent)`, `_foreign_silent_note(entry_id)`, `projects_command(args)`; `entries`, `deadline_text`, `sentence` |
+| `_haengenden_beenden(inhalt)`, `_fremden_player_beenden(inhalt)`, class `Geraetesperre` (`_lock`, `_datei`, `halter`, `nehmen(halter)`, `freigeben(halter)`; holder words `auftrag`, `pause`) | `_end_hung(content)`, `_foreign_player_end(content)`, `DeviceLock` (`_lock`, `_file`, `holders`, `take(holder)`, `release(holder)`; `job`, `pause`) |
+| `empfangen(anfrage, ausgabe, gezaehlt)`; argparse dest `projekte`, `projekt_stumm`, `projekt_laut`, `projekte_laut`; in `main()` `projekt`, `kennung`, `gezaehlt`, `rc` | `receive(request, output, counted)`; `projects`, `project_mute`, `project_unmute`, `projects_unmute`; `project`, `entry_id`, `counted`, `rc` |
 
 ### `integrations/claude-code/claude_speak.py`
 
@@ -718,6 +773,12 @@ except these locals:
 | `_zahlwort()`, `_limit_satz()`, `abbruch_fehler()`, `abbruch_satz()`, `_abbruch_pfad()`, `abbruch_neu()`, `abgebrochen_vergessen()`, `abbruch_ansage()`; locals `zehner`, `einer`, `art`, `tageszeit`, `fehler`, `zusatz`, `zeile`, `zustand` | `_number_word()`, `_limit_sentence()`, `abort_error()`, `abort_sentence()`, `_abort_path()`, `abort_new()`, `aborted_forget()`, `abort_announcement()`; `tens`, `ones`, `kind`, `meridiem`, `error`, `suffix`, `line`, `state` |
 | credentials (since v0.32.0): `GEHEIMNIS`, `LANGE_KETTE`, `VERDACHT_MARKE`, `geheimnis_verdacht()`; in `plan_eintragen()` locals `stop_praefix`, `praefix` | `SECRET`, `LONG_STRING`, `SUSPECT_MARKER`, `secret_suspected()`; `stop_prefix`, `prefix` |
 | locals of the setup: `gebuendelt`, `gefunden`, `alle`, `installationen`, `anzahl`, `woerter`, `skripte`, `folgt`, `unter`, `liste`, `optionen`, `roh`, `modus`, `stempel`, `weg`, `lage`, `hatte_hooks`, `beruehrt`, `ueberzaehlig`, `leer`, `settings_neu`, `link_neu`, `ziel_link`, `stelle`, `neue`, `ueberstimmt` | `bundled`, `found`, `all_entries`, `installations`, `count`, `words`, `scripts`, `follows`, `sub`, `items`, `options`, `raw`, `mode`, `stamp`, `gone`, `state`, `had_hooks`, `touched`, `surplus`, `empty`, `settings_new`, `link_new`, `target_link`, `position`, `new_line`, `overridden` |
+| projects muted for a while (since v0.38.0): `PROJEKT_STUMM_STANDARD`, `PROJEKTE_ZEITRAUM`, `PROJEKTE_MAX`, `PROJEKT_WORT` | `PROJECT_MUTE_DEFAULT`, `PROJECTS_PERIOD`, `PROJECTS_MAX`, `PROJECT_WORD` |
+| `_projekte_pfad()`, `_projekte_zeilen()`, `_projekte_entfernt()`, `projekt_schalten()`, `projekt_schalter_aus_eingabe()`, `_projekt_still_vermerken()`, `projekte_befehl()`, `projekt_schalten_befehl(argumente, stumm)` | `_projects_path()`, `_projects_lines()`, `_projects_remote()`, `project_switch()`, `project_switch_from_input()`, `_project_silent_note()`, `projects_command()`, `project_switch_command(arguments, mute)` |
+| volume and microphone (since v0.36.0 and v0.37.0): `lautstaerke_befehl()`, `mikrofon_befehl()`, `MIKROFON_AUSNEHMEN`, `_mikrofon_pruefen()`, `NUR_DATEI`; parameter `still` of `verlauf_merken()` | `volume_command()`, `microphone_command()`, `MICROPHONE_EXEMPT`, `_microphone_check()`, `FILE_ONLY`; `silent` |
+| inside `LOCK_PY` (since v0.36.0): `laut`, `faktor()`, `leiser()`, `alt`, `rest`, `z` | `vol`, `factor()`, `quieter()`, `old`, `rest`, `z` |
+| locals of the new functions: `schluessel`, `projekte`, `streng`, `sperre`, `gesehen`, `gezeigt`, `stumm` (dict), `gemeldet`, `liste` (result dict), `bis`, `prozent`, `an`, `modul`, `mikrofon` (status dict), `belegt`, `ignorieren`, `status_hier`, `bereich`, `fuer`, `projekt_name`, `vorn` | `key`, `projects`, `strict`, `lock`, `seen`, `shown`, `muted`, `reported`, `listing`, `until`, `percent`, `on`, `module`, `microphone`, `busy`, `ignore`, `status_here`, `area`, `applies_to`, `project_name`, `front` |
+| argparse positional `prozent`, `schalter` (`an`, `aus`) | `percent`, `switch` (`on`, `off`) |
 
 ### `tools/models.py`
 
@@ -788,6 +849,11 @@ except these locals:
 | class `EinrichtungsModell`: `erledigt`, `schritt`, `ortGut`, `freiGB`, `platzGut`, `claudeDa`, `modelleDa`, `laedt`, `geladen`, `gesamt`, `modellFehler`, `ladeProzess`, `probeLaeuft`, `immerAn`, `ansageWarten`, `planUmstellen`, `konflikt`, `meldung`, `arbeitet`, `behalten`, `pruefwert`, `pruefwertUmstellen` | `SetupModel`: `done`, `step`, `placeGood`, `freeGB`, `spaceGood`, `claudePresent`, `modelsPresent`, `loading`, `loaded`, `total`, `modelError`, `loadProcess`, `sampleRunning`, `alwaysOn`, `announceWaiting`, `planSwitch`, `conflict`, `message`, `working`, `keep`, `checkValue`, `checkValueSwitch` |
 | `EinrichtungsModell.macPruefen()`, `macGut`, `modelleLaden()`, `ladenAbbrechen()`, `probe()`, `stimmeSpeichern()`, `optionen`, `planHolen()`, `zeilen()`, `eintragen(umstellen:)`, `behaltenWaehlen()`; locals `werte`, `frei`, `ereignis`, `konflikte` | `macCheck()`, `macGood`, `modelsLoad()`, `loadCancel()`, `sample()`, `voiceSave()`, `options`, `planFetch()`, `lines()`, `register(switching:)` (`switch` is a keyword in Swift), `keepChoose()`; `values`, `free`, `event`, `conflicts` |
 | struct `EinrichtungsAnsicht` (`modell`, `schliessen`, `weiterMoeglich`, `weiter()`, `zeile()`, views `macPruefen`, `modelle`, `hoerprobe`, `gespraechsmodus`, `fertig`), class `EinrichtungsFenster` (`fenster`, `zeigen(erledigt:)`, `schliessen()`) | `SetupView` (`model`, `close`, `nextPossible`, `next()`, `line()`, views `macCheck`, `models`, `listeningTest`, `conversationMode`, `done`), `SetupWindow` (`window`, `show(done:)`, `close()`) |
+| volume, microphone pause, muted projects (since v0.36.0): `Kennung.stillProjekt`, `symbolLeise`, `symbolLaut`, `symbolProjekte`, `symbolMikrofon`, `lautstaerkeDatei`, `mikrofonDatei`, `projektDauer`, `projektDauerStandard`, `projektSpalte` | `Identity.silentProject`, `symbolQuiet`, `symbolLoud`, `symbolProjects`, `symbolMicrophone`, `volumeFile`, `microphoneFile`, `projectDuration`, `projectDurationDefault`, `projectColumn` |
+| `Texte.dienstSprichtProjekt(_:)`, `dienstAngehalten(_:)`, `projekte`, `projekteTitel(stumm:)`, `projekteHinweis`, `projekteDauer(_:)`, `projektBis(_:)`, `projektSpricht`, `projektZuletzt(vor:)`, `projektTippStumm(_:)`, `projektTippLaut`, `alleWiederLaut`, `projekteLeer`, `projekteNichtLesbar`, `projekteWeitere(_:)`, `projekteKernZuAlt`, `projektStumm`, `lautstaerke`, `lautstaerkeKernZuAlt`, `mikrofon`, `mikrofonKernZuAlt`; `verlaufEintrag(…, vermerk:)`; locals `programme`, `sekunden` | `Texts.serviceSpeakingProject(_:)`, `servicePaused(_:)`, `projects`, `projectsTitle(muted:)`, `projectsNotice`, `projectsDuration(_:)`, `projectUntil(_:)`, `projectSpeaking`, `projectLast(ago:)`, `projectTipMute(_:)`, `projectTipUnmute`, `allUnmuted`, `projectsEmpty`, `projectsUnreadable`, `projectsMore(_:)`, `projectsCoreTooOld`, `projectMuted`, `volume`, `volumeCoreTooOld`, `microphone`, `microphoneCoreTooOld`; `historyEntry(…, note:)`; `programs`, `seconds` |
+| `Zustand.lautstaerkeLesen()`, `mikrofonAn()`; locals `pfad`, `daten`, `text`, `zeile` | `ServiceState.volumeRead()`, `microphoneOn()`; `path`, `data`, `text`, `line` |
+| in `Menue`: `lautstaerkeRegler`, `lautstaerkeLaeuft`, `lautstaerkeOffen`, `mikrofonEintrag`, `projekteMenue`, `projekteEintrag`, `projekte`, `projekteWeitere`, `projekteFehler`, `projekteLiest`, `sprechendesProjekt`, `lautstaerkeEintrag()`, `projekteLesen()`, `projekteSchluessel()`, `stummBis(_:)`, `zuletzt(_:)`, `projektDauer`, `projektTitel()`, `projekteFuellen()`, `projektDauerGewaehlt()`, `projektUmschalten()`, `alleProjekteLaut()`, `projektGeschaltet()`, `mikrofonSchalten()`, `lautstaerkeGewaehlt()`, `lautstaerkeSchreiben()`; `verlaufTitel(…, vermerk:)` | `volumeSlider`, `volumeRunning`, `volumePending`, `microphoneEntry`, `projectsMenu`, `projectsEntry`, `projects`, `projectsMore`, `projectsError`, `projectsReading`, `speakingProject`, `volumeEntry()`, `projectsRead()`, `projectsKey()`, `mutedUntil(_:)`, `last(_:)`, `projectDuration`, `projectTitle()`, `projectsFill()`, `projectDurationChosen()`, `projectToggle()`, `allProjectsUnmute()`, `projectSwitched()`, `microphoneToggle()`, `volumeChosen()`, `volumeWrite()`; `historyTitle(…, note:)` |
+| locals in `Menue` (since v0.36.0): `bild()`, `ansicht`, `zeile`, `stumme`, `dauer`, `dauerMenue`, `dauerEintrag`, `spalte`, `bis`, `jetzt`, `absatz`, `wahl`, `argumente`, `offen`, `vermerk`, `projekt`, `mikrofon`, `belegt`; dictionary key `stumm` in `representedObject` | `image()`, `view`, `row`, `muted`, `duration`, `durationMenu`, `durationEntry`, `column`, `until`, `now`, `paragraph`, `choice`, `arguments`, `pending`, `note`, `project`, `microphone`, `busy`; `mute` |
 
 ### `tools/timings.py`
 
@@ -978,6 +1044,26 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | `test_im_ablaufen_geht_der_nicht_begonnene_rest_zurueck`, `test_vor_dem_naechsten_satz_auf_langsamem_geraet`, `test_fortsetzung_spielt_den_zurueckgenommenen_ton_ohne_neu_zu_rechnen`, `test_kein_anhalten_fuer_vorrang_derselben_quelle`, `test_kein_anhalten_fuer_einen_gestoppten_vorrang`, `test_kein_anhalten_einer_laufenden_ansage`, `test_sprecher_setzt_fertig_erst_nach_der_fortsetzung` | `test_while_draining_the_unstarted_rest_goes_back`, `test_before_the_next_sentence_on_a_slow_device`, `test_continuation_plays_the_audio_taken_back_without_computing_anew`, `test_no_pause_for_priority_of_the_same_source`, `test_no_pause_for_a_stopped_priority`, `test_no_pause_of_a_running_announcement`, `test_speaker_sets_done_only_after_the_continuation` |
 | locals of the priority tests: `aufrufe`, `rechnen()`, `faden`, `ton`, `gerechnet`, `modul(name, **inhalt)`, `stille`, `attrappen` (module `atem`), `gesprochen`, `sprechen()` | `calls`, `compute()`, `worker`, `sound`, `computed`, `module(name, **content)`, `silence`, `fakes` (module `breath`), `spoken`, `speak()` |
 | class `VorrangMitEchtemPlayer` (since v0.33.0): `_fall(gespielt)`, inner `OhneGeraet`, `test_angespielter_satz_bleibt_ein_unberuehrter_geht_zurueck`; locals `saetze`, `eingereiht`, `satz`, `ende`, `ton`; sentences `eins`, `zwei`, `drei`; subtests `angespielt`, `ganz gespielt, der nächste unberührt` | `PriorityWithRealPlayer`: `_case(played)`, `NoDevice`, `test_started_sentence_stays_an_untouched_one_goes_back`; `sentences`, `enqueued`, `sentence`, `end`, `sound`; `one`, `two`, `three`; `started`, `played entirely, the next one untouched` |
+| class `Lautstaerke` (since v0.36.0): `_player()` (inner `Ende`, `Basis`, attribute `letzter`), `test_lesen_wie_das_hook_skript`, `test_kurve`, `test_callback_macht_leiser_und_blendet_ueber`, `test_vor_jedem_auftrag_gelesen`; temp prefix `lautstaerke`; content `laut` | `Volume`: `_player()` (`End`, `Base`, `last`), `test_read_like_the_hook_script`, `test_curve`, `test_callback_makes_quieter_and_crossfades`, `test_read_before_every_job`; `volume`; `loud` |
+| `PufferPlayer.blende`; in `Vorrang.test_sprecher_setzt_fertig_erst_nach_der_fortsetzung` inner class `Player` | `BufferPlayer.fade`; `Player` |
+| class `Abfrage` (since v0.37.0): `anzeigename`, `geraet`, `liste`, `einmal`, `geraet_fragen`, `prozess_fragen`, `ignoriert`, `geraet_laeuft()`, `prozesse(ignorieren, ohne_pid)` | `Query`: `display_name`, `device`, `entries`, `once`, `device_asks`, `process_asks`, `ignored`, `device_running()`, `processes(ignore, except_pid)` |
+| class `MikrofonPause`: `self.memos`, `self.schalter`, `self.faeden`, temp prefix `mikrofon`; helpers `_aufraeumen()`, `_wache()`, `_belegen()`, `_freigeben()`, `_auftrag()`, `_reihe()`, `_ausgeben(auftrag, player, beim_rechnen)`, `_belegt_fuer_andere()`, `_halter(inhalt)` (prints `bereit`, local `eigen`), `_pause_beim_rechnen(n_pause)`, `_pause_im_ablaufen(a)`, `_in_der_pause()` | `MicrophonePause`: `self.memos`, `self.switch`, `self.workers`, `microphone`; `_clean_up()`, `_watch()`, `_occupy()`, `_free()`, `_job()`, `_order()`, `_output(job, player, while_computing)`, `_busy_for_others()`, `_holder(content)` (`ready`, `own`), `_pause_while_computing(n_pause)`, `_pause_while_draining(a)`, `_in_the_pause()` |
+| tests of `MikrofonPause`: `test_schalter_aus_fragt_nie`, `test_ohne_geraet_keine_prozessabfrage`, `test_kurzer_treffer_haelt_nicht_an`, `test_pause_beginnt_und_endet`, `test_dieselben_namen_wie_das_hook_skript`, `test_ignorieren_aus_der_einstellungsdatei`, `test_unbekannt_gilt_als_frei`, `test_schalter_aus_in_der_pause`, `test_fehler_in_der_abfrage_beendet_die_pause`, `test_tote_wache`, `test_belegt_vor_dem_auftrag_klingt_nichts`, `test_frei_vor_dem_auftrag`, `test_treffer_vor_dem_auftrag_beendet_keinen_fremden_player`, `test_ohne_mikrofon_py_spielt_der_dienst`, `test_belegt_waehrend_gerechnet_wird`, `test_alles_gerechnet_pause_im_ablaufen`, `test_rueckfrage_pausiert_und_behaelt_vorrang`, `test_vorrang_vor_der_pause_kein_satz_doppelt`, `test_fortsetzung_traegt_das_projekt`, `test_stoppwort_einer_anderen_sitzung_trifft_die_angehaltene_antwort`, `test_stopp_der_eigenen_quelle_in_der_pause`, `test_stopp_ohne_quelle_meldet_abgebrochen`, `test_verfallen_nach_wartezeit_rueckfrage_bleibt_laenger`, `test_zustandsdatei_traegt_belegt_nur_in_der_pause`, `test_sperre_bleibt_vom_auftrag_zur_pause`, `test_fremder_player_bekommt_sigterm`, `test_kein_signal_an_null_eigene_pid_und_dienst`, `test_blende_im_callback` | `test_switch_off_never_asks`, `test_without_device_no_process_query`, `test_short_hit_does_not_pause`, `test_pause_begins_and_ends`, `test_same_names_as_the_hook_script`, `test_ignore_from_the_settings_file`, `test_unknown_counts_as_free`, `test_switch_off_in_the_pause`, `test_error_in_the_query_ends_the_pause`, `test_dead_watch`, `test_busy_before_the_job_nothing_sounds`, `test_free_before_the_job`, `test_hit_before_the_job_ends_no_foreign_player`, `test_without_microphone_py_the_service_plays`, `test_busy_while_computing`, `test_all_computed_pause_while_draining`, `test_question_pauses_and_keeps_priority`, `test_priority_before_the_pause_no_sentence_twice`, `test_continuation_carries_the_project`, `test_stop_word_of_another_session_hits_the_paused_answer`, `test_stop_of_the_own_source_in_the_pause`, `test_stop_without_source_reports_aborted`, `test_expire_after_waiting_question_stays_longer`, `test_state_file_carries_busy_only_in_the_pause`, `test_lock_stays_from_the_job_to_the_pause`, `test_foreign_player_gets_sigterm`, `test_no_signal_to_zero_own_pid_and_service`, `test_fade_in_the_callback` |
+| locals of `MikrofonPause`: `werte`, `umgebung`, `faden`, `halter`, `argumente`, `beim_rechnen()`, `antwort`, `frage_alt`, `frage_neu`, `frisch`, `alt`, `lesen()`, `sperre`, `protokoll` | `values`, `environment`, `worker`, `holder`, `arguments`, `while_computing()`, `reply`, `question_old`, `question_new`, `fresh`, `old`, `read()`, `lock`, `log` |
+| in `VorrangMitEchtemPlayer` (since v0.37.0): `_pause(gespielt)`; subtests `Pause: der angespielte Satz kommt mit zurück`, `Pause: ein ganz gespielter nicht` | `_pause(played)`; `Pause: the started sentence comes back along`, `Pause: one played entirely does not` |
+| class `ProjektStumm(FremderVerlauf)` (since v0.38.0): `self.datei`, `_main(*argv, projekt)`; `test_schluessel_wie_im_hook_skript`, `test_stummes_projekt_ueber_ssh`, `test_ohne_merkmal_oder_anderes_projekt_normal`, `test_in_der_warteschlange_verworfen`, `test_abgelaufene_frist_klingt`, `test_status_nennt_das_sprechende_projekt`, `test_dienst_verwirft_wartenden_auftrag`, `test_dienst_startet_ohne_merkmal`, `test_optionen_fuer_das_hook_skript`; locals `start`, `empfangen`, `verworfen()`, `mit_ton()`, `empfang`, `erwartet`, `still`, `ohne`, `liste`; project `notizen`, value `bald` | `ProjectMuted(ForeignHistory)`: `self.file`, `_main(*argv, project)`; `test_key_as_in_the_hook_script`, `test_muted_project_over_ssh`, `test_without_mark_or_other_project_normal`, `test_dropped_in_the_queue`, `test_expired_deadline_sounds`, `test_status_names_the_speaking_project`, `test_service_drops_queued_job`, `test_service_starts_without_mark`, `test_options_for_the_hook_script`; `start`, `receive`, `dropped()`, `with_sound()`, `receiving`, `expected`, `silent`, `without`, `entries`; `notes`, `soon` |
+
+### `tests/test_microphone.py` (`tests/test_mikrofon.py`, since v0.37.0)
+
+| Stimmwerk | voicemill |
+|---|---|
+| `REPO`, `ARK`, `MEMOS`, `CLAUDE`, `SOX` | unchanged |
+| class `Auswerten`: `test_vorgabe_und_eigene_pid_fallen_weg`, `test_ignorieren_nach_bundle_und_nach_name`, `test_ignorieren_nur_genau`, `test_corespeechd_zaehlt` | `Evaluate`: `test_default_and_own_pid_drop_out`, `test_ignore_by_bundle_and_by_name`, `test_ignore_only_exactly`, `test_corespeechd_counts` |
+| class `Anzeigename`: `test_name`, `test_version_als_name_nimmt_bundle`, `test_ohne_bundle` | `DisplayName`: `test_name`, `test_version_as_name_takes_bundle`, `test_without_bundle` |
+| class `Stufen` (`geraet`, `roh`, `laeuft`, `prozesse`): `test_ohne_geraet_frei_ohne_prozessabfrage`, `test_geraet_unbekannt`, `test_geraet_laeuft_nur_fuer_ignorierte`, `test_geraet_laeuft_mit_aufnahme`, `test_eigene_pid_als_vorgabe`, `test_prozesse_unbekannt`, `test_hey_siri_ohne_geraet_frei` | `Stages` (`device`, `raw`, `running`, `processes`): `test_without_device_free_without_process_query`, `test_device_unknown`, `test_device_runs_only_for_ignored`, `test_device_runs_with_recording`, `test_own_pid_as_default`, `test_processes_unknown`, `test_hey_siri_without_device_free` |
+| class `Ausgabe`: `lauf(argv, geraete, roh)`; `test_json_belegt`, `test_json_ohne_geraet_frei`, `test_json_unbekannt_endet_mit_1`, `test_text`, `test_falscher_aufruf` | `Output`: `run_main(argv, devices, raw)` (`run` would shadow `TestCase.run`); `test_json_busy`, `test_json_without_device_free`, `test_json_unknown_ends_with_1`, `test_text`, `test_wrong_call` |
+| class `Plattform`: `test_ausserhalb_von_macos_unbekannt`, `test_echte_abfrage`, `test_zahlen` | `Platform`: `test_outside_of_macos_unknown`, `test_real_query`, `test_numbers` |
+| locals `roh`, `diktat`, `aus`, `code`, `daten`, `laeuft` | `raw`, `dictation`, `out`, `code`, `data`, `running` |
 
 ### `tests/test_claude_code.py`
 
@@ -1207,6 +1293,13 @@ Identifiers are already English. Only strings and the language-bound word lists 
 | class `StummLesen` (since v0.34.0): `test_ohne_datei_laut`, `test_ohne_frist_oder_kaputt_stumm`, `test_abgelaufen_laut_und_aufgeraeumt`, `test_neues_stumm_beim_aufraeumen_kommt_zurueck`; `self.stumm`, temp prefix `stummlesen` | `MuteRead`: `test_without_file_unmuted`, `test_without_deadline_or_broken_muted`, `test_expired_unmuted_and_cleared_away`, `test_new_mute_while_clearing_away_comes_back`; `self.mute`, `muteread` |
 | in `Pruefen` (since v0.34.0): `test_stumm_mit_frist`, `test_stumm_dauer_aus_der_datei_und_anderswo`; ssh fake target `abgelaufen`, local `praefix` | `test_mute_with_deadline`, `test_mute_duration_from_the_file_and_elsewhere`; `expired`, `prefix` |
 | in `Einrichtung` (since v0.33.0 and v0.34.0): `test_stopfailure_bekommt_das_praefix_des_stop_hooks_und_fremdes_bleibt`, `test_einstellen_prueft_die_stumm_dauer`; locals `abbruch`, `frage`, `freigabe`, `schutz`, `aufruf`, `gruppen` | `test_stopfailure_gets_the_prefix_of_the_stop_hook_and_foreign_stays`, `test_set_checks_the_mute_duration`; `abort`, `question`, `approval`, `guard`, `call`, `groups` |
+| since v0.36.0: `SperreAmPlayer._gespielt_mit(lautstaerke, teile)`, `test_lautstaerke_macht_den_ton_leiser_und_schreibt_ihn_unveraendert_mit`, `test_ohne_oder_mit_kaputter_lautstaerke_bleibt_der_ton_gleich`, `test_lautstaerke_null_ist_still`; `Pruefen.test_leiser_ist_ein_hinweis` | `LockAtPlayer._played_with(volume, parts)`, `test_volume_makes_the_sound_quieter_and_records_it_unchanged`, `test_without_or_with_broken_volume_the_sound_stays_the_same`, `test_volume_zero_is_silent`; `Check.test_quieter_is_a_notice` |
+| class `Lautstaerke`: `_aufruf()`, `test_setzen_lesen_und_100_loescht`, `test_falscher_wert_schreibt_nichts`, `test_lesen_wie_der_halter`, `test_app_nennt_dieselbe_datei` | `Volume`: `_call()`, `test_set_read_and_100_deletes`, `test_wrong_value_writes_nothing`, `test_read_as_the_holder`, `test_app_names_the_same_file` |
+| class `Mikrofon` (since v0.37.0): `_aufruf()`, `_zeile(ziel, status, lauf)`, `test_an_aus_und_lesen`, `test_an_lehnt_ab_wo_die_abfrage_nicht_geht`, `test_moeglich_nur_unter_macos`, `test_ausnahmen_gelten_nur_aus_der_datei`, `test_pruefen_mit_laufendem_dienst`, `test_pruefen_ohne_dienst_fragt_mikrofon_py`, `test_app_nennt_dieselbe_datei`, `test_pruefen_wo_es_nicht_wirkt` | `Microphone`: `_call()`, `_line(target, status, run)`, `test_on_off_and_read`, `test_on_refuses_where_the_query_does_not_work`, `test_possible_only_on_macos`, `test_exceptions_apply_only_from_the_file`, `test_check_with_running_service`, `test_check_without_service_asks_microphone_py`, `test_app_names_the_same_file`, `test_check_where_it_does_not_work` |
+| class `ProjektStumm` (since v0.38.0): `_ssh(rumpf)`, `_env()`, `_hook(ereignis, eingabe, *argumente, env)`, `_aufruf()`, `_stop(ordner, text, env)`, `_verlauf()`; attribute `protokoll`; variable `SSH_PROTOKOLL` of the fake ssh | `ProjectMute`: `_ssh(body)`, `_env()`, `_hook(event, payload, *arguments, env)`, `_call()`, `_stop(dir, text, env)`, `_history()`; `log_file`; `SSH_LOG` |
+| `test_schluessel_fuer_ordner_und_ansage`, `test_schalten_lesen_und_frist`, `test_unlesbare_datei_heisst_nichts_stumm`, `test_gleichzeitige_schreiber_verlieren_keine_zeile`, `test_stop_schweigt_im_stummen_projekt_und_merkt_die_marke`, `test_rueckfragen_tragen_nie_das_merkmal`, `test_fernbetrieb_schickt_das_merkmal_als_env`, `test_stumm_rc_vermerkt_den_verlauf`, `test_stumm_rc_ueber_liefern_vermerkt_den_verlauf` | `test_key_for_directory_and_announcement`, `test_switch_read_and_deadline`, `test_unreadable_file_means_nothing_muted`, `test_simultaneous_writers_lose_no_line`, `test_stop_stays_silent_in_a_muted_project_and_notes_the_marker`, `test_questions_never_carry_the_mark`, `test_remote_mode_sends_the_mark_as_env`, `test_muted_rc_notes_the_history`, `test_muted_rc_over_deliver_notes_the_history` |
+| `test_prompt_schaltet_das_projekt_der_sitzung`, `test_prompt_im_fernbetrieb_schaltet_dort`, `test_projekte_liste`, `test_alle_laut_raeumt_eine_unlesbare_datei_weg`, `test_fehler_von_dort_mit_grund`, `test_unterbefehle`, `test_unterbefehle_im_fernbetrieb`, `test_pruefen_nennt_stumme_projekte` | `test_prompt_switches_the_project_of_the_session`, `test_prompt_in_remote_mode_switches_there`, `test_projects_list`, `test_all_unmute_clears_away_an_unreadable_file`, `test_error_from_there_with_reason`, `test_subcommands`, `test_subcommands_in_remote_mode`, `test_check_names_muted_projects` |
+| locals of the new tests: `ton`, `roh`, `gespielt`, `bereit`, `frei`, `aufrufe`, `geerbt`, `transkript`, `laeufe`, `zuletzt`, `fern`, `texte`, `meldung`; sample projects `notizen`, `andere`, `anderes`, `alt`, `fern`, `kaputt` | `sound`, `raw`, `played`, `ready`, `free`, `calls`, `inherited`, `transcript`, `runs`, `last`, `remote`, `texts`, `message`; `notes`, `others`, `other`, `old`, `remote`, `broken` |
 
 ### Word list for local names and helpers
 
@@ -1324,7 +1417,7 @@ word; where a German word has two meanings, both are listed with their context.
 
 ## Rewritten, not translated
 
-Places in Stimmwerk `v0.35.0` that depend on German and get English replacements instead of a
+Places in Stimmwerk `v0.38.0` that depend on German and get English replacements instead of a
 translation. Line numbers refer to the upstream file at the tag.
 
 | Upstream place | What it does | English replacement |
@@ -1365,53 +1458,62 @@ translation. Line numbers refer to the upstream file at the tag.
 | `hoerfassung.py:123` `ordinal(n, ending)` | ordinal with a case ending | `ordinal(n, written)`: the word from `_ORD`, else the written form unchanged |
 | `hoerfassung.py:754-774` `_drop_english_quotes()` | besides dropping quotes it capitalizes every sentence start | the capitalization stays as `_sentence_case()`; the dropping is gone |
 | `werkzeuge/qwen.py:190` | `lang_code="german"` | `lang_code="english"` |
-| `werkzeuge/sprechdienst.py:405` sentence split | no split after `digit.` (German ordinals: `am 26. November`) | no split after common English abbreviations (`Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `No.`, `vs.`, `e.g.`, `i.e.`); English ordinals have no period |
-| `integrationen/claude-code/claude_sprechen.py:190-205` | headings and preambles quoted from `sprechen.md` | the English headings of `speak.md` |
-| `claude_sprechen.py:232-324` `HINWEISE`, `RUECKFRAGE`, `ERSATZ` | spoken notices | `Claude is waiting for your approval.`, `Claude is waiting for your input.`, `Claude has a question for you.`, `Done, the answer is in the text.` |
-| `claude_sprechen.py:335-336` `MARKE` | reads `sprechen` and, since v0.19.1, `speak`, the marker of voicemill | mirrored: reads `speak` and `sprechen`, the marker of Stimmwerk; the comment says the measurement (20 of 52) was taken in the opposite direction |
-| `claude_sprechen.py:363` `STOPPWORTE` | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
-| `claude_sprechen.py:946` `ansage()` | `Aus <Projekt>.` | `From <Project>.` |
-| `claude_sprechen.py:1995-2001`, `:4028` | replies of the mute switch and stop word | English sentences |
-| `claude_sprechen.py:3135` | `Hinweis`/`Hinweise` plural | `notice`/`notices` |
-| `claude_sprechen.py:392`, `:457`, `:3109`, `:3681` | `Stimmwerk.app` in the app path and the player messages; `Stimmwerk läuft aus …` | `voicemill.app`; `voicemill runs from …, first drag the app into the Applications folder` |
-| `claude_sprechen.py:3411` `pruefwert()` | salt bytes `b"leer"`, `b"datei\0"` | `b"empty"`, `b"file\0"`; the check value is only compared within one installation |
-| `claude_sprechen.py:1897` `_seit()` | mute time as `%d.%m. %H:%M` (German date order, no year) | `%Y-%m-%d %H:%M` (ISO, unambiguous in English) |
-| `claude_sprechen.py:3162-3165` `PORT_SKRIPT`, `:2990-2993` | path of the hook script of voicemill; `auch voicemill ist eingetragen …` | mirrored: `ORIGINAL_SCRIPT` with the path of the hook script of Stimmwerk; `Stimmwerk is registered too …`; the test asserts the mirrored sentence and a path of Stimmwerk |
-| `claude_sprechen.py:3519` comment `vor v0.21.0` | version in which the guard came | `before v0.3.0`, the voicemill release that ported it |
+| `werkzeuge/sprechdienst.py:570` sentence split | no split after `digit.` (German ordinals: `am 26. November`) | no split after common English abbreviations (`Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `No.`, `vs.`, `e.g.`, `i.e.`); English ordinals have no period |
+| `integrationen/claude-code/claude_sprechen.py:218-233` | headings and preambles quoted from `sprechen.md` | the English headings of `speak.md` |
+| `claude_sprechen.py:263-355` `HINWEISE`, `RUECKFRAGE`, `ERSATZ` | spoken notices | `Claude is waiting for your approval.`, `Claude is waiting for your input.`, `Claude has a question for you.`, `Done, the answer is in the text.` |
+| `claude_sprechen.py:366-367` `MARKE` | reads `sprechen` and, since v0.19.1, `speak`, the marker of voicemill | mirrored: reads `speak` and `sprechen`, the marker of Stimmwerk; the comment says the measurement (20 of 52) was taken in the opposite direction |
+| `claude_sprechen.py:394` `STOPPWORTE` | `psst`, `pst`, `still`, `ruhe` | `shh`, `shush`, `hush`, `quiet` |
+| `claude_sprechen.py:1048` `ansage()` | `Aus <Projekt>.` | `From <Project>.` |
+| `claude_sprechen.py:2108-2114`, `:4614` | replies of the mute switch and stop word | English sentences |
+| `claude_sprechen.py:3689` | `Hinweis`/`Hinweise` plural | `notice`/`notices` |
+| `claude_sprechen.py:423`, `:505`, `:3645`, `:4235` | `Stimmwerk.app` in the app path and the player messages; `Stimmwerk läuft aus …` | `voicemill.app`; `voicemill runs from …, first drag the app into the Applications folder` |
+| `claude_sprechen.py:3965` `pruefwert()` | salt bytes `b"leer"`, `b"datei\0"` | `b"empty"`, `b"file\0"`; the check value is only compared within one installation |
+| `claude_sprechen.py:2010` `_seit()` | mute time as `%d.%m. %H:%M` (German date order, no year) | `%Y-%m-%d %H:%M` (ISO, unambiguous in English) |
+| `claude_sprechen.py:3716-3719` `PORT_SKRIPT`, `:3519-3522` | path of the hook script of voicemill; `auch voicemill ist eingetragen …` | mirrored: `ORIGINAL_SCRIPT` with the path of the hook script of Stimmwerk; `Stimmwerk is registered too …`; the test asserts the mirrored sentence and a path of Stimmwerk |
+| `claude_sprechen.py:4073` comment `vor v0.21.0` | version in which the guard came | `before v0.3.0`, the voicemill release that ported it |
 | `integrationen/claude-code/sprechen.md:61-129` | rules for spoken German (`Du-Ansprache`, numbers as spoken German, `Täg`) | rules for spoken English; the rule "write by ear where the voice reads German" is dropped |
 | `stimmen/*.txt` | German reference texts | English reference texts (Phase 4) |
 | `tests/beispiel_pdf.py` | German sample script | English sample script with the English cases |
 | `tests/erwartet/*.txt` | expected German output | regenerated from the English sample |
 | tests asserting German strings (`test_claude_code.py`, `test_sprechdienst.py`) | `Aus Notizen.`, `Fertig, …`, stop words, `Gesprächsmodus: stumm hier …`, check output, markers before a question (`Version null Komma fünfzehn ist draußen.`), messages of `datei` (`Kein Rechner zum Rechnen`, `Kein Ton von`, since v0.24.0), messages of `einrichten.sh` in `test_linux.py` | English strings from the replacements above (`Version zero point fifteen is out.`, `No computer to compute`, `No sound from`), the English messages of `setup.sh` |
 | all scripts and docs | German messages, help texts, comments | English |
-| `app/Quellen/Stimmwerk/Texte.swift:7-183` | menu, messages and setup window, sample sentence | English texts of the same length and tone; sample sentence `This is how voicemill sounds when Claude answers.`; `Lokale deutsche Sprachausgabe` becomes `Local English speech output`, `/sprechen` becomes `/speak`, `vorlesen.sh` becomes `narrate.sh` |
+| `app/Quellen/Stimmwerk/Texte.swift:7-229` | menu, messages and setup window, sample sentence | English texts of the same length and tone; sample sentence `This is how voicemill sounds when Claude answers.`; `Lokale deutsche Sprachausgabe` becomes `Local English speech output`, `/sprechen` becomes `/speak`, `vorlesen.sh` becomes `narrate.sh` |
 | `app/Quellen/Stimmwerk/Kern.swift:49` | `LANG` default `de_DE.UTF-8` | `en_US.UTF-8` |
 | `app/Quellen/Stimmwerk/Einrichtung.swift:118`, `:139` | conflict recognized by `andere Installation` (text of `eintragen`); `Command /sprechen` | `other installation` (text of `register`); `Command /speak` |
-| `app/Quellen/Stimmwerk/Menue.swift:507` | levels shown as `FEHLER: `, `Hinweis: ` | `ERROR: `, `Notice: ` as in `check` |
+| `app/Quellen/Stimmwerk/Menue.swift:768` | levels shown as `FEHLER: `, `Hinweis: ` | `ERROR: `, `Notice: ` as in `check` |
 | `tests/test_zeiten.py:25-39`, `:60-70` | sample texts `Eins.`, `Zwei.`, `Erster Satz. Zweiter Satz.`, `Dritter Satz.` | `One.`, `Two.`, `First sentence. Second sentence.`, `Third sentence.` |
 | `app/Info.plist:6` | `CFBundleDevelopmentRegion` `de` | `en` |
 | `app/signieren.sh:9` | version example `0.19.1-dirty` instead of `0.20.0` | `0.2.0-dirty` instead of `0.3.0` |
 | `werkzeuge/modelle.py` messages | `Keine Verbindung zu Hugging Face …`, `Zu wenig Platz …`, `… wird schon geladen.` | `No connection to Hugging Face …`, `Too little space …`, `… is already being loaded.`; the tests assert the English sentences |
-| `app/Quellen/Stimmwerk/Texte.swift:66-72` `tempoZahl()`, `tempoEintrag()` | tempo with a decimal comma (`1,10 (Standard)`, since v0.30.0 also in the title `Tempo: 1,00`) | decimal point (`1.10 (default)`, `Tempo: 1.00`); `Identity.tempoValues` keeps the values as `set` writes them, as upstream |
-| `app/Quellen/Stimmwerk/Menue.swift:403` comment `Ein Kern vor v0.28.0` | version that brought `gilt` | `A core before v0.6.0`, the voicemill release that ports it |
+| `app/Quellen/Stimmwerk/Texte.swift:106-112` `tempoZahl()`, `tempoEintrag()` | tempo with a decimal comma (`1,10 (Standard)`, since v0.30.0 also in the title `Tempo: 1,00`) | decimal point (`1.10 (default)`, `Tempo: 1.00`); `Identity.tempoValues` keeps the values as `set` writes them, as upstream |
+| `app/Quellen/Stimmwerk/Menue.swift:626` comment `Ein Kern vor v0.28.0` | version that brought `gilt` | `A core before v0.6.0`, the voicemill release that ports it |
 | `tests/test_claude_code.py:294` | README line starts with `- \`<name>\`: „` (German opening quote) | `- \`<name>\`: "` as in the English README |
 | `tests/test_atem.py:134-149` | error messages matched by `Länge`, `zusammenhängend`, `hinaus`, `Schlüssel` | `length`, `contiguous`, `beyond`, `keys`, words of the English messages in `breath.py` |
 | `tests/atem_referenz.py:86` comment `atem.py in v0.26.0` | last version with the PyTorch rebuild | `breath.py in v0.5.0`, the last voicemill release with it |
-| `claude_sprechen.py:2175` `_wann()` | history time as `%d.%m. %H:%M` when not from today | `%m/%d %H:%M` (American order, no month names, so independent of the locale); `test_list_newest_first_with_count_and_short_preview` asserts it |
-| `claude_sprechen.py:2226`, `:2242`, `:2247` | `Einträge gelöscht.`, `Der Verlauf ist leer.`, `(nicht gespielt)` | `entries deleted.`, `The history is empty.`, `(not played)`; the tests and `Texts.notPlayed` match them |
+| `claude_sprechen.py:2655` `_wann()` | history time as `%d.%m. %H:%M` when not from today | `%m/%d %H:%M` (American order, no month names, so independent of the locale); `test_list_newest_first_with_count_and_short_preview` asserts it |
+| `claude_sprechen.py:2706`, `:2722`, `:2727` | `Einträge gelöscht.`, `Der Verlauf ist leer.`, `(nicht gespielt)` | `entries deleted.`, `The history is empty.`, `(not played)`; the tests and `Texts.notPlayed` match them |
 | `claude_sprechen.py` `STILL_STUMM`, `STILL_KEIN_GERAET`, `VERLAUF_QUELLE` | values `stumm`, `kein-geraet`, `verlauf` in the history files | `muted`, `no-device`, `history` |
-| `werkzeuge/sprechdienst.py:196` `ANSAGE_PROJEKT` | project from the announcement `Aus <Projekt>.` | `From (.+?)\.?`, the announcement of `claude_speak.py` |
+| `werkzeuge/sprechdienst.py:223` `ANSAGE_PROJEKT` | project from the announcement `Aus <Projekt>.` | `From (.+?)\.?`, the announcement of `claude_speak.py` |
 | `werkzeuge/qwen_gguf.py:78` `SPRACHE` | `"german"` for `clone()` | `"english"` |
 | `qwen_gguf.py:90-94` `PROBE_SAETZE` | three German sentences of the conversation mode for the probe | three English sentences of the same kind and length |
 | `qwen_gguf.py:99`, `:340-347` `FERNBETRIEB`, `einordnen()` | German ratings of the measured factor | English sentences; `test_rate` asserts `fluently`, `pauses`, `Not recommended` |
 | `werkzeuge/qwen3_tts_gguf/` | comments, docstrings, messages and identifiers that Stimmwerk added in German to the adopted code (`DATEIEN`, `ELTERN_TAKT`, `STILLSTAND_FRIST`, `abbruch`, `Abgebrochen`, `_abbrechbar`, `schritte`, `eltern`, `dateien`, `namen`) | English (`FILES`, `PARENT_TICK`, `STALL_LIMIT`, `abort`, `Aborted`, `_abortable`, `steps`, `parent`, `files`, `names`); the Chinese comments of the original stay |
 | `tests/test_windows.py` | German strings (`Hallo Welt.`, `Größe.`, `flüssig`, `Fernbetrieb`, `modelle.py laden`) | `Hello world.`, `Café.` (still not ASCII), `fluently`, `remote mode`, `models.py load` |
-| `claude_sprechen.py:214-224` `STUMM_*` | words of the mute duration (`für`, `bis`, `morgen`, `uhr`, `eine`, `halbe stunde`, `minuten`, `stunden`) | `for`, `until`, `tomorrow`, `o'clock`, `an`, `half an hour`, `minutes`, `hours` plus `mins`, `hr`, `hrs`; `MUTE_ONE` stays a single word as upstream, so `an hour` counts and `a minute` does not; times stay on the 24-hour clock and a decimal comma (`1,5h`) is still accepted, as upstream; `compare_structure.py` reports the tuples of other length as one unit |
-| `claude_sprechen.py:1901` `_bis_text()`, `Texte.swift:21` `stummBis()` | end of the deadline with a date as `%d.%m.` (`dd.MM.`) | `%m/%d` (`MM/dd`), as `_when()` |
-| `claude_sprechen.py:1935`, `:2009` | messages of `stumm_schalten()` (`bis 17:30`, the duration not understood) and of `taste-stumm` | English sentences (`until 17:30`, `I did not understand the duration …`, `key-mute: "…" is not a duration`) |
-| `claude_sprechen.py:247-263`, `:2336`, `:2375` | announcements of a question and an approval (`Claude fragt:`, `Erstens` … `Viertens`, `empfohlen`, `Dazu kommt eine weitere Frage`, `Claude wartet auf deine Freigabe für einen Befehl`) | `Claude asks:`, `First` … `Fourth`, `recommended`, `There is one more question in the window.`, `Claude is waiting for your approval for a command`; `RECOMMENDED` mirrored: matches `(Recommended)` and `(Empfohlen)` |
-| `claude_sprechen.py:269-291`, `:2446-2470` `ABBRUCH_*`, `LIMIT_NAME`, `ZAHLWOERTER`, `ZEHNER`, `_zahlwort()`, `_limit_satz()` | fixed sentences of an abort; time of the limit as spoken German on the 24-hour clock (`dreiundzwanzig Uhr vierzig`, `ein Uhr`) | English sentences; the time stays on the 12-hour clock of the message (`eleven forty PM`, `one PM`, minutes below ten as `oh five`), English number words with a hyphen (`twenty-one`); `compare_structure.py` reports `_number_word` and `_limit_sentence` as different, not yet checked by listening |
-| `claude_sprechen.py:1864` comment `die App vor v0.34.0`, `Zustand.swift:88`, `app/README.md:99`, `integrationen/claude-code/README.md:347`, `:351` | version that brought the mute deadline | `v0.8.0`, the voicemill release that ports it |
+| `claude_sprechen.py:242-252` `STUMM_*` | words of the mute duration (`für`, `bis`, `morgen`, `uhr`, `eine`, `halbe stunde`, `minuten`, `stunden`) | `for`, `until`, `tomorrow`, `o'clock`, `an`, `half an hour`, `minutes`, `hours` plus `mins`, `hr`, `hrs`; `MUTE_ONE` stays a single word as upstream, so `an hour` counts and `a minute` does not; times stay on the 24-hour clock and a decimal comma (`1,5h`) is still accepted, as upstream; `compare_structure.py` reports the tuples of other length as one unit |
+| `claude_sprechen.py:2014` `_bis_text()`, `Texte.swift:30` `stummBis()` | end of the deadline with a date as `%d.%m.` (`dd.MM.`) | `%m/%d` (`MM/dd`), as `_when()` |
+| `claude_sprechen.py:2048`, `:2122` | messages of `stumm_schalten()` (`bis 17:30`, the duration not understood) and of `taste-stumm` | English sentences (`until 17:30`, `I did not understand the duration …`, `key-mute: "…" is not a duration`) |
+| `claude_sprechen.py:278-294`, `:2816`, `:2855` | announcements of a question and an approval (`Claude fragt:`, `Erstens` … `Viertens`, `empfohlen`, `Dazu kommt eine weitere Frage`, `Claude wartet auf deine Freigabe für einen Befehl`) | `Claude asks:`, `First` … `Fourth`, `recommended`, `There is one more question in the window.`, `Claude is waiting for your approval for a command`; `RECOMMENDED` mirrored: matches `(Recommended)` and `(Empfohlen)` |
+| `claude_sprechen.py:300-322`, `:2926-2950` `ABBRUCH_*`, `LIMIT_NAME`, `ZAHLWOERTER`, `ZEHNER`, `_zahlwort()`, `_limit_satz()` | fixed sentences of an abort; time of the limit as spoken German on the 24-hour clock (`dreiundzwanzig Uhr vierzig`, `ein Uhr`) | English sentences; the time stays on the 12-hour clock of the message (`eleven forty PM`, `one PM`, minutes below ten as `oh five`), English number words with a hyphen (`twenty-one`); `compare_structure.py` reports `_number_word` and `_limit_sentence` as different, not yet checked by listening |
+| `app/Quellen/Stimmwerk/Texte.swift:16-24`, `:47-74`, `:89`, `:151-156` | status line with project and microphone pause, menu "Projekte", `(Projekt stumm)`, volume and microphone texts | English texts of the same length and tone (`Service is speaking: Notes`, `Paused, microphone in use by zoom.us`, `Projects (1 muted)`, `A click mutes for`, `until 15:40`, `4 min. ago`, `(project muted)`, `Pause for microphone`); `projectUntil()` cuts `Mute ` off `muteUntil()` as upstream cuts `Stumm ` |
+| `claude_sprechen.py:2233-2238` `projekt_satz()`, `:2280`, `:2298-2391`, `:4575` | sentences after switching a project, messages of `projekte`, `projekt-stumm`, `projekt-laut` (`Gesprächsmodus: … wieder laut.`, `kennt stumme Projekte noch nicht`, `Aufruf: …`, `und N weitere`) | English sentences (`Conversation mode: … unmuted again.`, `does not know muted projects yet`, `Usage: …`, `and N more`) |
+| `claude_sprechen.py:2448`, `:2505`, `:3394-3440`, `:3667`, `:3675` | output of `lautstaerke` and `mikrofon`, lines `Mikrofon`, `Lautstärke` and muted projects in `pruefen` | English sentences (`Volume 40 %`, `Pause while the microphone is busy on`, `Pause on, microphone free`, `the voice plays here at 0 %, so silent`, `Project <name> until …`) |
+| `claude_sprechen.py:495` `PROJEKT_WORT` | `projekt` after `stumm`/`laut` | `project` after `mute`/`unmute` |
+| `tests/test_claude_code.py:4061` | `ansage(…)[4:-1]` cuts `Aus ` and the period | `announcement(…)[5:-1]`, `From ` has five characters; `compare_structure.py` reports `test_key_for_directory_and_announcement` as different |
+| `integrationen/claude-code/README.md:384` | hook `vor v0.38.0` | `before v0.9.0`, the voicemill release that ports it |
+| `werkzeuge/sprechdienst.py:1997` `projekte_befehl()`, log lines `:1580`, `:1625`, `:1677`, `:1744` | `Gesprächsmodus: alle Projekte wieder laut.`; `nur kurz belegt`, `belegt von`, `für die Pause beendet`, `verfallen` | the shared sentence (see "Shared names"); `busy only briefly`, `in use by`, `ended for the pause`, `expired`; `MicrophonePause` asserts all but `in use by` |
+| `tests/test_sprechdienst.py:539`, `:1608-1609`, `:1984`, `:1987` | contents `laut`, `Erste Frage.`, `Zweite Frage.`, `notizen stumm bis`, deadline `bald` | `loud`, `First question.`, `Second question.`, `notes muted until` (sentence of `project_sentence` in `claude_speak.py`), `soon` |
+| `tests/test_mikrofon.py:143-144` | `Gerät: Logi`, `Ergebnis: belegt von claude-code` | `Device: Logi`, `Result: in use by claude-code`, the output of `tools/microphone.py` |
+| `claude_sprechen.py:1979` comment `die App vor v0.34.0`, `Zustand.swift:108`, `app/README.md:102`, `integrationen/claude-code/README.md:348`, `:352` | version that brought the mute deadline | `v0.8.0`, the voicemill release that ports it |
 
 Language-neutral (ported by glossary only): `.github/workflows/*.yml`, `.gitignore`, `LICENSE`,
 `requirements.txt`, `ruff.toml`, `einrichten.sh`, `sprechen.sh`, `vorlesen.sh`,
@@ -1431,8 +1533,9 @@ v0.29.0 `werkzeuge/sperre.py`, `requirements-windows.txt`, the Windows code of `
 translated); since v0.30.0 the history of `claude_sprechen.py` and of the app; since v0.35.0 the
 priority of `werkzeuge/sprechdienst.py`, the mute deadline in the hook script, service and app,
 the marker rules (`marke_finden()`), the credential filter `GEHEIMNIS` (kept with its German
-keywords `passwort` and `kennwort`, which do no harm in English text) and `app/icon.*`; each
-except the places listed above.
+keywords `passwort` and `kennwort`, which do no harm in English text) and `app/icon.*`; since
+v0.38.0 the volume, the microphone pause (`werkzeuge/mikrofon.py` whole) and the muted projects
+in hook script, service and app; each except the places listed above.
 
 ## Deliberate differences
 
@@ -1467,6 +1570,7 @@ except the places listed above.
 | Windows (Stimmwerk v0.29.0): speed and memory on the Intel Arc A310, the test on 2026-12-01, the note on the speech service and `narrate.sh` at the same time | taken over, marked as measured or tested on Stimmwerk with German text; README says that voicemill has not run on Windows yet | the code is the same, but voicemill was never run there |
 | Module `werkzeuge/sperre.py` | `tools/file_lock.py` with `try_lock()`, `release()` | `lock.py` would collide with locals named `lock`, `filelock.py` with the package of huggingface_hub; isort then puts `import file_lock` before `import numpy as np` in `speech_service.py`, which `compare_structure.py` reports as two units (`insert`/`delete` of an import) |
 | Measurements of Stimmwerk v0.32.0 to v0.35.0: order of the hooks PreToolUse, PermissionRequest and Notification, StopFailure against a rebuilt server, the marker rule on about 1,000 answers, the priority on the M4 Pro (4.4 to 4.6 s) and the M1 (11 s instead of about 60), the Codex test with 0.172.0 and 0.173.0, the end-to-end tests of the mute deadline | taken over, marked as measured or checked in Stimmwerk | the code is the same; the hooks of voicemill and its menu "Mute for" have not been measured on their own |
+| Measurements of Stimmwerk v0.36.0 to v0.38.0 (volume curve and limiter, the programs seen on 2026-12-03 with the microphone pause, the cost of the Core Audio queries, up to 17 projects a day) | taken over, marked as measured on Stimmwerk where they appear (`tools/microphone.py`, `tools/speech_service.py`, `integrations/claude-code/README.md`) | the code is the same; the volume, the microphone pause and the muted projects of voicemill have not been tested on their own |
 | Adopted package `werkzeuge/qwen3_tts_gguf/` | copied from the tag, then the German comments, messages and identifiers translated; code, Chinese comments and line structure unchanged, except the docstrings of `__init__.py` (37 lines instead of 34) and `proxy.py` (304 instead of 305) | voicemill is English in the repo; the package stays close to the original so that a comparison with new versions stays easy |
 
 ## Voices
@@ -1512,3 +1616,4 @@ One line per run: date, Stimmwerk tag from and to, voicemill version.
 | 2026-11-30 | v0.25.0 | v0.28.0 | 0.6.0 |
 | 2026-12-02 | v0.28.0 | v0.30.0 | 0.7.0 |
 | 2026-12-02 | v0.30.0 | v0.35.0 | 0.8.0 |
+| 2026-12-04 | v0.35.0 | v0.38.0 | 0.9.0 |

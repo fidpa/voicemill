@@ -11,6 +11,8 @@ Usage:
         [--wait | --deliver | --file] [--source ID [--announce TEXT]] [--priority] [TEXT | -]
     .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]] | --status
     .venv/bin/python tools/speech_service.py --quit | --prestart
+    .venv/bin/python tools/speech_service.py --projects | --project-mute NAME DEADLINE
+        | --project-unmute NAME | --projects-unmute
 
 Design:
     - A service keeps the model loaded and listens on a Unix socket
@@ -66,9 +68,30 @@ Design:
       If the file MUTE lies next to it (/speak mute of the hook script), it plays nothing
       itself and ends such jobs before the next sentence; --deliver stays. If its second
       line names a deadline that is over, it no longer counts (_muted).
+      Projects muted for a while (file MUTED_PROJECTS next to it, one line DEADLINE<TAB>NAME
+      per project, written by the hook script): A call with the mark of a finished answer
+      (environment PROJECT_VARIABLE, only from the stop branch of the hook script, over ssh as
+      env in front) does not even accept it in a muted project and ends with MUTED_PROJECT_RC,
+      before the service starts; over ssh it notes it in the history. In the service the job
+      carries the project (field project), and a queued job whose project has become muted
+      meanwhile ends when it is taken (_project_silent); what is sounding already plays to the
+      end. --projects, --project-mute, --project-unmute and --projects-unmute read and switch
+      the file for another device whose hook script lets this one compute.
+      The volume of this device (file VOLUME next to it, 0 to 100 percent) it applies when
+      playing (with_volume) and reads again while it plays; audio for --deliver, --file and
+      LAST_PCM stays unchanged.
       While it plays itself, it also holds the lock LOCK there, which the player of the
       hook script takes. Answers of other computers that play on this device thus run
       before or after its own, not over it.
+    - Pause while the microphone is busy, only on macOS and only as long as the file
+      MICROPHONE lies next to MUTE (microphone on in the hook script, menu of the app): A watch
+      (_microphone_watch) asks via microphone.py whether another program is recording (a call,
+      a meeting, dictation). Then the service fades out, takes the sentences of the current job
+      out of the buffer, including the one that is sounding, and lines them up as a
+      continuation; afterwards it speaks on with the started sentence from the beginning. In
+      the pause it holds LOCK, ends a player that holds it (the answer of another computer)
+      and starts no job, not even a delivered one. Whoever waits longer than MICROPHONE_MAX
+      expires (_pause_clean_up).
     - Metal is not available in a macOS sandbox. Whoever starts the service from a
       sandbox (say from an agent tool) gets an error message instead of speech; hooks
       or a terminal start it outside. On Linux MLX computes via CUDA; without a card the
@@ -82,11 +105,16 @@ Design:
 
 Protocol: one JSON line per connection, one JSON line as the reply.
     {"cmd": "speak", "text": "...", "voice": "narrator", "tempo": 1.2, "louder": 0,
-     "source": "", "announce": "", "keep_breath": false, "wait": false, "priority": false}
+     "source": "", "announce": "", "keep_breath": false, "wait": false, "priority": false,
+     "project": ""}
     {"cmd": "stop", "source": "", "else_current": false} | {"cmd": "status"} | {"cmd": "quit"}
     The reply to status names state, error, load_time_s, speaking, queue, last_job, plus
     version (VERSION in the bundle, empty in a clone), core (path of this file) and breath
-    ("loading", "on", "missing", "error"; "unchecked" if the model did not load at all).
+    ("loading", "on", "missing", "error"; "unchecked" if the model did not load at all),
+    plus microphone with on (switch), query ("ok", "unknown", "missing"; "unchecked" before
+    the first query), busy (programs, only in the pause) and since_s (duration of the pause or
+    null), plus project: the project of the job that is speaking, as the announcement names it
+    (else "").
     last_job (like the result with wait) names under breaths the attenuated breaths; null
     means nothing was attenuated (keep_breath, attenuation off or failed).
     If a job was paused for a priority job, its first part carries "paused": true, the
@@ -95,7 +123,8 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     On Windows every request also carries "token" from the address file.
     Next to the socket, as long as the service runs, lies speech_service.state with one JSON
     line {"state": "loading" | "ready" | "speaking" | "error", "pid": ..., "version": ...,
-    "core": ...}, replaced with every change and deleted at the end. The Mac app watches it;
+    "core": ...}, in the pause while the microphone is busy also "microphone_busy": [programs],
+    replaced with every change and deleted at the end. The Mac app watches it;
     after a crash it stays behind, and the pid then points to no process.
     A stop with source aborts only the jobs with the same source, without source all.
     With else_current it hits, if the source has nothing, the job of another source that
@@ -197,6 +226,57 @@ ANNOUNCE_PROJECT = re.compile(r"From (.+?)\.?")
 # file lies there and its deadline is not over (_muted), the service plays nothing itself.
 # Delivery goes on, the device that plays then decides about the sound
 MUTE = "mute"
+# Projects muted for a while (project_mute_set in the hook script): one line DEADLINE<TAB>NAME
+# per project, next to it. Only a job with the mark of a finished answer (PROJECT_VARIABLE at
+# the call, field project in the service) stays silent; questions, approvals and aborts never
+# carry it
+MUTED_PROJECTS = "muted-projects"
+PROJECT_VARIABLE = "SPEAK_PROJECT"  # as in the hook script
+MUTED_PROJECT_RC = 76  # as in the hook script: job not accepted, the project is muted
+SILENT_PROJECT = "project"  # note in the history, as in the hook script
+_projects_state: tuple = (None, {})  # (identity of the file, key to deadline), _muted_projects
+
+
+def _project_key(name: str) -> str:
+    """As project_key in the hook script: the directory name and the name from the
+    announcement hit the same."""
+    return " ".join(re.sub(r"[-_.]+", " ", name).split()).casefold()
+
+
+def _project_display(name: str) -> str:
+    """As project_display in the hook script: "dta-agent" becomes "Dta agent", as in the
+    announcement."""
+    name = " ".join(re.sub(r"[-_.]+", " ", name).split())
+    return f"{name[:1].upper()}{name[1:]}"
+
+
+def _muted_projects() -> dict:
+    """Key to deadline from MUTED_PROJECTS, by the rules of muted_projects_read in the hook
+    script: without a file or unreadable none. Read again only when the file changed; the
+    service asks with every job."""
+    global _projects_state
+    path = LAST_PCM.with_name(MUTED_PROJECTS)
+    try:
+        info = path.stat()
+        ident = (info.st_ino, info.st_mtime_ns, info.st_size)
+        if ident == _projects_state[0]:
+            return _projects_state[1]
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    projects = {}
+    for line in content.splitlines():
+        deadline, tab, name = line.partition("\t")
+        if tab and name.strip() and deadline and not deadline.strip("0123456789"):
+            projects[_project_key(name)] = int(deadline)
+    _projects_state = (ident, projects)
+    return projects
+
+
+def _project_muted(name: str) -> bool:
+    """Whether the project is muted right now; an empty name never."""
+    deadline = _muted_projects().get(_project_key(name)) if name.strip() else None
+    return deadline is not None and deadline > time.time()
 
 
 def _muted() -> bool:
@@ -212,12 +292,76 @@ def _muted() -> bool:
         return True
     deadline = (content.splitlines()[1:2] or [""])[0].strip()
     return not (deadline and not deadline.strip("0123456789") and int(deadline) <= time.time())
+
+
+# Volume of this device (claude_speak.py volume, slider of the Mac app), in the same directory
+# as MUTE: the first line an integer from 0 to 100 in percent, without a file 100. The service
+# applies it when playing, not when computing: LAST_PCM and delivered audio stay as they are,
+# and a change also hits the audio that already lies in the buffer
+VOLUME = "volume"
+VOLUME_ROUND = 0.2  # seconds in which the service reads the file again while playing
+
+
+def volume_read() -> int:
+    """Volume in percent from the file VOLUME, by the same rules as volume_read in the hook
+    script and LOCK_PY there: without a file, unreadable or without a number in the first line
+    100 applies, so that a broken file does not swallow the voice; above 100 applies 100."""
+    try:
+        content = LAST_PCM.with_name(VOLUME).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 100
+    line = (content.splitlines()[:1] or [""])[0].strip()
+    if not line or line.strip("0123456789"):
+        return 100
+    return min(int(line), 100)
+
+
+def volume_factor(percent: int) -> float:
+    """Factor for the amplitude, quadratic as with many volume sliders: the middle is about
+    12 dB quieter and sounds about half as loud, more even than a linear slider, which only gets
+    clearly quieter in the last quarter."""
+    return (max(0, min(percent, 100)) / 100.0) ** 2
+
+
+def with_volume(base):
+    """Subclass of the AudioPlayer of mlx-audio that multiplies in the callback by factor
+    (volume) times fade (pause while the microphone is busy). A new value applies from the next
+    block (buffer_size, at 24 kHz about 85 ms) and is crossfaded over this block, otherwise the
+    jump clicks. The class is made only here, because mlx-audio is loaded only in the speaker
+    thread."""
+
+    class Player(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.factor = 1.0  # wanted, set by _volume_set
+            # Fade-out for the pause while the microphone is busy, 0 or 1. Separate from factor,
+            # because _volume_watch writes factor anew every VOLUME_ROUND
+            self.fade = 1.0
+            self._applied = 1.0
+
+        def callback(self, outdata, frames, time_info, status):
+            # finally: with the last block the callback of the AudioPlayer ends with
+            # CallbackStop, this block too should sound quieter
+            try:
+                super().callback(outdata, frames, time_info, status)
+            finally:
+                target = self.factor * self.fade
+                if target != self._applied:
+                    outdata *= np.linspace(self._applied, target, len(outdata),
+                                           dtype=np.float32)[:, None]
+                    self._applied = target
+                elif target != 1.0:
+                    outdata *= target
+
+    return Player
 # Lock of the device that plays, as in the hook script (LOCK_PY). Another computer plays its
 # answers over ssh with this lock on this Mac. The service takes it while it plays itself,
 # otherwise both would sound over each other: a delivered job it ticks off as soon as the
-# audio is sent, and that is faster than the player there speaks. Instead of a PID the file
-# holds LOCK_HOLDER: the stop word sends SIGTERM to the PID there and would otherwise end the
-# whole service. What the service plays, the hook stops via the socket (--else-current)
+# audio is sent, and that is faster than the player there speaks. It also holds it during the
+# pause while the microphone is busy, even without playing itself (DeviceLock), so that no
+# other computer plays here then either. Instead of a PID the file holds LOCK_HOLDER: the stop
+# word sends SIGTERM to the PID there and would otherwise end the whole service. What the
+# service plays, the hook stops via the socket (--else-current)
 LOCK = "player.lock"
 LOCK_HOLDER = "service"
 LOCK_AGE = 600  # seconds; an older holder with a PID counts as hung, as in LOCK_PY
@@ -226,6 +370,30 @@ LOCK_ROUND = 0.2  # seconds between two attempts
 # their source, then continuations of paused answers, then the rest, per level by arrival
 PRIORITY, CONTINUATION, NORMAL = 0, 1, 2
 DRAIN_ROUND = 0.2  # seconds in which the draining of an answer checks for priority
+# Pause while another program uses the microphone (a call, a meeting, dictation), only on
+# macOS (microphone.py). On as long as the file MICROPHONE lies next to MUTE (microphone on in
+# the hook script, menu of the app). The times are set, not measured; checked on 2026-12-03
+# with dictation, /voice, voice memos, meetings in the browser and AirPods (on Stimmwerk)
+MICROPHONE = "microphone"
+# Bundle IDs or program names that do not count, separated by spaces; only from the settings
+# file, because the app starts the service without the environment of Claude Code
+MICROPHONE_IGNORE = "SPEAK_MICROPHONE_IGNORE"
+MICROPHONE_ROUND = 0.25  # seconds between two queries of the devices (about 2 ms)
+MICROPHONE_PROCESSES = 2.0  # at most this often the processes (60 to 600 ms), while a device runs
+MICROPHONE_DEBOUNCE = 0.5  # second hit at the earliest after this; only two in a row pause
+MICROPHONE_RUN_ON = 3.0  # this long without a hit before the service speaks on
+MICROPHONE_MAX = 300.0  # this long a job waits in the pause, then it expires
+MICROPHONE_MAX_PRIORITY = 1800.0  # the same for questions, the youngest per source
+# This long after the last job the watch still asks: delivered audio runs on for up to about
+# 40 s from the buffers of ssh
+MICROPHONE_AWAKE = 60.0
+MICROPHONE_STALE = 5.0  # if the watch does not report for this long, it counts as dead (Core Audio)
+# This long the speaker waits before a job for the answer of the watch; the processes took up
+# to 1.9 s under load
+MICROPHONE_AHEAD = 2.5
+MICROPHONE_LOCK_DEADLINE = 2.0  # this long the pause tries in one go to take LOCK
+MICROPHONE_LOCK_ROUND = 0.02  # seconds between two attempts, so that no waiting one gets in between
+MICROPHONE_FADE_MAX = 0.5  # seconds the fade-out waits at most
 
 log = logging.getLogger("speech_service")
 
@@ -599,12 +767,20 @@ class Job:
     # Announcement someone is to answer (question, approval): it pauses an answer of another
     # source that the service plays itself after the running sentence (Service._pause)
     priority: bool = False
+    # Mark of a finished answer with its project (PROJECT_VARIABLE): if the project is muted
+    # when the job is taken, the job stays silent (Service._project_silent); empty, it always
+    # sounds
+    project: str = ""
     # Rest of a paused answer: sentences as (sentence, paragraph_end) instead of text, so that
     # the paragraph pauses stay; shares done, abort and result with the original
     continuation: bool = False
     plan: list | None = None
     paused: bool = False  # has handed its rest to a continuation
+    rest: "Job | None" = None  # this continuation, while it waits
     begin: float = 0.0  # taken over by the speaker, for first_audio_s of a continuation
+    # Since when the job waits, for expiring in the pause while the microphone is busy; for a
+    # continuation its creation, not the arrival of the original
+    waiting_since: float = field(default_factory=time.monotonic)
     level: int = NORMAL  # set by the queue
     number: int = 0  # arrival number, set by the queue; a continuation inherits it
 
@@ -666,6 +842,26 @@ class Service:
         self.model = None  # set by the speaker thread after loading
         # Windows: every request must carry it (address file); otherwise unused
         self.token = secrets.token_hex(16)
+        self.device_lock = DeviceLock()
+        # State file: the speaker and the watch of the microphone write it
+        self._state_lock = threading.Lock()
+        # Pause while the microphone is busy (_microphone_watch). Platform and query can be
+        # swapped for the tests; microphone_query is microphone.py or a stand-in with
+        # device_running and processes, None as long as it is not loaded
+        self.platform = sys.platform
+        self.microphone_query = None
+        self.microphone_state = "unchecked"  # "ok", "unknown", "missing"
+        self.microphone_confirmed = 0.0  # last round of the watch (monotonic)
+        self.pause = False
+        self.pause_since = 0.0
+        self.microphone_busy: list[str] = []  # display names of the programs that hold it
+        self._microphone_hit = 0.0  # first hit that is not confirmed yet; 0: none
+        self._paused: Job | None = None  # the continuation that waits for the end of the pause
+        self._enqueued: list | None = None  # enqueued of the running _output
+        self._pause_change = threading.Lock()  # begin and end of the pause
+        self._woken = threading.Event()  # wakes the speaker at the end of the pause
+        self._query_request = threading.Event()  # the speaker asks the watch for a round
+        self._query_done = threading.Event()
 
     # Network
     def run(self) -> int:
@@ -766,17 +962,22 @@ class Service:
     def _state_report(self) -> None:
         """Write the state into the file, atomically via an intermediate file; without
         consequences if that fails (the status via the socket stays the source)."""
-        state = "speaking" if self.speaking and self.state == "ready" else self.state
-        target = self.state_file()
-        new = target.with_name(f".{target.name}.{os.getpid()}")
-        try:
-            new.write_text(json.dumps({"state": state, "pid": os.getpid(),
-                                       "version": self.version, "core": str(SCRIPT)},
-                                      ensure_ascii=False) + "\n", encoding="utf-8")
-            os.replace(new, target)
-        except OSError as e:
-            log.warning("State file not written: %s", e)
-            new.unlink(missing_ok=True)
+        # Under a lock: the speaker and the watch of the microphone write the same intermediate
+        # file
+        with self._state_lock:
+            state = "speaking" if self.speaking and self.state == "ready" else self.state
+            content = {"state": state, "pid": os.getpid(), "version": self.version,
+                       "core": str(SCRIPT)}
+            if self.pause:
+                content["microphone_busy"] = list(self.microphone_busy)
+            target = self.state_file()
+            new = target.with_name(f".{target.name}.{os.getpid()}")
+            try:
+                new.write_text(json.dumps(content, ensure_ascii=False) + "\n", encoding="utf-8")
+                os.replace(new, target)
+            except OSError as e:
+                log.warning("State file not written: %s", e)
+                new.unlink(missing_ok=True)
 
     def _idle_over(self) -> bool:
         return (not self.speaking and self.jobs.empty()
@@ -827,7 +1028,8 @@ class Service:
             return {"ok": True, "state": self.state, "error": self.error,
                     "load_time_s": round(self.load_time, 1), "speaking": self.speaking,
                     "queue": self.jobs.qsize(), "last_job": self.last,
-                    "version": self.version, "core": str(SCRIPT), "breath": self.breath}
+                    "version": self.version, "core": str(SCRIPT), "breath": self.breath,
+                    "microphone": self._microphone_status(), "project": self._speaking_project()}
         if cmd == "stop":
             try:
                 source = _field(request, "source", str, "")
@@ -856,6 +1058,7 @@ class Service:
             wait = _field(request, "wait", bool, False)
             deliver = _field(request, "deliver", bool, False)
             priority = _field(request, "priority", bool, False)
+            project = _field(request, "project", str, "").strip()
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": str(e)}
         if deliver and (wait or conn is None):
@@ -879,7 +1082,8 @@ class Service:
         # device, there the locks of the hook script order the sequence
         job = Job(text=text, voice=voice, tempo=tempo, keep_breath=keep_breath,
                   round=self.round, louder=louder, source=source, announce=announce,
-                  target=conn if deliver else None, priority=priority and not deliver)
+                  target=conn if deliver else None, priority=priority and not deliver,
+                  project=project)
         if deliver:
             return self._deliver(job, conn)
         self.jobs.put(job)
@@ -932,6 +1136,7 @@ class Service:
                             queued.abort.set()
                             queued_found = True
                 current = self.current
+                paused = self._paused
                 if current is not None and current.source == source:
                     hit = "own"
                 elif (current is not None and current.target is None and not current.waiting
@@ -941,6 +1146,12 @@ class Service:
                     # plays there the caller stops at the lock. The same holds for an own job
                     # that waits for the lock here
                     hit = "current"
+                elif (self.pause and else_current and not queued_found and paused is not None
+                      and not paused.over(self.round)):
+                    # In the pause while the microphone is busy nothing sounds; meant is the
+                    # answer the pause stopped. The speaker clears it away in the pause
+                    current = paused
+                    hit = "current"
                 else:
                     return "own" if queued_found else "none"
                 current.abort.set()
@@ -948,9 +1159,14 @@ class Service:
                 self.round += 1
                 while True:
                     try:
-                        self.jobs.get_nowait().done.set()
+                        queued = self.jobs.get_nowait()
                     except queue.Empty:
                         break
+                    if queued.continuation:
+                        # It shares the result with the original, which did not say aborted
+                        # yet; --wait would otherwise report a finished answer
+                        queued.result["aborted"] = True
+                    queued.done.set()
                 current = self.current
                 if current is not None:
                     # On Windows this aborts the generation already in the middle of a sentence
@@ -967,6 +1183,30 @@ class Service:
             if self.player is not None:
                 self.player.flush()
             return hit
+
+    def _speaking_project(self) -> str:
+        """Project of the job the service is speaking or delivering right now, as the
+        announcement names it; for the status line of the app. From the mark of a finished
+        answer, else from the announcement; empty if nothing speaks or the job names none."""
+        job = self.current
+        if job is None or not self.speaking:
+            return ""
+        if job.project:
+            return _project_display(job.project)
+        hit = ANNOUNCE_PROJECT.fullmatch(job.announce.strip())
+        return hit.group(1) if hit else ""
+
+    def _project_silent(self, job: Job) -> bool:
+        """Job with the mark of a finished answer whose project has become muted meanwhile:
+        it ends silently before it begins; a continuation too. True if it is dropped. What is
+        sounding already plays to the end."""
+        if not job.project or not _project_muted(job.project):
+            return False
+        log.info("Project %s is muted, job dropped", job.project)
+        # In place: a continuation shares the result with the original
+        job.result["aborted"] = True
+        job.done.set()
+        return True
 
     def _take(self, job: Job) -> bool:
         """Set a job from the queue as current; False if it is already stopped."""
@@ -1008,18 +1248,30 @@ class Service:
         self.load_time = time.monotonic() - start
         if not WINDOWS:
             choose_output()
-            self.player = AudioPlayer(sample_rate=qwen.SAMPLE_RATE)
+            self.player = with_volume(AudioPlayer)(sample_rate=qwen.SAMPLE_RATE)
+            threading.Thread(target=self._volume_watch, daemon=True).start()
+            if self.platform == "darwin":
+                # Loads microphone.py in its own thread; the speaker never asks Core Audio itself
+                if self._microphone_load() is not None:
+                    threading.Thread(target=self._microphone_watch, daemon=True).start()
+            else:
+                self.microphone_state = "unknown"
         self.state = "ready"
         self._state_report()
         log.info("Model loaded in %.1f s", self.load_time)
 
         refs: dict[str, tuple] = {}
         while not self.end.is_set():
+            if self._microphone_holds():
+                continue
             try:
                 job = self.jobs.get(timeout=1.0)
             except queue.Empty:
                 continue
-            if not self._take(job):
+            # A muted project before putting back: otherwise it would wait out the pause while
+            # the microphone is busy and then expire
+            if (self._project_silent(job) or self._put_back(job)
+                    or not self._take(job)):
                 continue
             self.speaking = True
             self._state_report()
@@ -1052,6 +1304,7 @@ class Service:
                         log.exception("Player not reset")
             finally:
                 self.current = None
+                self._enqueued = None
                 self.speaking = False
                 self.active = time.monotonic()
                 if not job.paused:
@@ -1102,50 +1355,38 @@ class Service:
     def _speak(self, model, job: Job, ref_audio, ref_text: str, attenuate) -> None:
         # The lock is taken before the first chunk: if the job waits, the computing after it
         # costs only the time until the first sound, and the mute switch still acts before it
-        lock = self._lock_take(job) if job.target is None else None
+        locked = self._lock_take(job) if job.target is None else False
         try:
             self._output(model, job, ref_audio, ref_text, attenuate)
         finally:
-            if lock is not None:
-                lock.close()
+            if locked:
+                self.device_lock.release("job")
 
-    def _lock_take(self, job: Job):
+    def _lock_take(self, job: Job) -> bool:
         """LOCK next to LAST_PCM for a job the service plays itself. Waits in rounds until it
-        is free or the job is over; then None. Without a usable lock file also None, and the
+        is free or the job is over; then False. Without a usable lock file also False, and the
         service plays without the lock, like the player in LOCK_PY."""
-        path = LAST_PCM.with_name(LOCK)
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            file = open(path, "a+")
-        except OSError as e:
-            log.warning("Player lock not usable, playing without it: %s", e)
-            return None
         begin = time.monotonic()
         try:
             while True:
-                if file_lock.try_lock(file):
+                held, content = self.device_lock.take("job")
+                if held:
                     break
+                if held is None:
+                    log.warning("Player lock not usable, playing without it: %s", content)
+                    return False
                 if self.end.is_set():
                     job.abort.set()
                 if job.over(self.round):
-                    file.close()
-                    return None
+                    return False
                 job.waiting = True
-                _end_hung(file)
+                _end_hung(content)
                 time.sleep(LOCK_ROUND)
-            file.seek(0)
-            file.truncate()
-            file.write(f"{LOCK_HOLDER} {int(time.time())}")
-            file.flush()
-        except OSError as e:
-            log.warning("Player lock not usable, playing without it: %s", e)
-            file.close()
-            return None
         finally:
             job.waiting = False
         if (waited := time.monotonic() - begin) >= LOCK_ROUND:
             log.info("Waited %.1f s for the player lock", waited)
-        return file
+        return True
 
     def _priority_waiting(self, job: Job) -> bool:
         """Whether a job with priority of another source is queued that still counts (not
@@ -1159,65 +1400,393 @@ class Service:
                     return True
         return False
 
-    def _pause(self, job: Job, rest: list, enqueued: list) -> bool:
-        """Put the rest of job as a continuation behind the queued priority job: the sentences
-        not computed yet (rest), and those that lie in the buffer of the player but have not
-        started yet. A started sentence is a new piece in the buffer (the player cuts off what
-        it has played) and stays; what lies there unchanged goes back (identity). enqueued: per
-        sentence [audio, sentence, paragraph_end, taken_back]. True if a continuation is queued."""
-        player = self.player
-        take_back = all(hasattr(player, n) for n in ("audio_buffer", "buffer_lock"))
-        with self._player_lock:
-            # Once more under the lock: a stop marks under it
-            if job.over(self.round) or not self._priority_waiting(job):
+    def _pause(self, job: Job, rest: list, enqueued: list,
+               reason: str = "priority") -> bool:
+        """Line up the rest of job as a continuation: the sentences not computed yet (rest),
+        and those that lie in the buffer of the player but have not started yet. enqueued: per
+        sentence [audio, sentence, paragraph_end, taken_back, marked for the pause]. True if a
+        continuation is queued or extended.
+        reason "priority": behind a queued priority job. A started sentence is a new piece in
+        the buffer (the player cuts off what it has played) and stays; what lies there
+        unchanged goes back (identity).
+        reason MICROPHONE: for the pause while the microphone is busy. The watch has emptied
+        the buffer already and marked what goes back, including the sentence that was
+        sounding; it comes from the beginning afterwards. Applies to jobs with priority too,
+        the continuation keeps it. If job is already paused for a priority job, the marked
+        sentences go to the front of its continuation."""
+        if reason == MICROPHONE:
+            with self._player_lock:
+                if job.over(self.round):
+                    return False
+                back = [e for e in enqueued if len(e) > 4 and e[4] and not e[3]]
+                plan = [(e[1], e[2], e[0]) for e in back] + list(rest)
+                if not plan:
+                    return False
+                for e in back:
+                    e[3] = True
+                if job.paused and job.rest is not None:
+                    with self.jobs.mutex:
+                        available = job.rest
+                        available.plan[0:0] = plan
+                        available.text = " ".join(e[0] for e in available.plan)
+                    self._paused = available
+                    log.info("Microphone busy, %d chunk(s) in front of the queued continuation",
+                             len(plan))
+                    return True
+        else:
+            player = self.player
+            take_back = all(hasattr(player, n) for n in ("audio_buffer", "buffer_lock"))
+            with self._player_lock:
+                # Once more under the lock: a stop marks under it
+                if job.over(self.round) or not self._priority_waiting(job):
+                    return False
+                if take_back and enqueued:
+                    with player.buffer_lock:
+                        keep = []
+                        for chunk in player.audio_buffer:
+                            own = next((e for e in enqueued if e[0] is chunk), None)
+                            if own is None:
+                                keep.append(chunk)
+                            else:
+                                own[3] = True
+                        player.audio_buffer.clear()
+                        player.audio_buffer.extend(keep)
+            # Sentences taken back keep their audio: on a slow device (M1: 8 s for one sentence,
+            # measured on Stimmwerk) computing anew would cost as much as the announcement itself
+            plan = [(e[1], e[2], e[0]) for e in enqueued if e[3]] + list(rest)
+            if not plan:
                 return False
-            if take_back and enqueued:
-                with player.buffer_lock:
-                    keep = []
-                    for chunk in player.audio_buffer:
-                        own = next((e for e in enqueued if e[0] is chunk), None)
-                        if own is None:
-                            keep.append(chunk)
-                        else:
-                            own[3] = True
-                    player.audio_buffer.clear()
-                    player.audio_buffer.extend(keep)
-        # Sentences taken back keep their audio: on a slow device (M1: 8 s for one sentence,
-        # measured on Stimmwerk) computing anew would cost as much as the announcement itself
-        plan = [(e[1], e[2], e[0]) for e in enqueued if e[3]] + list(rest)
-        if not plan:
-            return False
         continuation = Job(
             text=" ".join(e[0] for e in plan), voice=job.voice, tempo=job.tempo,
             keep_breath=job.keep_breath, round=job.round, louder=job.louder,
             source=job.source, announce=job.announce, received=job.received,
             done=job.done, abort=job.abort, result=job.result,
-            continuation=True, plan=plan, number=job.number)
+            continuation=True, plan=plan, number=job.number, priority=job.priority,
+            project=job.project)
         # Queue first, then mark as paused: otherwise nobody would set done if something went
         # wrong in between
         self.jobs.put(continuation)
+        job.rest = continuation
         job.paused = True
-        log.info("Paused for an announcement, %d chunk(s) follow afterwards", len(plan))
+        if reason == MICROPHONE:
+            self._paused = continuation
+            log.info("Microphone busy, paused, %d chunk(s) follow afterwards", len(plan))
+        else:
+            log.info("Paused for an announcement, %d chunk(s) follow afterwards", len(plan))
         return True
 
     def _drain(self, job: Job, enqueued: list, may_pause: bool) -> None:
         """Like wait_for_drain, but in rounds: if a job with priority comes while the rest
-        drains (the service computes faster than it speaks), job pauses here too."""
+        drains (the service computes faster than it speaks), job pauses here too. The pause
+        while the microphone is busy empties the buffer and ends both; the rest is fetched by
+        _output afterwards (_pause with MICROPHONE)."""
         event = getattr(self.player, "drain_event", None)
         if event is None or not may_pause:
             self.player.wait_for_drain()
             return
         while getattr(self.player, "stream", None) is not None and not event.wait(DRAIN_ROUND):
-            if job.over(self.round):
+            if job.over(self.round) or self.pause:
                 return
             if not job.paused and self._priority_waiting(job):
                 self._pause(job, [], enqueued)
 
+    def _volume_set(self) -> None:
+        self.player.factor = volume_factor(volume_read())
+
+    def _volume_watch(self) -> None:
+        """Reads the volume again in rounds while the player plays, otherwise not. So the
+        slider also acts on an answer that lies entirely in the buffer already (the service
+        computes faster than it speaks); before every job _output reads it anyway."""
+        while not self.end.wait(VOLUME_ROUND):
+            if getattr(self.player, "playing", False):
+                self._volume_set()
+
+    # Pause while the microphone is busy
+    def _microphone_on(self) -> bool:
+        return LAST_PCM.with_name(MICROPHONE).exists()
+
+    def _microphone_status(self) -> dict:
+        return {"on": self._microphone_on(), "query": self.microphone_state,
+                "busy": list(self.microphone_busy) if self.pause else [],
+                "since_s": round(time.monotonic() - self.pause_since) if self.pause else None}
+
+    def _microphone_load(self):
+        """microphone.py, or None if it is missing; a stand-in from the tests stays."""
+        if self.microphone_query is not None:
+            return self.microphone_query
+        try:
+            import microphone
+        # Broad as with breath.py: every error on import should cost only the pause, not the
+        # service; status and check in the hook script name it
+        except Exception as e:
+            log.warning("Microphone pause not available: %s", e)
+            self.microphone_state = "missing"
+            return None
+        self.microphone_query = microphone
+        return microphone
+
+    def _microphone_ignore(self) -> set[str]:
+        """Exceptions from the settings file, read anew with every query; the default of
+        microphone.py (IGNORE_DEFAULT) always applies there."""
+        return set((_from_config(MICROPHONE_IGNORE) or "").split())
+
+    def _watch_active(self, now: float) -> bool:
+        """The watch asks only while the service has something to do or had less than
+        MICROPHONE_AWAKE ago: the process query loads coreaudiod."""
+        return (self.speaking or not self.jobs.empty()
+                or now - self.active < MICROPHONE_AWAKE)
+
+    def _microphone_watch(self) -> None:
+        """Asks every MICROPHONE_ROUND whether a device with input runs, and then at most every
+        MICROPHONE_PROCESSES which processes record (microphone.py). Two hits MICROPHONE_DEBOUNCE
+        apart begin the pause, MICROPHONE_RUN_ON without a hit ends it. Only this watch calls
+        Core Audio: if coreaudiod hangs (seen on 2026-12-03 after disconnecting AirPods, on
+        Stimmwerk), only the watch hangs, and the speaker notices it by
+        microphone_confirmed."""
+        query = self._microphone_load()
+        if query is None:
+            return
+        device_ran = False
+        last_processes = 0.0
+        last_hit = 0.0
+        free = True  # result of the last process query, while the device runs
+        processes_known = True  # whether the last process query had a result
+        while not self.end.is_set():
+            request = self._query_request.wait(MICROPHONE_ROUND)
+            self._query_request.clear()
+            self.microphone_confirmed = time.monotonic()
+            try:
+                if not self._microphone_on() or not self._watch_active(time.monotonic()):
+                    self._microphone_hit = 0.0
+                    device_ran = False
+                    free = True
+                    if self.pause:
+                        self._pause_end("switch off" if not self._microphone_on()
+                                        else "nothing left to do")
+                    continue
+                device = query.device_running()
+                now = self.microphone_confirmed = time.monotonic()
+                if not device:
+                    free = True
+                    processes_known = True
+                elif (request or not device_ran or now - last_processes >= MICROPHONE_PROCESSES
+                      or (self._microphone_hit
+                          and now - self._microphone_hit >= MICROPHONE_DEBOUNCE)):
+                    found = query.processes(self._microphone_ignore(), os.getpid())
+                    now = last_processes = self.microphone_confirmed = time.monotonic()
+                    processes_known = found is not None
+                    free = not found
+                    if found:
+                        last_hit = now
+                        self._microphone_hit_seen([query.display_name(p) for p in found],
+                                                  now)
+                device_ran = bool(device)
+                self.microphone_state = ("ok" if device is not None and processes_known
+                                         else "unknown")
+                if free:
+                    if self.pause and now - last_hit >= MICROPHONE_RUN_ON:
+                        self._pause_end("microphone free")
+                    elif not self.pause and self._microphone_hit:
+                        log.info("Microphone busy only briefly, no pause")
+                        self._microphone_hit = 0.0
+                if self.pause and "pause" not in self.device_lock.holders:
+                    with self._pause_change:
+                        if self.pause:
+                            self._pause_lock_take()
+            # Broad, because ctypes and Core Audio can fail in many ways; every error should end
+            # the pause and free the voice, not the watch or the service
+            except Exception:
+                log.exception("Query of the microphone failed")
+                self.microphone_state = "unknown"
+                self._microphone_hit = 0.0
+                device_ran = False
+                free = True
+                if self.pause:
+                    self._pause_end("error in the query")
+                self.end.wait(1.0)
+            finally:
+                if request:
+                    self._query_done.set()
+
+    def _microphone_hit_seen(self, names: list[str], now: float) -> None:
+        """A hit of the process query: the first notes the time, the second after
+        MICROPHONE_DEBOUNCE begins the pause; in the pause only renew the names."""
+        if self.pause:
+            if names != self.microphone_busy:
+                self.microphone_busy = names
+                self._state_report()
+        elif not self._microphone_hit:
+            self._microphone_hit = now
+        elif now - self._microphone_hit >= MICROPHONE_DEBOUNCE:
+            self._pause_begin(names)
+
+    def _pause_begin(self, names: list[str]) -> None:
+        """Sound off, what lies in the buffer back to the speaker (_buffer_take_back), then
+        hold LOCK for the pause, so that no other computer plays here either."""
+        with self._pause_change:
+            if self.pause:
+                return
+            with self._player_lock:
+                self.pause = True
+                self.pause_since = time.monotonic()
+                self.microphone_busy = names
+                self._microphone_hit = 0.0
+                self._buffer_take_back()
+            log.info("Microphone in use by %s, pause", ", ".join(names))
+            self._pause_lock_take()
+        self._state_report()
+
+    def _buffer_take_back(self) -> None:
+        """Under _player_lock: fade out, mark the sentences of the running job that still lie
+        in the buffer, including the one that is sounding (e[4]; the speaker makes the
+        continuation of them, _pause), then empty the buffer. A started sentence is a slice of
+        its audio in the buffer (base), it comes from the beginning after the pause."""
+        player = self.player
+        if player is None:
+            return
+        buffer = getattr(player, "audio_buffer", None)
+        buffer_lock = getattr(player, "buffer_lock", None)
+        if buffer is not None and buffer_lock is not None:
+            with buffer_lock:
+                sounding = buffer[0] if buffer else None
+            if getattr(player, "playing", False) and hasattr(player, "fade"):
+                player.fade = 0.0
+                # One block is crossfaded; until it sounds, the latency of the device passes too
+                latency = getattr(getattr(player, "stream", None), "latency", 0.0)
+                wait = (getattr(player, "buffer_size", 2048) / qwen.SAMPLE_RATE
+                        + (latency if isinstance(latency, float) else 0.0) + 0.02)
+                time.sleep(min(wait, MICROPHONE_FADE_MAX))
+            with buffer_lock:
+                in_buffer = list(buffer)
+            if sounding is not None:
+                in_buffer.append(sounding)
+            for e in self._enqueued or []:
+                if not e[3] and any(s is e[0] or getattr(s, "base", None) is e[0]
+                                    for s in in_buffer):
+                    e[4] = True
+        player.flush()
+
+    def _pause_lock_take(self) -> bool:
+        """LOCK for the pause, tried for at most MICROPHONE_LOCK_DEADLINE. If a player with a
+        PID holds it (an answer of another computer), it gets SIGTERM: that answer is then
+        dropped, its text stands in the history. If it does not work, the watch tries again in
+        the next round."""
+        end = time.monotonic() + MICROPHONE_LOCK_DEADLINE
+        ended = set()
+        while True:
+            held, content = self.device_lock.take("pause")
+            if held:
+                return True
+            if held is None:
+                log.warning("Player lock not usable for the pause: %s", content)
+                return False
+            head = content.split()[:1]
+            if head and head[0] not in ended:
+                ended.add(head[0])
+                if (pid := _foreign_player_end(content)) is not None:
+                    log.info("Player %d holds the lock, ended for the pause", pid)
+            if time.monotonic() >= end:
+                return False
+            time.sleep(MICROPHONE_LOCK_ROUND)
+
+    def _pause_end(self, reason: str) -> None:
+        """The only way out of the pause: from the watch (free, switch off, nothing left to do,
+        error) or from the speaker (the watch does not report)."""
+        with self._pause_change:
+            if not self.pause:
+                return
+            # The lock first: whoever sees pause False finds it free already
+            self.device_lock.release("pause")
+            with self._player_lock:
+                self.pause = False
+                if self.player is not None and hasattr(self.player, "fade"):
+                    self.player.fade = 1.0
+            duration = time.monotonic() - self.pause_since
+            self.microphone_busy = []
+            self._paused = None
+        log.info("Pause ended after %.0f s: %s", duration, reason)
+        self._woken.set()
+        self._state_report()
+
+    def _microphone_holds(self) -> bool:
+        """In the speaker before the next job: True while the pause applies or a first hit
+        waits for its confirmation. Then clears up the queue and waits one round. If the watch
+        no longer reports, the pause ends here."""
+        if not self.pause and not self._microphone_hit:
+            return False
+        if time.monotonic() - self.microphone_confirmed > MICROPHONE_STALE:
+            log.warning("Watch of the microphone does not report, speaking on")
+            self._microphone_hit = 0.0
+            self._pause_end("watch does not report")
+            return False
+        if self.pause:
+            self._pause_clean_up()
+        self._woken.wait(MICROPHONE_ROUND)
+        self._woken.clear()
+        return True
+
+    def _pause_clean_up(self) -> None:
+        """In the pause: end stopped jobs, so that --wait returns, and let those expire that
+        wait longer than MICROPHONE_MAX. Questions (level PRIORITY) only after
+        MICROPHONE_MAX_PRIORITY, and only the youngest per source: so the queue empties even if
+        the microphone stays busy."""
+        now = time.monotonic()
+        gone, expired = [], []
+        with self.jobs.mutex:
+            youngest: dict[str, Job] = {}
+            for a in self.jobs.queue:
+                if a.level == PRIORITY and a.number > getattr(youngest.get(a.source), "number", 0):
+                    youngest[a.source] = a
+            for a in self.jobs.queue:
+                if a.over(self.round) or (
+                        a.source and a.received <= self._stopped.get(a.source, -1.0)):
+                    gone.append(a)
+                    continue
+                limit = (MICROPHONE_MAX_PRIORITY if youngest.get(a.source) is a
+                         else MICROPHONE_MAX)
+                if now - a.waiting_since > limit:
+                    a.abort.set()
+                    gone.append(a)
+                    expired.append(a)
+            for a in gone:
+                self.jobs.queue.remove(a)
+        for a in expired:
+            log.info("Job expired after %.0f s of pause: %.60s", now - a.waiting_since, a.text)
+        for a in gone:
+            self._take(a)
+
+    def _put_back(self, job: Job) -> bool:
+        """Before every job: if the microphone is busy, back into the queue. The speaker asks
+        the watch for an immediate round and waits at most MICROPHONE_AHEAD; otherwise the
+        first sentence would sound into a call that is already running. A hit only puts back,
+        the pause begins only after the debounce of the watch."""
+        if (self.microphone_query is None or job.over(self.round)
+                or not self._microphone_on()
+                or (job.source and job.received <= self._stopped.get(job.source,
+                                                                     -1.0))):
+            return False
+        if not self.pause and not self._microphone_hit:
+            self._query_done.clear()
+            self._query_request.set()
+            if not self._query_done.wait(MICROPHONE_AHEAD):
+                log.warning("Watch of the microphone does not answer, speaking without a query")
+                return False
+        if not self.pause and not self._microphone_hit:
+            return False
+        self.jobs.put(job)
+        return True
+
     def _output(self, model, job: Job, ref_audio, ref_text: str, attenuate) -> None:
+        if job.target is None:
+            self._volume_set()
         plan = job.plan if job.plan is not None else chunks(job.text)
-        # Per sentence in the buffer: [audio, sentence, paragraph_end, taken_back], for _pause
-        # and LAST_PCM (what the speaker gets)
+        # Per sentence in the buffer: [audio, sentence, paragraph_end, taken_back, marked for
+        # the pause], for _pause and LAST_PCM (what the speaker gets). On the service, so that
+        # the watch of the microphone can mark at the begin of the pause (_buffer_take_back)
         enqueued: list[list] = []
+        if job.target is None:
+            with self._player_lock:
+                self._enqueued = enqueued
         # Pause for an announcement only what the service plays itself and has no priority
         # itself; at most once per part
         may_pause = job.target is None and not job.priority
@@ -1234,6 +1803,9 @@ class Service:
                 log.info("Muted, job ended without sound")
                 job.abort.set()
             if job.over(self.round):
+                break
+            if job.target is None and self.pause:
+                self._pause(job, plan[i:], enqueued, MICROPHONE)
                 break
             if (i and may_pause and self._priority_waiting(job)
                     and self._pause(job, plan[i:], enqueued)):
@@ -1288,12 +1860,19 @@ class Service:
                     break
             else:
                 # Check and queue under the lock, otherwise a chunk still lands in the
-                # buffer after a stop
+                # buffer after a stop, or after the begin of the pause
                 with self._player_lock:
                     if job.over(self.round):
                         break
-                    self.player.queue_audio(audio)
-                enqueued.append([audio, sentence, paragraph_end, False])
+                    paused = self.pause
+                    if not paused:
+                        self.player.queue_audio(audio)
+                        enqueued.append([audio, sentence, paragraph_end, False, False])
+                if paused:
+                    # The continuation takes the finished audio of this sentence along
+                    self._pause(job, [(sentence, paragraph_end, audio), *plan[i + 1:]],
+                                enqueued, MICROPHONE)
+                    break
             audio_s += len(audio) / qwen.SAMPLE_RATE
             if first_audio is None:
                 # A continuation from its takeover: from the arrival of the original it would
@@ -1305,13 +1884,25 @@ class Service:
             # wait_for_drain starts the stream. That happens here under the lock: without it
             # a simultaneous stop closed the stream in the middle of starting (AttributeError)
             with self._player_lock:
-                if (not job.over(self.round) and not self.player.playing
-                        and self.player.buffered_samples() > 0):
+                if (not job.over(self.round) and not self.pause
+                        and not self.player.playing and self.player.buffered_samples() > 0):
                     self.player.start_stream()
             if not job.over(self.round):
                 self._drain(job, enqueued, may_pause)
-            with self._player_lock:
-                self.player.stop_stream()
+            while True:
+                if self.pause:
+                    # The pause began while the rest drained: what the watch marked follows
+                    # afterwards. If the loop ran into the pause already, nothing is left
+                    self._pause(job, [], enqueued, MICROPHONE)
+                with self._player_lock:
+                    # Close only when nothing the watch marked is still waiting to be taken
+                    # over; otherwise a sentence that just finished sounding would be lost
+                    if (self.pause and not job.over(self.round)
+                            and any(e[4] and not e[3] for e in enqueued)):
+                        continue
+                    self.player.stop_stream()
+                    self._enqueued = None
+                    break
             last_write(b"".join(pcm(e[0]) for e in enqueued if not e[3]))
             audio_s -= sum(len(e[0]) for e in enqueued if e[3]) / qwen.SAMPLE_RATE
         values = {
@@ -1338,31 +1929,103 @@ def pcm(audio: np.ndarray) -> bytes:
     return (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
 
 
-def note_foreign_job(text: str, voice: str, source: str, announce: str) -> None:
+def _hook_module():
+    """The hook script (HISTORY_SCRIPT) as a module, for the history and the muted projects:
+    format and place are only there. Errors go to the caller."""
+    spec = importlib.util.spec_from_file_location("claude_speak", HISTORY_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    # Register before executing: @dataclass looks for the module of its classes in sys.modules
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def note_foreign_job(text: str, voice: str, source: str, announce: str,
+                     project: str = "", silent: str = "") -> str:
     """Job of another device into the history of this computer (HISTORY_SCRIPT,
     history_note): the session runs there, its hook writes the history there, and it would
     otherwise be missing in the menu of the app here. Only over ssh (SSH_CONNECTION), only with
     a source (an answer, not a sample) and not when a hook of this computer calls
     (HISTORY_NOTED): that one has the entry already. Not with HISTORY_SOURCE either: replay N on
-    the other device renders an entry anew that is in the history already. The project comes
-    from the announcement ("From Notes."), which the hooks sent along before this state as
-    well; so the other device needs no update. An error costs only the entry."""
+    the other device renders an entry anew that is in the history already. The project is the
+    mark of a finished answer (PROJECT_VARIABLE), else it comes from the announcement ("From
+    Notes."), which hooks before this state send along as well. silent notes that the answer
+    stays silent (SILENT_PROJECT). Returns the ID of the entry, empty without one. An error
+    costs only the entry."""
     if (not source or source == HISTORY_SOURCE or not os.environ.get("SSH_CONNECTION")
             or os.environ.get(HISTORY_NOTED)):
-        return
-    project = ANNOUNCE_PROJECT.fullmatch(announce.strip())
+        return ""
+    if not project:
+        hit = ANNOUNCE_PROJECT.fullmatch(announce.strip())
+        project = hit.group(1) if hit else ""
     try:
-        spec = importlib.util.spec_from_file_location("claude_speak", HISTORY_SCRIPT)
-        module = importlib.util.module_from_spec(spec)
-        # Register before executing: @dataclass looks for the module of its classes in sys.modules
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        module.history_note({"session_id": source}, text.strip(), voice,
-                            project.group(1) if project else "")
+        module = _hook_module()
+        if silent:
+            return module.history_note({"session_id": source}, text.strip(), voice, project,
+                                       silent)
+        return module.history_note({"session_id": source}, text.strip(), voice, project)
     # Broad, because the hook script can be missing or of another state; the answer should
     # sound anyway
     except Exception as e:
         log.warning("Job not in the history: %s", e)
+        return ""
+
+
+def _foreign_silent_note(entry_id: str) -> None:
+    """Note an entry from note_foreign_job as silent (SILENT_PROJECT); an error costs only the
+    note."""
+    if not entry_id:
+        return
+    try:
+        _hook_module().history_silent(entry_id, SILENT_PROJECT)
+    # Broad as in note_foreign_job: the hook script is missing or of another state
+    except Exception as e:
+        log.warning("History note not written: %s", e)
+
+
+def projects_command(args) -> int:
+    """--projects, --project-mute NAME DEADLINE, --project-unmute NAME, --projects-unmute: for
+    the hook script of a device with SPEAK_REMOTE that switches here, where the file lies. The
+    work is done by the hook script (projects_list, project_mute_set); here only the way via
+    speak.sh, which picks the right Python on every computer. Output JSON or the sentence;
+    exit 0, else 1 with a message on stderr."""
+    try:
+        module = _hook_module()
+    # Broad, because the hook script can be missing or of another state
+    except Exception as e:
+        log.error("Hook script cannot be loaded: %s", e)
+        return 1
+    try:
+        if args.projects:
+            try:
+                entries = module.projects_list()
+            except OSError as e:
+                entries = {"ok": False, "error": f"History not readable: {e}"}
+            print(json.dumps(entries, ensure_ascii=False))
+            return 0 if entries.get("ok") else 1
+        if args.projects_unmute:
+            module.project_mute_set(None, None)
+            print("Conversation mode: all projects unmuted again.")
+            return 0
+        if args.project_mute:
+            name, deadline_text = args.project_mute
+            if not deadline_text or deadline_text.strip("0123456789"):
+                log.error("Deadline %s is not a number", deadline_text)
+                return 1
+            deadline = int(deadline_text)
+        else:
+            name, deadline = args.project_unmute, None
+        if not name.strip():
+            log.error("No project given")
+            return 1
+        module.project_mute_set(name, deadline)
+    except OSError as e:
+        log.error("Projects not writable: %s", e)
+        return 1
+    sentence = module.project_sentence(" ".join(name.split()), deadline)
+    module.log_line(sentence)
+    print(sentence)
+    return 0
 
 
 def last_write(data: bytes) -> None:
@@ -1378,17 +2041,84 @@ def last_write(data: bytes) -> None:
         log.warning("Last output not saved: %s", e)
 
 
-def _end_hung(file) -> None:
+def _end_hung(content: str) -> None:
     """Like LOCK_PY in the hook script: if a player with a PID holds the lock longer than
-    LOCK_AGE, it hangs (say a broken connection), and it is ended. LOCK_HOLDER is not a PID,
-    this never ends the service."""
+    LOCK_AGE, it hangs (say a broken connection), and it is ended. content is the content of
+    the lock file. LOCK_HOLDER is not a PID, this never ends the service."""
     try:
-        file.seek(0)
-        pid, since = file.read().split()[:2]
+        pid, since = content.split()[:2]
         if int(pid) > 0 and time.time() - float(since) > LOCK_AGE:
             os.kill(int(pid), signal.SIGTERM)
     except (OSError, ValueError):
         pass
+
+
+def _foreign_player_end(content: str) -> int | None:
+    """For the pause while the microphone is busy: end the player that holds the lock, no
+    matter for how long (like STOP_PY in the hook script, but only a PID above 0 and not our
+    own; os.kill with 0 would hit our own process group). Returns the PID if a signal went."""
+    try:
+        pid = int(content.split()[0])
+    except (IndexError, ValueError):
+        return None  # LOCK_HOLDER or empty
+    if pid <= 0 or pid == os.getpid():
+        return None
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return None
+    return pid
+
+
+class DeviceLock:
+    """LOCK next to LAST_PCM, as the service holds it: one open file for all holders in the
+    service (the job that is playing, and the pause while the microphone is busy). flock
+    applies per open file, a second opening in the same process would not get the lock as long
+    as the first holds it. With two files there would be a gap at the handover from the job to
+    the pause, in which a waiting player takes it. It is closed only when no holder is left."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._file = None
+        self.holders: set[str] = set()
+
+    def take(self, holder: str) -> tuple[bool | None, str]:
+        """One attempt without waiting. (True, ""): held, also if the service held it already.
+        (False, content): another process holds it; content is the content of the file (PID
+        and time). (None, error): the lock file is not usable."""
+        with self._lock:
+            if self._file is not None:
+                self.holders.add(holder)
+                return True, ""
+            path = LAST_PCM.with_name(LOCK)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                file = open(path, "a+", encoding="utf-8")
+            except OSError as e:
+                return None, str(e)
+            try:
+                if not file_lock.try_lock(file):
+                    file.seek(0)
+                    content = file.read()
+                    file.close()
+                    return False, content
+                file.seek(0)
+                file.truncate()
+                file.write(f"{LOCK_HOLDER} {int(time.time())}")
+                file.flush()
+            except OSError as e:
+                file.close()
+                return None, str(e)
+            self._file = file
+            self.holders.add(holder)
+            return True, ""
+
+    def release(self, holder: str) -> None:
+        with self._lock:
+            self.holders.discard(holder)
+            if not self.holders and self._file is not None:
+                self._file.close()
+                self._file = None
 
 
 def _pcm_send(conn: socket.socket, audio: np.ndarray) -> bool:
@@ -1456,9 +2186,11 @@ def send(request: dict, timeout: float | None = 10.0) -> dict:
         return json.loads(_read_line(s) or "{}")
 
 
-def receive(request: dict, output) -> int:
+def receive(request: dict, output, counted: list | None = None) -> int:
     """Send a job with deliver and write the audio to output until the service closes the
-    connection. Meant for a call over ssh whose stdout a player on another device reads."""
+    connection. Meant for a call over ssh whose stdout a player on another device reads.
+    counted gets the bytes of audio that arrived appended: zero means the service ended the
+    job without audio (stopped, project muted)."""
     with connect(None) as s:
         s.sendall(_request_line({**request, "deliver": True}))
         # Read the header line by hand: _read_line reads in large pieces and would otherwise
@@ -1480,9 +2212,13 @@ def receive(request: dict, output) -> int:
             if sound:
                 output.write(sound)
                 output.flush()
+                if counted is not None:
+                    counted.append(len(sound))
             while part := s.recv(65536):
                 output.write(part)
                 output.flush()
+                if counted is not None:
+                    counted.append(len(part))
         except BrokenPipeError:
             # The player was ended, say by a stop; the service notices it from the closed
             # socket and aborts the job. stdout to /dev/null: otherwise Python flushes it again
@@ -1546,7 +2282,9 @@ def _service_process(log_file) -> None:
     object of the caller, which would otherwise end the service together with the hook; if the
     job does not allow that, without this breakaway."""
     command = [sys.executable, str(SCRIPT), "--serve"]
-    env = {**os.environ, "HF_HUB_VERBOSITY": "error"}
+    # Without the mark of the job that starts the service: it applies per job (field project)
+    env = {k: v for k, v in os.environ.items() if k != PROJECT_VARIABLE}
+    env["HF_HUB_VERBOSITY"] = "error"
     if not WINDOWS:
         subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
                          start_new_session=True, env=env)
@@ -1609,6 +2347,14 @@ def main() -> int:
                        help="start the service if it is not running and return at once; "
                             "the model loads while the caller keeps working")
     group.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
+    # Projects muted for a while, for the hook script of a device with SPEAK_REMOTE
+    group.add_argument("--projects", action="store_true",
+                       help="projects of the last 24 hours and muted projects as JSON")
+    group.add_argument("--project-mute", nargs=2, metavar=("NAME", "DEADLINE"),
+                       help="project muted until DEADLINE (seconds since 1970)")
+    group.add_argument("--project-unmute", metavar="NAME", help="project unmuted again")
+    group.add_argument("--projects-unmute", action="store_true",
+                       help="all projects unmuted again")
     parser.add_argument("--source", default="",
                         help="ID of the caller, such as a session; --stop with --source "
                              "aborts only its jobs")
@@ -1634,6 +2380,10 @@ def main() -> int:
     if args.serve:
         idle = args.idle if args.idle is not None else idle_default()
         return Service(socket_path(), idle).run()
+
+    if (args.projects or args.project_mute or args.project_unmute is not None
+            or args.projects_unmute):
+        return projects_command(args)
 
     if args.prestart:
         # For the hook that starts the service while Claude is still writing: a job only comes
@@ -1684,6 +2434,16 @@ def main() -> int:
     if not text.strip():
         log.error("No text")
         return 1
+    # Mark of a finished answer (only the stop branch of the hook script sets it, over ssh as
+    # env in front). If its project is muted, the call does not even accept it, before the
+    # service starts; the caller notes it with MUTED_PROJECT_RC in the history
+    project = " ".join(os.environ.get(PROJECT_VARIABLE, "").split())
+    if project and not args.file and _project_muted(project):
+        log.info("Project %s is muted, job not accepted", project)
+        if args.deliver:
+            note_foreign_job(text, args.voice, args.source, args.announce, project,
+                             SILENT_PROJECT)
+        return MUTED_PROJECT_RC
     try:
         started = service_start()
     except OSError as e:
@@ -1697,13 +2457,23 @@ def main() -> int:
                "keep_breath": args.keep_breath}
     if args.priority:
         request["priority"] = True
+    if project and not args.file:
+        request["project"] = project
     if args.deliver:
-        note_foreign_job(text, args.voice, args.source, args.announce)
+        entry_id = note_foreign_job(text, args.voice, args.source, args.announce, project)
+        counted: list = []
         try:
-            return receive(request, sys.stdout.buffer)
+            rc = receive(request, sys.stdout.buffer, counted)
         except (OSError, ValueError) as e:
             log.error("Service does not reply: %s", e)
             return 1
+        # Without audio, and the project is muted now: the service dropped the queued job when
+        # taking it (_project_silent). The caller notes it as above
+        if rc == 0 and project and not sum(counted) and _project_muted(project):
+            log.info("Project %s is muted, job dropped in the queue", project)
+            _foreign_silent_note(entry_id)
+            return MUTED_PROJECT_RC
+        return rc
     if args.file:
         try:
             path = file_write(request)

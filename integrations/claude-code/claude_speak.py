@@ -34,6 +34,16 @@ Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this
     python3 integrations/claude-code/claude_speak.py key-mute DURATION   mute all devices
         with this deadline (30m, 2h, until 17:30), even if they are muted already; exit 2 if
         DURATION is not a duration
+    python3 integrations/claude-code/claude_speak.py projects [--json]   projects of the last
+        24 hours and muted projects, in remote mode from the computer that computes
+    python3 integrations/claude-code/claude_speak.py project-mute NAME DURATION   project muted
+        with a deadline (30m, 2h, until 17:30); exit 2 if DURATION is not a duration
+    python3 integrations/claude-code/claude_speak.py project-unmute NAME | --all
+    python3 integrations/claude-code/claude_speak.py volume [PERCENT] [--json]
+        read or set the volume of this device, 0 to 100
+    python3 integrations/claude-code/claude_speak.py microphone [on|off] [--json]
+        pause while another program uses the microphone, macOS only; exit 1 if that does not
+        work here
     python3 integrations/claude-code/claude_speak.py file TEXT file without .venv, sound over ssh
 
 What the hooks do, when they stay silent and how remote mode and device choice work
@@ -99,6 +109,21 @@ together is in README.md next to this file; here only what is needed to read the
   file no longer counts, and whoever reads it and wants to play clears it away (muted_since,
   LOCK_PY). A process that deletes it at the deadline does not exist: an older version on a
   device stays muted until a new reader plays there or /speak unmute reaches it.
+- A project muted for a while (/speak mute project DURATION, project-mute, menu "Projects" of
+  the app) is a line in MUTED_PROJECTS on the device that computes. Only finished answers stay
+  silent: the stop branch sets the mark PROJECT_VARIABLE with the project, over ssh as env in
+  front of speak.sh. It is checked in the stop branch (without SPEAK_REMOTE), in
+  speech_service.py before the start of the service (MUTED_PROJECT_RC, play notes it in the
+  history) and in the service when it takes a waiting job. What already plays when the switch
+  is set plays to the end.
+- volume (slider of the Mac app) creates the file VOLUME next to player.lock on this device
+  only. The service that plays itself (speech_service.py) and the holder of the lock (LOCK_PY)
+  make it quieter, both while playing; what is recorded or delivered stays unchanged.
+- microphone on (menu of the app) creates the file MICROPHONE next to player.lock on this
+  device only. While it lies there, the service here pauses when another program uses the
+  microphone (speech_service.py, _microphone_watch, through microphone.py), and it holds
+  player.lock meanwhile, so that no other computer plays here. A device without its own
+  service does not pause.
 - On Windows (WINDOWS) without LOCK_PY: playback is always in the background process with
   ffplay, whether the sound comes from remote mode or from the service here (after setup.sh,
   Vulkan card; it only delivers, core_command). The background process locks with msvcrt,
@@ -143,6 +168,9 @@ comes before the file (config_apply):
                        DURATION and the menu entry "Mute" (30m, 2h, 1h30; default: none). Applies
                        only from the settings file: the app calls key-mute without the
                        environment of Claude Code
+    SPEAK_MICROPHONE_IGNORE  bundle IDs or program names that do not count with microphone
+                       on, separated by spaces (com.rogueamoeba.arkaudiod never counts). The
+                       service reads it itself and only from the settings file
 
 Hooks run outside a Bash sandbox; only there are Metal and audio available.
 Errors go to stderr and never abort the session (exit 0). Standard library only.
@@ -154,6 +182,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import itertools
 import json
 import logging
@@ -226,6 +255,9 @@ MUTE_NOTICE_MAX = 40  # characters of a duration not understood that the message
 # and keyboard shortcut. Applies only from the settings file: the app calls key-mute without
 # the environment of Claude Code
 MUTE_DURATION = "SPEAK_MUTE_DURATION"
+# Exceptions of the pause while the microphone is busy; the service reads them itself and only
+# from the file, as MICROPHONE_IGNORE in speech_service.py
+MICROPHONE_IGNORE = "SPEAK_MICROPHONE_IGNORE"
 # Seconds; the next write there clears away older files under mode/ and spoken/
 MODE_KEEP = 30 * 24 * 3600
 # Notification: one fixed sentence per type. idle_prompt is missing on purpose: it comes about
@@ -450,6 +482,23 @@ HISTORY_SOURCE = "history"
 HISTORY_NOTED = "SPEAK_HISTORY_NOTED"
 SILENT_MUTE = "muted"
 SILENT_NO_DEVICE = "no-device"
+SILENT_PROJECT = "project"
+# Projects muted for a while (project_mute_set): one line DEADLINE<TAB>NAME per project in
+# MUTED_PROJECTS next to MUTE, only on the device that computes. Written under
+# MUTED_PROJECTS_LOCK, read without a lock; only writing clears away expired lines.
+# speech_service.py reads the same file by the same rules (_project_muted)
+MUTED_PROJECTS = "muted-projects"
+MUTED_PROJECTS_LOCK = "muted-projects.lock"
+# Mark of a finished answer: only the stop branch sets it, with the project of the session, and
+# only an answer with this mark may stay silent in a muted project. Questions, approvals and
+# aborts never carry it, older hooks neither: then it plays. Over ssh it comes along as env in
+# front of the command (remote_command), older versions there pass over it
+PROJECT_VARIABLE = "SPEAK_PROJECT"
+MUTED_PROJECT_RC = 76  # speak.sh did not take the job, the project is muted
+PROJECT_MUTE_DEFAULT = 3600  # seconds, without a duration and without SPEAK_MUTE_DURATION
+PROJECTS_PERIOD = 24 * 3600  # seconds of the history from which projects builds the list
+PROJECTS_MAX = 20  # projects in the list; measured on 2026-12-04 up to 17 a day
+PROJECT_WORD = "project"  # /speak mute project [DURATION], /speak unmute project
 PLAYER_CHOICE = (
     "if command -v paplay >/dev/null 2>&1; then "
     "exec paplay --raw --rate=24000 --channels=1 --format=s16le; "
@@ -471,7 +520,9 @@ PLAYER_CHOICE = (
 # quietly. If the connection breaks without teardown (device fell asleep), the player waits
 # without end for sound, and sshd notices only after hours; a holder older than LOCK_AGE
 # therefore counts as hung and is ended. Without a lock file the player plays without a lock.
-# The speech service takes the same lock while it plays itself (speech_service.py, LOCK).
+# The speech service takes the same lock while it plays itself (speech_service.py, LOCK),
+# and during the pause while the microphone is busy also without playing itself; a player that
+# holds it at the start of the pause it then ends.
 # Instead of a PID a word stands in the file then: int() fails on it, and neither the waiting
 # here nor STOP_PY end the service. What it plays the hook stops via its socket.
 # With the lock the player is a child, and the holder records the sound next to the lock
@@ -486,9 +537,15 @@ PLAYER_CHOICE = (
 # that is over, it plays and clears the file away, as muted_since does: first under its own
 # name, so that a /speak mute coming in between is not lost. An unreadable file or a line that
 # is not a number counts as muted
+# If VOLUME lies next to the lock file (volume_command), the holder makes the sound it passes
+# to the player quieter, with the same curve as the service (volume_factor there). It reads it
+# anew per block and fades a new value over the block; the sound is recorded as it arrives.
+# The sound is s16le as from --deliver, a rest of odd length waits for the next block
 LOCK_FILE = "$HOME/.cache/voicemill/player.lock"
 LAST_PCM = "last.pcm"
 MUTE = "mute"
+VOLUME = "volume"
+MICROPHONE = "microphone"  # switch of the pause while the microphone is busy (microphone_command)
 MUTE_RC = 75  # no error of the player, play reports it as muted
 LOCK_AGE = 600  # seconds; a spoken answer rarely lasts a minute
 LOCK_PY = (
@@ -548,7 +605,39 @@ LOCK_PY = (
     "threading.Thread(target=watch, daemon=True).start()\n"
     f"sound = os.path.join(os.path.dirname(sys.argv[1]), {LAST_PCM!r})\n"
     "new = '%s.%d' % (sound, os.getpid())\n"
+    f"vol = os.path.join(os.path.dirname(sys.argv[1]), {VOLUME!r})\n"
+    "def factor():\n"
+    "    try:\n"
+    "        z = (open(vol, errors='replace').read().splitlines()[:1] or [''])[0].strip()\n"
+    "    except OSError:\n"
+    "        return 1.0\n"
+    "    if not z or z.strip('0123456789'):\n"
+    "        return 1.0\n"
+    "    return (min(int(z), 100) / 100.0) ** 2\n"
+    "import array\n"
+    "old = factor()\n"
+    "def quieter(b):\n"
+    "    global old\n"
+    "    n = len(b) // 2 * 2\n"
+    "    b, r = b[:n], b[n:]\n"
+    "    f1 = factor()\n"
+    "    if f1 == 1.0 and old == 1.0:\n"
+    "        return b, r\n"
+    "    a = array.array('h', b)\n"
+    "    if sys.byteorder == 'big':\n"
+    "        a.byteswap()\n"
+    "    if f1 == old:\n"
+    "        a = array.array('h', [int(x * f1) for x in a])\n"
+    "    else:\n"
+    "        m = len(a) or 1\n"
+    "        a = array.array('h', [int(x * (old + (f1 - old) * i / m))\n"
+    "                              for i, x in enumerate(a)])\n"
+    "    old = f1\n"
+    "    if sys.byteorder == 'big':\n"
+    "        a.byteswap()\n"
+    "    return a.tobytes(), r\n"
     "out = child = None\n"
+    "rest = b''\n"
     "rc = 0\n"
     "try:\n"
     "    if not stat.S_ISREG(os.fstat(0).st_mode):\n"
@@ -564,8 +653,10 @@ LOCK_PY = (
     "                break\n"
     "            if out is not None:\n"
     "                out.write(block)\n"
+    "            block, rest = quieter(rest + block)\n"
     "            child.stdin.write(block)\n"
     "            child.stdin.flush()\n"
+    "        child.stdin.write(rest)\n"
     "        child.stdin.close()\n"
     "    except BrokenPipeError:\n"
     "        pass\n"
@@ -646,7 +737,10 @@ CONFIG_NAMES = ("SPEAK_VOICE", "SPEAK_VOICES", "SPEAK_ANNOUNCE", "SPEAK_TEMPO",
                 "SPEAK_LOUDER", "SPEAK_INTERRUPT",
                 "SPEAK_REMOTE", "SPEAK_REMOTE_REPO", "SPEAK_PLAYER",
                 "SPEAK_DEVICES", "SPEAK_IDLE", "SPEECH_SERVICE_IDLE",
-                "SPEAK_OUTPUT", MUTE_DURATION)
+                "SPEAK_OUTPUT", MUTE_DURATION, MICROPHONE_IGNORE)
+# Apply only from the settings file: the app or the service read them, which run without the
+# environment of Claude Code; env and prefix do not override them
+FILE_ONLY = (MUTE_DURATION, MICROPHONE_IGNORE)
 # Applies to the speech service, not to the hooks: it reads the file itself (speech_service.py,
 # idle_default); the name stands here only so that config_read accepts the line
 IDLE_SERVICE = "SPEECH_SERVICE_IDLE"
@@ -947,10 +1041,18 @@ def project(payload: dict) -> str:
     return Path(dir).name if dir else ""
 
 
+def project_display(name: str) -> str:
+    """Project name as announcement and menu show it: separators as spaces, the first letter
+    upper case ("dta-agent" becomes "Dta agent"). speech_service.py computes the same
+    (_project_display)."""
+    name = " ".join(re.sub(r"[-_.]+", " ", name).split())
+    return f"{name[:1].upper()}{name[1:]}"
+
+
 def announcement(payload: dict) -> str:
     """"From <Project>." for the speech service, which speaks it only when the session changes."""
-    name = re.sub(r"[-_.]+", " ", project(payload)).strip()
-    return f"From {name[:1].upper()}{name[1:]}." if name else ""
+    name = project_display(project(payload))
+    return f"From {name}." if name else ""
 
 
 def voice_pairs(value: str) -> tuple[dict[str, str], list[str]]:
@@ -1061,7 +1163,7 @@ def invoke(args: list[str], text: str | None = None) -> int:
     except (OSError, subprocess.TimeoutExpired) as e:
         log.error("speak.sh failed: %s", e)
         return 1
-    if run.returncode != 0:
+    if run.returncode not in (0, MUTED_PROJECT_RC):
         log.error("speak.sh: %s", run.stderr.strip())
     return run.returncode
 
@@ -1071,9 +1173,13 @@ def invoke(args: list[str], text: str | None = None) -> int:
 def remote_command(target: str, args: list[str]) -> list[str]:
     """ssh call of speak.sh on the Mac. ssh joins the arguments into one line for the shell
     there, therefore each is quoted on its own; ~ becomes "$HOME", so that it is resolved
-    there and not here."""
+    there and not here. If this process carries the mark PROJECT_VARIABLE (stop branch), it
+    stands in front as env: ssh passes on no environment."""
+    project_name = os.environ.get(PROJECT_VARIABLE)
+    front = (["env", shlex.quote(f"{PROJECT_VARIABLE}={project_name}")]
+             if project_name else [])
     return ["ssh", *SSH_OPTIONS, target,
-            " ".join([_remote_path("speak.sh"), *map(shlex.quote, args)])]
+            " ".join([*front, _remote_path("speak.sh"), *map(shlex.quote, args)])]
 
 
 def _remote_path(name: str) -> str:
@@ -1355,6 +1461,9 @@ def play(job: dict) -> int:
             rc = invoke([*job["args"], *priority, "-"], job["text"])
             if rc == 0:
                 log.info("handed to the service here")
+            elif rc == MUTED_PROJECT_RC:
+                _project_silent_note(str(job.get("entry_id") or ""))
+                return 0
             return rc
         player = player_command() if device in (None, HERE) else ["ssh", *SSH_OPTIONS, device,
                                                                    REMOTE_PLAYER]
@@ -1406,8 +1515,12 @@ def play(job: dict) -> int:
                     log.error("speak.sh on %s did not end %d s after the player, ended",
                               target or HERE, RUN_ON)
                     return 0
-                # If the player ends early, ssh dies of SIGPIPE; no error of the Mac
-                if player_proc.returncode == MUTE_RC:
+                # If the player ends early, ssh dies of SIGPIPE; no error of the Mac. A muted
+                # project first: then no sound came, and a player that fails on empty input is
+                # no error
+                if ssh.returncode == MUTED_PROJECT_RC:
+                    _project_silent_note(str(job.get("entry_id") or ""))
+                elif player_proc.returncode == MUTE_RC:
                     log.info("%s is muted, the answer stays silent", device or HERE)
                     history_silent(str(job.get("entry_id") or ""), SILENT_MUTE)
                 elif player_proc.returncode == 0 and ssh.returncode != 0:
@@ -2042,6 +2155,366 @@ def key_mute(duration: str | None = None) -> int:
     return 0
 
 
+# --- Projects muted for a while ---------------------------------------------------------------
+# A project is muted as long as its line in MUTED_PROJECTS names a deadline in the future. The
+# file lies on the device that computes; a device with SPEAK_REMOTE reads and switches through
+# speak.sh there (_projects_remote). Only finished answers stay silent (PROJECT_VARIABLE),
+# checked in the stop branch, in the caller part of speech_service.py and in the service when it
+# takes a job. The answer that already plays when the switch is set plays to the end.
+
+def project_key(name: str) -> str:
+    """Name of a project for comparing: the directory name (dta-agent) and the name from the
+    announcement of another device (Dta agent) hit the same. Separators as announcement(),
+    whitespace collapsed, lower case. speech_service.py computes the same (_project_key)."""
+    return " ".join(re.sub(r"[-_.]+", " ", name).split()).casefold()
+
+
+def _projects_path() -> Path:
+    return player_lock().with_name(MUTED_PROJECTS)
+
+
+def _projects_lines(content: str) -> dict[str, tuple[int, str]]:
+    """Lines DEADLINE<TAB>NAME as key to (deadline, name); a line that does not fit drops out."""
+    projects: dict[str, tuple[int, str]] = {}
+    for line in content.splitlines():
+        deadline, tab, name = line.partition("\t")
+        name = " ".join(name.split())
+        if tab and name and deadline and not deadline.strip("0123456789"):
+            projects[project_key(name)] = (int(deadline), name)
+    return projects
+
+
+def muted_projects_read(now: float | None = None,
+                        strict: bool = False) -> dict[str, tuple[int, str]]:
+    """Muted projects whose deadline is not over yet, as key to (deadline, name). Without the
+    file none is muted. If it is not readable, none either: a broken extra switch should not make
+    everything silent. With strict this error goes to the caller as OSError (check,
+    project_mute_set)."""
+    try:
+        content = _projects_path().read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except OSError:
+        if strict:
+            raise
+        return {}
+    now = time.time() if now is None else now
+    return {k: v for k, v in _projects_lines(content).items() if v[0] > now}
+
+
+def project_muted_until(name: str, now: float | None = None) -> int | None:
+    """Deadline until which the project is muted; None if it plays."""
+    key = project_key(name)
+    entry = muted_projects_read(now).get(key) if key else None
+    return entry[0] if entry else None
+
+
+def project_mute_set(name: str | None, deadline: int | None) -> None:
+    """Project muted until deadline (seconds since 1970), with deadline None unmuted again; name
+    None with deadline None unmutes all. Under MUTED_PROJECTS_LOCK: menu and session can write at
+    the same time, and neither should lose the line of the other. Expired lines drop out on the
+    way. OSError goes to the caller."""
+    path = _projects_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(MUTED_PROJECTS_LOCK), "w") as lock:
+        _lock(lock)
+        # All unmuted needs no content: this way project-unmute --all also clears away a file
+        # that is not readable and that check reports as an error
+        projects = {} if name is None else muted_projects_read(strict=True)
+        if name is not None and deadline is None:
+            projects.pop(project_key(name), None)
+        elif name is not None:
+            projects[project_key(name)] = (int(deadline), " ".join(name.split()))
+        if not projects:
+            path.unlink(missing_ok=True)
+            return
+        content = "".join(f"{d}\t{n}\n" for d, n in sorted(projects.values(),
+                                                           key=lambda e: e[1].casefold()))
+        try:
+            _replace(path, content.encode("utf-8"))
+        except PermissionError:
+            if not WINDOWS:
+                raise
+            # On Windows replacing fails as long as a reader has the file open
+            path.write_text(content, encoding="utf-8")
+
+
+def project_sentence(name: str, deadline: int | None) -> str:
+    """Sentence for the user after switching a project."""
+    if deadline is None:
+        return f"Conversation mode: {name} unmuted again."
+    return (f"Conversation mode: {name} muted {_until_text(deadline)}; questions, approvals and "
+            "aborts still come through. /speak unmute project lifts it earlier.")
+
+
+def projects_list(now: float | None = None) -> dict:
+    """For projects --json and the menu of the app: the projects from the history of the last
+    PROJECTS_PERIOD seconds, newest first, once per key, at most PROJECTS_MAX; plus every muted
+    project, even if it is missing there. The name is the one from the announcement
+    (project_display), so directory names and jobs of other devices look the same; last is the
+    time of its latest answer in the history (null without). more counts what dropped out beyond
+    PROJECTS_MAX. A history that is not readable is OSError."""
+    now = time.time() if now is None else now
+    muted = muted_projects_read(now)
+    seen: dict[str, tuple[str, float]] = {}
+    for entry in history_read():
+        if entry["time"] < now - PROJECTS_PERIOD:
+            break  # newest first
+        name = project_display(str(entry.get("project") or ""))
+        key = project_key(name)
+        if key and key not in seen:
+            seen[key] = (name, entry["time"])
+    shown = list(seen)[:PROJECTS_MAX]
+    shown += [k for k in muted if k not in shown]
+    return {"ok": True,
+            "projects": [{"name": seen[k][0] if k in seen
+                          else project_display(muted[k][1]),
+                          "muted_until": muted[k][0] if k in muted else None,
+                          "last": int(seen[k][1]) if k in seen else None}
+                         for k in shown],
+            "more": sum(1 for k in seen if k not in shown)}
+
+
+def _projects_remote(args: list[str]) -> tuple[int, str, str]:
+    """speak.sh with args on the computer from SPEAK_REMOTE, where the file lies: exit code,
+    stdout, message. A version there that does not know the options ends with 2; empty output
+    and a computer not reached are errors as well, never success."""
+    target = os.environ.get("SPEAK_REMOTE", "")
+    rc, out, error = _run(remote_command(target, args), STOP_TIMEOUT)
+    if rc == 0 and out.strip():
+        return 0, out, ""
+    if rc == 255 or rc == 124:
+        return 1, "", f"{target} not reached: {error or 'no answer'}"
+    if rc == 2 and "unrecognized arguments" in error:
+        return 1, "", f"The version on {target} does not know muted projects yet; update it there"
+    # --projects reports its error as JSON on stdout; otherwise the last line of stderr, without
+    # the time with which speech_service.py begins its messages
+    try:
+        reported = json.loads(out).get("error") if out.strip() else None
+    except (ValueError, AttributeError):
+        reported = None
+    error = reported or re.sub(r"^\d\d:\d\d:\d\d ", "", error)
+    return rc or 1, "", error or f"speak.sh on {target} without output"
+
+
+def project_switch(name: str, deadline: int | None) -> tuple[int, str]:
+    """Switch the project where the file lies: here or on the computer from SPEAK_REMOTE. Returns
+    exit code and sentence for the user."""
+    if os.environ.get("SPEAK_REMOTE"):
+        args = (["--project-mute", name, str(int(deadline))] if deadline is not None
+                else ["--project-unmute", name])
+        rc, out, error = _projects_remote(args)
+        return (0, out.strip()) if rc == 0 else (rc, f"Conversation mode: {error}.")
+    try:
+        project_mute_set(name, deadline)
+    except OSError as e:
+        return 1, f"Conversation mode: projects not writable ({e})."
+    sentence = project_sentence(name, deadline)
+    log_line(sentence)
+    return 0, sentence
+
+
+def project_switch_from_input(prompt: str, now: float | None = None,
+                              ) -> tuple[str | None, int | None, str]:
+    """For /speak mute project [DURATION] and /speak unmute project: ("mute", deadline, notice)
+    or ("unmute", None, ""), otherwise (None, None, ""). Without a duration or with one not
+    understood SPEAK_MUTE_DURATION applies, otherwise PROJECT_MUTE_DEFAULT; a project is never
+    muted without a deadline. The notice names a duration that was not understood."""
+    switch = switch_from_input(prompt)
+    hits = SPEAK_INPUT.match(prompt or "")
+    parts = (hits.group(1) or "").split(None, 2) if hits and switch else []
+    if len(parts) < 2 or _first_word(parts[1]) != PROJECT_WORD:
+        return None, None, ""
+    if switch == "unmute":
+        return switch, None, ""
+    now = time.time() if now is None else now
+    deadline, not_understood = mute_duration(parts[2] if len(parts) > 2 else "", now)
+    if deadline is None:
+        deadline = mute_default(now) or int(now) + PROJECT_MUTE_DEFAULT
+    return switch, deadline, not_understood
+
+
+def _project_silent_note(entry_id: str) -> None:
+    """speak.sh did not take the answer because its project is muted (MUTED_PROJECT_RC)."""
+    log.info("Project %s is muted, the answer stays silent",
+             os.environ.get(PROJECT_VARIABLE, ""))
+    history_silent(entry_id, SILENT_PROJECT)
+
+
+def projects_command(arguments: list[str]) -> int:
+    """projects [--json]: list as projects_list, here or from the computer from SPEAK_REMOTE.
+    Exit 0, 1 if not readable, 2 on a wrong call."""
+    as_json = arguments == ["--json"]
+    if arguments and not as_json:
+        print("Usage: projects [--json]", file=sys.stderr)
+        return 2
+    if os.environ.get("SPEAK_REMOTE"):
+        rc, out, error = _projects_remote(["--projects"])
+        try:
+            listing = json.loads(out) if rc == 0 else None
+        except ValueError:
+            listing, error = None, "no readable answer"
+        if not isinstance(listing, dict):
+            listing = {"ok": False, "error": error or "no readable answer"}
+    else:
+        try:
+            listing = projects_list()
+        except OSError as e:
+            listing = {"ok": False, "error": f"History not readable: {e}"}
+    if as_json:
+        print(json.dumps(listing, ensure_ascii=False))
+    elif not listing.get("ok"):
+        log.error("%s", listing.get("error"))
+    else:
+        for entry in listing.get("projects") or []:
+            until = entry.get("muted_until")
+            print(f"{entry.get('name')}" + (f"  muted {_until_text(int(until))}" if until else ""))
+        if listing.get("more"):
+            print(f"and {listing['more']} more")
+    return 0 if listing.get("ok") else 1
+
+
+def project_switch_command(arguments: list[str], mute: bool) -> int:
+    """project-mute NAME DURATION and project-unmute NAME | --all for menu and terminal. The
+    sentence goes to stdout; exit 0, 1 if not switched, 2 on a wrong call or a DURATION that is
+    not a duration."""
+    if mute:
+        if len(arguments) < 2 or not arguments[0].strip():
+            print("Usage: project-mute NAME DURATION (30m, 2h, until 17:30)", file=sys.stderr)
+            return 2
+        deadline, not_understood = mute_duration(" ".join(arguments[1:]), time.time())
+        if deadline is None:
+            print(f"project-mute: \"{not_understood}\" is not a duration (30m, 2h, until 17:30)",
+                  file=sys.stderr)
+            return 2
+        rc, sentence = project_switch(arguments[0], deadline)
+    elif arguments == ["--all"]:
+        if os.environ.get("SPEAK_REMOTE"):
+            rc, out, error = _projects_remote(["--projects-unmute"])
+            sentence = out.strip() if rc == 0 else f"Conversation mode: {error}."
+        else:
+            try:
+                project_mute_set(None, None)
+                rc, sentence = 0, "Conversation mode: all projects unmuted again."
+            except OSError as e:
+                rc, sentence = 1, f"Conversation mode: projects not writable ({e})."
+    elif len(arguments) == 1 and arguments[0].strip():
+        rc, sentence = project_switch(arguments[0], None)
+    else:
+        print("Usage: project-unmute NAME | --all", file=sys.stderr)
+        return 2
+    print(sentence, file=sys.stdout if rc == 0 else sys.stderr)
+    return rc
+
+
+def volume_read() -> int:
+    """Volume of this device in percent from VOLUME next to player.lock, by the same rules as
+    LOCK_PY and volume_read in speech_service.py: without the file, unreadable or without a
+    number in the first line 100, above 100 counts as 100."""
+    try:
+        content = player_lock().with_name(VOLUME).read_text(encoding="utf-8",
+                                                            errors="replace")
+    except OSError:
+        return 100
+    line = (content.splitlines()[:1] or [""])[0].strip()
+    if not line or line.strip("0123456789"):
+        return 100
+    return min(int(line), 100)
+
+
+def volume_command(arguments: list[str]) -> int:
+    """volume [PERCENT] [--json]: read or set the volume of this device, 0 to 100. It applies to
+    everything that plays here: the service that plays itself and the player under player.lock
+    (LOCK_PY), also for answers of other computers whose hook script knows it. Not for files
+    (--file) and not on Windows, where ffplay plays without LOCK_PY. Unlike mute only this
+    device: every device has its own speakers. 100 deletes the file. Prints the value
+    afterwards, with --json as {"volume": N}; exit 2 on a wrong call, 1 if the file is not
+    writable."""
+    parser = argparse.ArgumentParser(prog="claude_speak.py volume",
+                                     description="Read or set the volume of this device")
+    parser.add_argument("percent", nargs="?", help="0 to 100; without a value only read")
+    parser.add_argument("--json", action="store_true", help="result as JSON")
+    args = parser.parse_args(arguments)
+    if args.percent is not None:
+        value = args.percent.strip()
+        value = value[:-1].strip() if value.endswith("%") else value
+        if not value or value.strip("0123456789") or int(value) > 100:
+            parser.error(f"\"{args.percent}\" is not a number from 0 to 100")
+        file = player_lock().with_name(VOLUME)
+        try:
+            if int(value) == 100:
+                file.unlink(missing_ok=True)
+            else:
+                try:
+                    _replace(file, f"{int(value)}\n".encode())
+                except PermissionError:
+                    # On Windows replacing fails as long as a reader has the file open
+                    file.write_text(f"{int(value)}\n", encoding="utf-8")
+        except OSError as e:
+            log.error("Volume not writable: %s", e)
+            return 1
+    value = volume_read()
+    print(json.dumps({"volume": value}) if args.json else f"Volume {value} %")
+    return 0
+
+
+def microphone_on() -> bool:
+    return player_lock().with_name(MICROPHONE).exists()
+
+
+def microphone_script() -> Path:
+    """tools/microphone.py next to speak.sh, in the clone as in the bundle of the app."""
+    return speak_sh().parent / "tools" / "microphone.py"
+
+
+def microphone_possible() -> bool:
+    """Can the service here ask who uses the microphone? Only macOS from 14.2 knows the process
+    list of Core Audio; microphone.py itself is asked, regardless of whether a device is running
+    right now. Loaded only here, so that no hook touches Core Audio."""
+    if sys.platform != "darwin" or not microphone_script().is_file():
+        return False
+    try:
+        spec = importlib.util.spec_from_file_location("microphone", microphone_script())
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return bool(module.available())
+    # Broad: a broken or foreign microphone.py should only refuse, not abort
+    except Exception as e:
+        log.error("microphone.py not loadable: %s", e)
+        return False
+
+
+def microphone_command(arguments: list[str]) -> int:
+    """microphone [on|off] [--json]: turn the pause while another program uses the microphone
+    (call, meeting, dictation) on or off on this device, or read its state. It works in the
+    service here (speech_service.py reads the file MICROPHONE next to player.lock), not on a
+    device that only plays. on refuses with exit 1 where the query does not work (Linux,
+    Windows, macOS before 14.2). Prints the state, with --json as {"microphone": true|false};
+    exit 2 on a wrong call."""
+    parser = argparse.ArgumentParser(prog="claude_speak.py microphone",
+                                     description="Pause while the microphone is busy")
+    parser.add_argument("switch", nargs="?", choices=("on", "off"),
+                        help="without a value only read")
+    parser.add_argument("--json", action="store_true", help="result as JSON")
+    args = parser.parse_args(arguments)
+    file = player_lock().with_name(MICROPHONE)
+    try:
+        if args.switch == "on":
+            if not microphone_possible():
+                log.error("The pause while the microphone is busy works only on macOS from 14.2")
+                return 1
+            _replace(file, b"")
+        elif args.switch == "off":
+            file.unlink(missing_ok=True)
+    except OSError as e:
+        log.error("Switch of the microphone not writable: %s", e)
+        return 1
+    on = microphone_on()
+    print(json.dumps({"microphone": on}) if args.json
+          else f"Pause while the microphone is busy {'on' if on else 'off'}")
+    return 0
+
+
 def speak_out(payload: dict, text: str, marker: str = "", priority: bool = False) -> None:
     """Text with voice, session and announcement to the service. marker is the part of the text
     that comes from a speech marker; only it goes into the history, fixed sentences not."""
@@ -2080,7 +2553,11 @@ def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "
         log.info("muted, the answer stays silent")
         history_silent(entry_id, SILENT_MUTE)
         return 0
-    return 0 if invoke([*speak, *(["--priority"] if priority else []), "-"], text) == 0 else 1
+    rc = invoke([*speak, *(["--priority"] if priority else []), "-"], text)
+    if rc == MUTED_PROJECT_RC:
+        _project_silent_note(entry_id)
+        return 0
+    return 0 if rc == 0 else 1
 
 
 # --- History -----------------------------------------------------------------------------
@@ -2118,15 +2595,17 @@ def _history_clean(dir: Path) -> None:
         file.unlink(missing_ok=True)
 
 
-def history_note(payload: dict, text: str, voice: str, project_name: str | None = None) -> str:
+def history_note(payload: dict, text: str, voice: str, project_name: str | None = None,
+                 silent: str = "") -> str:
     """Text of a speech marker into the history before a device is chosen: so it also lists
     what stayed silent. Returns the ID, empty if nothing was written. An error does not hold
     up the answer. project_name replaces the project from the payload; this is how
-    speech_service.py calls it for jobs of other devices (note_foreign_job)."""
+    speech_service.py calls it for jobs of other devices (note_foreign_job). silent notes at
+    once that the answer stays silent (SILENT_PROJECT)."""
     entry_id = f"{time.time_ns()}-{os.getpid()}"
     name = project(payload) if project_name is None else project_name
     entry = {"time": time.time(), "project": name, "voice": voice,
-             "source": str(payload.get("session_id") or ""), "text": text, "silent": ""}
+             "source": str(payload.get("session_id") or ""), "text": text, "silent": silent}
     dir = history_dir()
     try:
         dir.mkdir(parents=True, exist_ok=True)
@@ -2926,6 +3405,56 @@ def _service(rc: int, out: str, error: str) -> tuple[str, bool]:
     return text, False
 
 
+MICROPHONE_EXEMPT = (f"a program that holds it permanently is exempted by set "
+                     f"{MICROPHONE_IGNORE}=… with its bundle ID")
+
+
+def _microphone_check(target: str, status: dict | None) -> tuple[str, bool, bool]:
+    """Line Microphone in check, if the switch lies there: (text, problem, notice). If the
+    service runs here, its status applies; otherwise microphone.py asks with the Python of the
+    core."""
+    if sys.platform != "darwin":
+        return "The pause while the microphone is busy works only on macOS; `microphone off` " \
+            "removes the switch", False, True
+    python = core_python()
+    if target or python is None:
+        return ("Pause on, but it does not work here: this device has no service of its own",
+                False, True)
+    if isinstance(status, dict) and status.get("state") not in (None, "off"):
+        microphone = status.get("microphone")
+        if not isinstance(microphone, dict):
+            return ("Pause on, the running service does not know it yet; speak.sh --quit "
+                    "restarts it", False, True)
+        if microphone.get("query") == "missing":
+            return "Pause on, but microphone.py is missing in the core (see the log)", True, False
+        if microphone.get("query") == "unknown":
+            return ("Pause on, the query does not work here (macOS from 14.2), the service "
+                    "speaks without a pause", False, True)
+        busy = microphone.get("busy") or []
+        if busy:
+            since = microphone.get("since_s")
+            duration = f" for {since} s" if isinstance(since, int) else ""
+            return (f"Pause on, paused{duration}: in use by {', '.join(map(str, busy))}; "
+                    f"{MICROPHONE_EXEMPT}", False, True)
+        return "Pause on, microphone free", False, False
+    ignore = config_read(config_path())[0].get(MICROPHONE_IGNORE, "")
+    rc, out, error = _run([str(python), "-I", "-B", str(microphone_script()), "--json",
+                           f"--ignore={ignore}"], STOP_TIMEOUT)
+    try:
+        result = json.loads(out)
+    except ValueError:
+        return f"Pause on, microphone.py failed ({rc}): {error or 'no output'}", True, False
+    if not isinstance(result, dict) or not result.get("available"):
+        return ("Pause on, the query does not work here (macOS from 14.2), the service would "
+                "speak without a pause", False, True)
+    busy = result.get("busy") or []
+    if busy:
+        names = ", ".join(f"{p.get('display')} ({p.get('bundle') or p.get('name')})"
+                          for p in busy if isinstance(p, dict))
+        return f"Pause on, in use by {names}; {MICROPHONE_EXEMPT}", False, True
+    return "Pause on, microphone free (service off)", False, False
+
+
 def check(as_json: bool = False) -> int:
     """Check the setup of this device and report line by line; exit 1 if something is missing.
     Reads no stdin and belongs to no hook event. With as_json one JSON line at the end
@@ -3028,11 +3557,14 @@ def check(as_json: bool = False) -> int:
     if duration and duration_seconds(duration) is None:
         report("Mute", f"{MUTE_DURATION}={duration!r} is not a duration from one minute to 24 "
                "hours, mute applies without a deadline", True)
-    elsewhere = (["env in settings.json"] if MUTE_DURATION in environment else []) + \
-        [f"the prefix before the {e} hook" for e, p in prefixes.items() if MUTE_DURATION in p]
-    if elsewhere:
-        report("Mute", f"{MUTE_DURATION} in {', '.join(elsewhere)} does not apply, not for the "
-               "menu and key-mute either; it belongs in the settings file", notice=True)
+    for name, area, applies_to in (
+            (MUTE_DURATION, "Mute", "not for the menu and key-mute either"),
+            (MICROPHONE_IGNORE, "Microphone", "the service reads only the file")):
+        elsewhere = (["env in settings.json"] if name in environment else []) + \
+            [f"the prefix before the {e} hook" for e, p in prefixes.items() if name in p]
+        if elsewhere:
+            report(area, f"{name} in {', '.join(elsewhere)} does not apply, {applies_to}; it "
+                   "belongs in the settings file", notice=True)
     pairs, invalid = voice_pairs(os.environ.get("SPEAK_VOICES", ""))
     available = available_voices()
     for part in invalid:
@@ -3047,6 +3579,7 @@ def check(as_json: bool = False) -> int:
     here = _version_here()
     report("Version", f"{here} ({'this app' if in_bundle(REPO) else 'this clone'})")
     target = os.environ.get("SPEAK_REMOTE", "")
+    status_here = None  # status of the service on this device, for the line Microphone
     if target:
         rc, out, error = _run(remote_command(target, ["--status"]), STOP_TIMEOUT)
         if rc == 255 or rc == 124:
@@ -3068,6 +3601,10 @@ def check(as_json: bool = False) -> int:
         rc, out, error = _run(core_command(["--status"]), STOP_TIMEOUT)
         text, problem = _service(rc, out, error)
         report("Compute", f"{HERE}: {text}", problem)
+        try:
+            status_here = json.loads(out)
+        except ValueError:
+            pass
         if WINDOWS:
             text, tempo_notice = _probe_windows()
             report("Tempo", text, notice=tempo_notice)
@@ -3139,6 +3676,24 @@ def check(as_json: bool = False) -> int:
                     "over, the file still lies there; an older version there stays muted, /speak "
                     "unmute clears it away")
         report("Mute", text, notice=True)
+    # Muted projects lie on the device that computes; in remote mode projects shows them
+    if not os.environ.get("SPEAK_REMOTE"):
+        try:
+            for deadline, name in sorted(muted_projects_read(strict=True).values()):
+                report("Mute", f"Project {name} {_until_text(deadline)}, questions come "
+                       "through; project-unmute lifts it earlier", notice=True)
+        except OSError as e:
+            report("Mute", f"{MUTED_PROJECTS} not readable ({e}); no project is muted",
+                   problem=True)
+    # At 0 % nothing plays, and unlike mute that shows no symbol in the menu bar
+    volume = volume_read()
+    if volume < 100:
+        report("Volume", f"the voice plays here at {volume} %"
+               + (", so silent" if volume == 0 else "")
+               + "; volume 100 or the slider of the app lifts that", notice=True)
+    if microphone_on():
+        text, problem, notice = _microphone_check(target, status_here)
+        report("Microphone", text, problem, notice)
 
     if as_json:
         # hooks_core: the hook scripts that settings.json calls. For sample, mute, replay and
@@ -3758,8 +4313,8 @@ def config_set(arguments: list[str]) -> int:
     comments stay. Reports when settings.json overrides the value, and under effective the value
     the Stop hook runs with afterwards (None: not set); the Mac app sets its check mark from it.
     Rejects a voice that does not exist, an invalid tempo and a mute duration that
-    duration_seconds does not understand. MUTE_DURATION applies only from the file, for it
-    effective reports the value there. Exit 0 written, 1 error, 2 wrong call."""
+    duration_seconds does not understand. What stands in FILE_ONLY applies only from the file,
+    for it effective reports the value there. Exit 0 written, 1 error, 2 wrong call."""
     parser = argparse.ArgumentParser(prog="claude_speak.py set")
     parser.add_argument("assignment", metavar="NAME=VALUE")
     parser.add_argument("--json", action="store_true", help="result as JSON")
@@ -3819,8 +4374,8 @@ def config_set(arguments: list[str]) -> int:
     except (OSError, UnicodeDecodeError, ValueError):
         data = {}
     environment, _, prefixes = hooks_read(data)
-    if name == MUTE_DURATION:
-        # Applies only from the file (mute_default); env and prefix override nothing
+    if name in FILE_ONLY:
+        # Applies only from the file (mute_default, the service); env and prefix override nothing
         result["overridden"] = []
         result["effective"] = config_read(path)[0].get(name)
         return end(0)
@@ -3891,6 +4446,11 @@ def main() -> int:
     # What this script passes to speak.sh it notes itself or does not want in the history
     # (replay); speech_service.py then writes no second entry
     os.environ[HISTORY_NOTED] = "1"
+    # Only the stop branch sets the mark of a finished answer. A value from settings.json or
+    # from the environment of Claude Code would otherwise make questions silent; play inherits it
+    # from the Stop hook and needs it
+    if sys.argv[1:2] != ["play"]:
+        os.environ.pop(PROJECT_VARIABLE, None)
     if sys.argv[1:2] == ["file"]:
         # A command with its own options and text, not a hook
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
@@ -3903,6 +4463,12 @@ def main() -> int:
     if sys.argv[1:2] == ["set"]:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         return config_set(sys.argv[2:])
+    if sys.argv[1:2] == ["volume"]:
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        return volume_command(sys.argv[2:])
+    if sys.argv[1:2] == ["microphone"]:
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        return microphone_command(sys.argv[2:])
     # History and replay: the settings file applies, because device choice and player come from it
     if sys.argv[1:2] in (["history"], ["replay"]):
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
@@ -3910,6 +4476,14 @@ def main() -> int:
         if sys.argv[1] == "history":
             return history_command(sys.argv[2:])
         return replay_command(sys.argv[2:])
+    # Projects muted for a while: before argparse, because an older version passes over unknown
+    # events quietly with exit 0 and the app could not tell that from success
+    if sys.argv[1:2] in (["projects"], ["project-mute"], ["project-unmute"]):
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        config_apply(report=False)
+        if sys.argv[1] == "projects":
+            return projects_command(sys.argv[2:])
+        return project_switch_command(sys.argv[2:], sys.argv[1] == "project-mute")
     if sys.argv[1:3] == ["check", "--json"]:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         config_apply(report=False)
@@ -4011,6 +4585,19 @@ def main() -> int:
 
     if args.event == "prompt":
         prompt = str(payload.get("prompt", ""))
+        switch, deadline, not_understood = project_switch_from_input(prompt)
+        if switch:
+            # As with /speak mute the input does not reach Claude
+            project_name = project(payload)
+            if not project_name:
+                sentence = "Conversation mode: the project of this session cannot be determined."
+            else:
+                sentence = project_switch(project_name, deadline)[1]
+                if not_understood:
+                    sentence += (f" I did not understand the duration \"{not_understood}\", the "
+                                 "default deadline applies.")
+            print(json.dumps({"decision": "block", "reason": sentence}, ensure_ascii=False))
+            return 0
         switch, deadline, not_understood = mute_from_input(prompt)
         if switch:
             # As with the stop word, the input does not reach Claude: the mode of the session
@@ -4104,6 +4691,18 @@ def main() -> int:
             # Neither spoken nor into the history; the fallback sentence says that it is done
             log_line(f"{SUSPECT_MARKER} ({_ident(session)})")
             text, marker = FALLBACK, ""
+        project_name = project(payload)
+        if (project_name and not os.environ.get("SPEAK_REMOTE")
+                and project_muted_until(project_name) is not None):
+            # If this device computes, the file lies here; the marker goes into the history, so
+            # that it can be heard later, a fallback sentence does not play either. In remote
+            # mode the computer there checks (PROJECT_VARIABLE)
+            if marker:
+                history_note(payload, marker, project_voice(payload), silent=SILENT_PROJECT)
+            log.info("Project %s is muted, the answer stays silent", project_name)
+            return 0
+        if project_name:
+            os.environ[PROJECT_VARIABLE] = project_name
         if not text and not paused(payload) and conversation_mode(payload) == "on":
             # The line counts how often Claude forgets the marker; a marker that only stands
             # there as an example (marker_find) counts separately

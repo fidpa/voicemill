@@ -515,6 +515,89 @@ class MuteSwitch(unittest.TestCase):
 
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
+class Volume(unittest.TestCase):
+    """The file volume next to LAST_PCM makes quieter what the service plays itself, only in
+    the callback of the player: audio that lies in the buffer already gets quieter too."""
+
+    def setUp(self):
+        import speech_service
+        self.s = speech_service
+        self.dir = Path(tempfile.mkdtemp(prefix="volume"))
+        self.addCleanup(shutil.rmtree, self.dir)
+        patch = unittest.mock.patch.object(speech_service, "LAST_PCM",
+                                           self.dir / "last.pcm")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_read_like_the_hook_script(self):
+        sys.path.insert(0, str(REPO / "integrations" / "claude-code"))
+        import claude_speak
+        file = self.dir / self.s.VOLUME
+        self.assertEqual(self.s.VOLUME, claude_speak.VOLUME)
+        with unittest.mock.patch.object(claude_speak, "player_lock",
+                                        return_value=self.dir / "player.lock"):
+            for content in (None, "55\nRest", "", "loud", " 7 \n", "250", "-3", "0"):
+                with self.subTest(content=content):
+                    if content is None:
+                        file.unlink(missing_ok=True)
+                    else:
+                        file.write_text(content, encoding="utf-8")
+                    self.assertEqual(self.s.volume_read(),
+                                     claude_speak.volume_read())
+
+    def test_curve(self):
+        self.assertEqual([self.s.volume_factor(p) for p in (0, 50, 100, 150, -5)],
+                         [0.0, 0.25, 1.0, 1.0, 0.0])
+
+    def _player(self):
+        import numpy as np
+
+        class End(Exception):
+            pass
+
+        class Base:
+            """Like the callback of the AudioPlayer: fills the block, with the last one End."""
+
+            def __init__(self, sample_rate=24000):
+                self.last = False
+
+            def callback(self, outdata, frames, time_info, status):
+                outdata.fill(1.0)
+                if self.last:
+                    raise End()
+
+        player = self.s.with_volume(Base)(sample_rate=24000)
+        return player, End, np
+
+    def test_callback_makes_quieter_and_crossfades(self):
+        player, end, np = self._player()
+        block = np.zeros((8, 1), np.float32)
+        player.callback(block, 8, None, None)
+        self.assertTrue(np.all(block == 1.0))
+        player.factor = 0.25
+        player.callback(block, 8, None, None)
+        # Transition from 1 to 0.25 within the block, without a jump at the start
+        self.assertAlmostEqual(float(block[0, 0]), 1.0)
+        self.assertAlmostEqual(float(block[-1, 0]), 0.25)
+        self.assertTrue(np.all(np.diff(block[:, 0]) < 0))
+        player.callback(block, 8, None, None)
+        self.assertTrue(np.allclose(block, 0.25))
+        # The last block too, with which the callback ends
+        player.last = True
+        with self.assertRaises(end):
+            player.callback(block, 8, None, None)
+        self.assertTrue(np.allclose(block, 0.25))
+
+    def test_read_before_every_job(self):
+        player, _, _ = self._player()
+        service = self.s.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+        service.player = player
+        (self.dir / self.s.VOLUME).write_text("50\n", encoding="utf-8")
+        service._volume_set()
+        self.assertEqual(player.factor, 0.25)
+
+
+@unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
 class PlayerLock(unittest.TestCase):
     """What the service plays itself it plays under the lock next to LAST_PCM, which the player
     of the hook script takes as well: answers of other computers on this device sound before
@@ -784,6 +867,10 @@ class BufferPlayer:
         self.stream = None
         self.playing = False
         self.starts_at_once = starts_at_once  # slow device: plays as soon as something is there
+        # Like the subclass from with_volume and the stream of sounddevice, for the pause while
+        # the microphone is busy (_buffer_take_back)
+        self.fade = 1.0
+        self.buffer_size = 2048
 
     def queue_audio(self, audio):
         with self.buffer_lock:
@@ -807,7 +894,8 @@ class BufferPlayer:
             return sum(map(len, self.audio_buffer))
 
     def start_stream(self):
-        self.stream = object()
+        import types
+        self.stream = types.SimpleNamespace(latency=0.0)
         self.playing = True
         self.drain_event.clear()
 
@@ -1049,11 +1137,16 @@ class Priority(unittest.TestCase):
             m.__dict__.update(content)
             return m
 
+        class Player(BufferPlayer):
+            # A class, not a factory: the service makes a subclass of it (with_volume)
+            def __init__(self, **_):
+                super().__init__()
+
         silence = self.np.zeros(10, self.np.float32)
         fakes = {
             "mlx_audio": module("mlx_audio"), "mlx_audio.tts": module("mlx_audio.tts"),
             "mlx_audio.tts.audio_player": module("mlx_audio.tts.audio_player",
-                                                 AudioPlayer=lambda **_: BufferPlayer()),
+                                                 AudioPlayer=Player),
             "mlx_audio.tts.utils": module("mlx_audio.tts.utils", load_model=lambda _: object()),
             "mlx_audio.utils": module("mlx_audio.utils", load_audio=lambda *_, **__: silence),
             "breath": module("breath", attenuate=None, load=lambda: None)}
@@ -1083,6 +1176,519 @@ class Priority(unittest.TestCase):
         self.assertEqual(spoken, [
             (a.text, False), ("From B. Claude asks.", False),
             ([(f"From A. {self.S3}", True)], False)])
+
+
+class Query:
+    """Stand-in for microphone.py in the watch: device and processes are set by the test. With
+    once the process query returns its hit only the first time (a short access)."""
+
+    def __init__(self, display_name):
+        self.display_name = display_name
+        self.device = False
+        self.entries: list | None = []
+        self.once = False
+        self.device_asks = 0
+        self.process_asks = 0
+        self.ignored: set | None = None
+
+    def device_running(self):
+        self.device_asks += 1
+        return self.device
+
+    def processes(self, ignore, except_pid):
+        self.process_asks += 1
+        self.ignored = ignore
+        if self.entries is None:
+            return None
+        found = [p for p in self.entries if p.bundle not in ignore and p.pid != except_pid]
+        if self.once:
+            self.entries = []
+        return found
+
+
+@unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
+class MicrophonePause(unittest.TestCase):
+    """Pause while another program uses the microphone. The class Query stands in for
+    microphone.py, the platform is set to darwin; so the tests run without a microphone on
+    Linux too. The times are shortened."""
+
+    S1, S2, S3 = Priority.S1, Priority.S2, Priority.S3
+
+    def setUp(self):
+        import numpy as np
+        import speech_service
+        from microphone import Process, display_name
+        self.np = np
+        self.s = speech_service
+        self.memos = Process(27998, "com.apple.VoiceMemos", "VoiceMemos")
+        self.dir = Path(tempfile.mkdtemp(prefix="microphone"))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        values = {"LAST_PCM": self.dir / "last.pcm", "MICROPHONE_ROUND": 0.02,
+                  "MICROPHONE_PROCESSES": 0.05, "MICROPHONE_DEBOUNCE": 0.05,
+                  "MICROPHONE_RUN_ON": 0.1, "MICROPHONE_FADE_MAX": 0.01}
+        for name, value in values.items():
+            patch = unittest.mock.patch.object(speech_service, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        environment = unittest.mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.dir)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.service = speech_service.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+        self.service.path = self.dir / "service.sock"  # for the state file
+        self.service.platform = "darwin"
+        self.query = self.service.microphone_query = Query(display_name)
+        self.switch = self.dir / speech_service.MICROPHONE
+        self.switch.write_text("", encoding="utf-8")
+        self.workers: list[threading.Thread] = []
+        self.addCleanup(self._clean_up)
+
+    def _clean_up(self):
+        # End the watch first: it reads LAST_PCM on every access, and a thread that runs into
+        # the next test would take that test's lock
+        self.service.end.set()
+        for worker in self.workers:
+            worker.join(timeout=5)
+        for holder in list(self.service.device_lock.holders):
+            self.service.device_lock.release(holder)
+
+    def _watch(self) -> threading.Thread:
+        worker = threading.Thread(target=self.service._microphone_watch, daemon=True)
+        worker.start()
+        self.workers.append(worker)
+        return worker
+
+    def _occupy(self):
+        self.query.device = True
+        self.query.entries = [self.memos]
+
+    def _free(self):
+        self.query.device = False
+        self.query.entries = []
+
+    def _job(self, source: str = "a", text: str = "", **extra):
+        return self.s.Job(text=text or f"{self.S1}\n\n{self.S2} {self.S3}", voice="narrator",
+                          tempo=1.0, keep_breath=True, round=self.service.round, source=source,
+                          **extra)
+
+    def _order(self) -> list:
+        with self.service.jobs.mutex:
+            return list(self.service.jobs.queue)
+
+    def _output(self, job, player, while_computing=None) -> threading.Thread:
+        self.service.player = player
+        self.service.jobs.put(job)
+        self.assertIs(self.service.jobs.get_nowait(), job)
+        calls = []
+
+        def compute(*_, **__):
+            calls.append(1)
+            if while_computing:
+                while_computing(len(calls))
+            return self.np.ones(2400, self.np.float32)
+
+        patch = unittest.mock.patch.object(self.s.qwen, "synthesize_chunk", side_effect=compute)
+        patch.start()
+        self.addCleanup(patch.stop)
+        worker = threading.Thread(target=self.service._output,
+                                  args=(None, job, None, "", None), daemon=True)
+        worker.start()
+        return worker
+
+    def _busy_for_others(self) -> bool:
+        """Whether a foreign player would get the lock; an own opening counts like a foreign
+        process, because flock applies per open file."""
+        import fcntl
+        with open(self.dir / self.s.LOCK, "a") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+
+    def _holder(self, content: str | None = None) -> subprocess.Popen:
+        """A player of another computer holds the lock; content else with its PID."""
+        code = ("import fcntl, os, sys, time\n"
+                "f = open(sys.argv[1], 'a+')\n"
+                "fcntl.flock(f, fcntl.LOCK_EX)\n"
+                "f.seek(0); f.truncate()\n"
+                "own = '%d %d' % (os.getpid(), time.time())\n"
+                "f.write(sys.argv[2] if len(sys.argv) > 2 else own)\n"
+                "f.flush(); print('ready', flush=True); time.sleep(30)\n")
+        arguments = [sys.executable, "-c", code, str(self.dir / self.s.LOCK)]
+        holder = subprocess.Popen(arguments + ([content] if content else []),
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "ready")
+        return holder
+
+    # Watch
+
+    def test_switch_off_never_asks(self):
+        self.switch.unlink()
+        self._occupy()
+        self._watch()
+        time.sleep(0.2)
+        self.assertEqual((self.query.device_asks, self.query.process_asks), (0, 0))
+        self.assertFalse(self.service.pause)
+
+    def test_without_device_no_process_query(self):
+        # Without a running device no process counts, say corespeechd with "Hey Siri"
+        self.query.entries = [self.memos]
+        self._watch()
+        self.assertTrue(_wait_until(lambda: self.query.device_asks > 5))
+        self.assertEqual(self.query.process_asks, 0)
+        self.assertFalse(self.service.pause)
+
+    def test_short_hit_does_not_pause(self):
+        self._occupy()
+        self.query.once = True
+        with self.assertLogs("speech_service", "INFO") as log:
+            self._watch()
+            self.assertTrue(_wait_until(lambda: self.query.process_asks >= 3))
+        self.assertFalse(self.service.pause)
+        self.assertIn("busy only briefly", "\n".join(log.output))
+
+    def test_pause_begins_and_ends(self):
+        self._occupy()
+        self._watch()
+        self.assertTrue(_wait_until(lambda: self.service.pause))
+        self.assertEqual(self.service.microphone_busy, ["VoiceMemos"])
+        self.assertTrue(self._busy_for_others())
+        status = self.service._handle({"cmd": "status"})["microphone"]
+        self.assertEqual((status["on"], status["query"], status["busy"]),
+                         (True, "ok", ["VoiceMemos"]))
+        self._free()
+        self.assertTrue(_wait_until(lambda: not self.service.pause))
+        self.assertFalse(self._busy_for_others())
+        self.assertEqual(self.service._microphone_status()["since_s"], None)
+
+    def test_same_names_as_the_hook_script(self):
+        sys.path.insert(0, str(REPO / "integrations" / "claude-code"))
+        import claude_speak
+        self.assertEqual(self.s.MICROPHONE, claude_speak.MICROPHONE)
+        self.assertEqual(self.s.MICROPHONE_IGNORE, claude_speak.MICROPHONE_IGNORE)
+        # The same directory: the service reads the switch next to LAST_PCM (moved here), the
+        # hook script next to player.lock
+        self.assertEqual(claude_speak.player_lock().parent, Path.home() / ".cache"
+                         / "voicemill")
+
+    def test_ignore_from_the_settings_file(self):
+        (self.dir / "voicemill").mkdir()
+        (self.dir / "voicemill" / "speak.conf").write_text(
+            'SPEAK_MICROPHONE_IGNORE="com.apple.VoiceMemos zoom.us"\n', encoding="utf-8")
+        self._occupy()
+        self._watch()
+        self.assertTrue(_wait_until(lambda: self.query.process_asks >= 3))
+        self.assertEqual(self.query.ignored, {"com.apple.VoiceMemos", "zoom.us"})
+        self.assertFalse(self.service.pause)
+
+    def test_unknown_counts_as_free(self):
+        self.query.device = None
+        self._watch()
+        self.assertTrue(_wait_until(lambda: self.service.microphone_state == "unknown"))
+        self.query.device = True
+        self.query.entries = None
+        time.sleep(0.2)
+        self.assertFalse(self.service.pause)
+        self.assertEqual(self.service.microphone_state, "unknown")
+
+    def test_switch_off_in_the_pause(self):
+        self.service.player = BufferPlayer()
+        self._occupy()
+        self._watch()
+        self.assertTrue(_wait_until(lambda: self.service.pause))
+        self.switch.unlink()
+        self.assertTrue(_wait_until(lambda: not self.service.pause))
+        self.assertFalse(self._busy_for_others())
+        self.assertEqual(self.service.player.fade, 1.0)
+
+    def test_error_in_the_query_ends_the_pause(self):
+        self._occupy()
+        self._watch()
+        self.assertTrue(_wait_until(lambda: self.service.pause))
+        with self.assertLogs("speech_service", "ERROR"):
+            self.query.device_running = unittest.mock.Mock(side_effect=OSError("broken"))
+            self.assertTrue(_wait_until(lambda: not self.service.pause))
+        self.assertFalse(self._busy_for_others())
+
+    def test_dead_watch(self):
+        # If Core Audio hangs, the watch no longer reports; the speaker speaks on
+        player = self.service.player = BufferPlayer()
+        self.service._pause_begin(["zoom.us"])
+        player.fade = 0.0
+        self.service.microphone_confirmed = time.monotonic() - self.s.MICROPHONE_STALE - 1
+        with self.assertLogs("speech_service", "WARNING"):
+            self.assertFalse(self.service._microphone_holds())
+        self.assertFalse(self.service.pause)
+        self.assertEqual(player.fade, 1.0)
+        self.assertFalse(self._busy_for_others())
+
+    # Before the job
+
+    def test_busy_before_the_job_nothing_sounds(self):
+        self._occupy()
+        self._watch()
+        a = self._job()
+        self.assertTrue(self.service._put_back(a))
+        self.assertEqual(self._order(), [a])
+        self.assertTrue(self.service._microphone_holds())
+        self.assertTrue(_wait_until(lambda: self.service.pause))
+
+    def test_free_before_the_job(self):
+        self._watch()
+        a = self._job()
+        self.assertFalse(self.service._put_back(a))
+        self.assertEqual(self._order(), [])
+        self.assertFalse(self.service._microphone_holds())
+
+    def test_hit_before_the_job_ends_no_foreign_player(self):
+        # Only one hit, no second: no pause and no signal to the player there
+        holder = self._holder()
+        self._occupy()
+        self.query.once = True
+        self._watch()
+        with self.assertLogs("speech_service", "INFO"):
+            self.assertTrue(self.service._put_back(self._job()))
+            self.assertTrue(_wait_until(lambda: not self.service._microphone_hit))
+        self.assertFalse(self.service.pause)
+        self.assertIsNone(holder.poll())
+
+    def test_without_microphone_py_the_service_plays(self):
+        self.service.microphone_query = None
+        with unittest.mock.patch.dict(sys.modules, {"microphone": None}), \
+                self.assertLogs("speech_service", "WARNING"):
+            self.assertIsNone(self.service._microphone_load())
+        self.assertEqual(self.service.microphone_state, "missing")
+        self.assertFalse(self.service._put_back(self._job()))
+
+    # In the middle of the job
+
+    def _pause_while_computing(self, n_pause: int):
+        """Slow device: the player plays as soon as something is there; while sentence n_pause
+        is computed the microphone gets busy, and the computing waits until the pause applies."""
+        a, player = self._job(), BufferPlayer(starts_at_once=True)
+        self._watch()
+
+        def while_computing(n):
+            if n == n_pause:
+                self._occupy()
+                self.assertTrue(_wait_until(lambda: self.service.pause))
+
+        worker = self._output(a, player, while_computing)
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        return a, player
+
+    def test_busy_while_computing(self):
+        a, player = self._pause_while_computing(2)
+        self.assertEqual(len(player.audio_buffer), 0)
+        self.assertEqual(player.fade, 0.0)
+        (rest,) = self._order()
+        # The started first sentence comes from the beginning, the second with finished audio,
+        # no sentence twice
+        self.assertEqual([e[:2] for e in rest.plan],
+                         [(self.S1, True), (self.S2, False), (self.S3, True)])
+        self.assertEqual([len(e) for e in rest.plan], [3, 3, 2])
+        self.assertTrue(a.paused)
+        self.assertIs(self.service._paused, rest)
+        self.assertEqual(rest.level, self.s.CONTINUATION)
+        # What did not sound is not in "Replay", and audio_s does not count it
+        self.assertFalse((self.dir / "last.pcm").exists())
+        self.assertEqual(a.result["audio_s"], 0.0)
+
+    def _pause_while_draining(self, a):
+        player = BufferPlayer()
+        self._watch()
+        worker = self._output(a, player)
+        self.assertTrue(_wait_until(lambda: player.stream is not None))
+        player.play_some()
+        self._occupy()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(player.audio_buffer), 0)
+        return player
+
+    def test_all_computed_pause_while_draining(self):
+        a = self._job()
+        self._pause_while_draining(a)
+        (rest,) = self._order()
+        self.assertEqual([e[:2] for e in rest.plan],
+                         [(self.S1, True), (self.S2, False), (self.S3, True)])
+        self.assertTrue(all(len(e) == 3 for e in rest.plan))
+        self.assertTrue(a.paused)
+        self.assertFalse(a.result["aborted"])
+
+    def test_question_pauses_and_keeps_priority(self):
+        a = self._job(priority=True, text=f"{self.S1} {self.S2}")
+        self._pause_while_draining(a)
+        (rest,) = self._order()
+        self.assertTrue(rest.priority)
+        self.assertEqual(rest.level, self.s.PRIORITY)
+        # A new answer of another source comes afterwards
+        b = self._job("b")
+        self.service.jobs.put(b)
+        self.assertEqual(self._order(), [rest, b])
+
+    def test_priority_before_the_pause_no_sentence_twice(self):
+        # First a question pauses the answer, then the microphone the sentence still sounding
+        a, player = self._job(), BufferPlayer()
+        self._watch()
+        worker = self._output(a, player)
+        self.assertTrue(_wait_until(lambda: player.stream is not None))
+        player.play_some()
+        b = self._job("b", "Claude asks.", priority=True)
+        self.service.jobs.put(b)
+        self.assertTrue(_wait_until(lambda: a.paused))
+        self._occupy()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        b_, rest = self._order()
+        self.assertIs(b_, b)
+        self.assertEqual([e[:2] for e in rest.plan],
+                         [(self.S1, True), (self.S2, False), (self.S3, True)])
+        self.assertIs(self.service._paused, rest)
+
+    # In the pause
+
+    def _in_the_pause(self) -> tuple:
+        """Pause with a paused answer of a in the queue."""
+        a = self._job()
+        self.service.jobs.put(a)
+        self.service.jobs.get_nowait()
+        self.service.pause = True
+        self.service.microphone_confirmed = time.monotonic() + 60
+        self.assertTrue(self.service._pause(a, [(self.S2, False), (self.S3, True)], [],
+                                            self.s.MICROPHONE))
+        return a, a.rest
+
+    def test_continuation_carries_the_project(self):
+        # If the project becomes muted during the pause, taking the rest drops it
+        a = self._job(project="notes")
+        self.service.jobs.put(a)
+        self.service.jobs.get_nowait()
+        self.service.pause = True
+        self.service.microphone_confirmed = time.monotonic() + 60
+        self.assertTrue(self.service._pause(a, [(self.S2, False), (self.S3, True)], [],
+                                            self.s.MICROPHONE))
+        self.assertEqual(a.rest.project, "notes")
+        self.assertFalse(self.service._project_silent(a.rest))
+        (self.dir / self.s.MUTED_PROJECTS).write_text(f"{int(time.time()) + 600}\tnotes\n",
+                                                      encoding="utf-8")
+        self.assertTrue(self.service._project_silent(a.rest))
+        self.assertTrue(a.done.is_set())
+        self.assertTrue(a.result["aborted"])
+
+    def test_stop_word_of_another_session_hits_the_paused_answer(self):
+        a, rest = self._in_the_pause()
+        self.assertEqual(self.service._stop("b", else_current=True), "current")
+        self.assertTrue(rest.over(self.service.round))
+        self.assertTrue(self.service._microphone_holds())
+        self.assertEqual(self._order(), [])
+        # --wait returns, with aborted
+        self.assertTrue(a.done.is_set())
+        self.assertTrue(a.result["aborted"])
+
+    def test_stop_of_the_own_source_in_the_pause(self):
+        a, _ = self._in_the_pause()
+        self.assertEqual(self.service._stop("a"), "own")
+        self.service._microphone_holds()
+        self.assertTrue(a.done.is_set())
+        self.assertTrue(a.result["aborted"])
+
+    def test_stop_without_source_reports_aborted(self):
+        a, _ = self._in_the_pause()
+        self.assertEqual(self.service._stop(), "all")
+        self.assertTrue(a.done.is_set())
+        self.assertTrue(a.result["aborted"])
+
+    def test_expire_after_waiting_question_stays_longer(self):
+        self.service.pause = True
+        self.service.microphone_confirmed = time.monotonic() + 60
+        old = time.monotonic() - self.s.MICROPHONE_MAX - 1
+        reply = self._job("a", waiting_since=old)
+        question_old = self._job("b", "First question.", priority=True, waiting_since=old)
+        question_new = self._job("b", "Second question.", priority=True, waiting_since=old)
+        fresh = self._job("c")
+        for x in (reply, question_old, question_new, fresh):
+            self.service.jobs.put(x)
+        with self.assertLogs("speech_service", "INFO") as log:
+            self.service._pause_clean_up()
+        self.assertEqual(self._order(), [question_new, fresh])
+        self.assertTrue(reply.done.is_set() and question_old.done.is_set())
+        self.assertEqual(sum("expired" in line for line in log.output), 2)
+        question_new.waiting_since = time.monotonic() - self.s.MICROPHONE_MAX_PRIORITY - 1
+        with self.assertLogs("speech_service", "INFO"):
+            self.service._pause_clean_up()
+        self.assertEqual(self._order(), [fresh])
+
+    def test_state_file_carries_busy_only_in_the_pause(self):
+        def read():
+            return json.loads(self.service.state_file().read_text(encoding="utf-8"))
+
+        self.service._state_report()
+        self.assertNotIn("microphone_busy", read())
+        self.service._pause_begin(["zoom.us"])
+        self.assertEqual(read()["microphone_busy"], ["zoom.us"])
+        self.service._pause_end("free")
+        self.assertNotIn("microphone_busy", read())
+
+    # Lock of the player
+
+    def test_lock_stays_from_the_job_to_the_pause(self):
+        lock = self.service.device_lock
+        self.assertTrue(lock.take("job")[0])
+        self.service._pause_begin(["zoom.us"])
+        lock.release("job")
+        self.assertTrue(self._busy_for_others())
+        self.service._pause_end("free")
+        self.assertFalse(self._busy_for_others())
+
+    def test_foreign_player_gets_sigterm(self):
+        holder = self._holder()
+        with self.assertLogs("speech_service", "INFO") as log:
+            self.service._pause_begin(["zoom.us"])
+        self.assertEqual(holder.wait(timeout=5), -15)
+        self.assertIn("pause", self.service.device_lock.holders)
+        self.assertTrue(self._busy_for_others())
+        self.assertIn("ended for the pause", "\n".join(log.output))
+
+    def test_no_signal_to_zero_own_pid_and_service(self):
+        for content in ("0 1700000000", f"{os.getpid()} 1700000000",
+                        f"{self.s.LOCK_HOLDER} 1700000000"):
+            with self.subTest(content=content):
+                holder = self._holder(content)
+                with unittest.mock.patch.object(self.s, "MICROPHONE_LOCK_DEADLINE", 0.1), \
+                        unittest.mock.patch.object(self.s.os, "kill") as kill, \
+                        self.assertLogs("speech_service", "INFO"):
+                    self.service._pause_begin(["zoom.us"])
+                kill.assert_not_called()
+                self.assertNotIn("pause", self.service.device_lock.holders)
+                self.service._pause_end("free")
+                holder.kill()
+                holder.wait()
+
+    def test_fade_in_the_callback(self):
+        class Base:
+            def __init__(self, sample_rate=24000):
+                pass
+
+            def callback(self, outdata, frames, time_info, status):
+                outdata.fill(1.0)
+
+        player = self.s.with_volume(Base)()
+        block = self.np.zeros((8, 1), self.np.float32)
+        player.factor = 0.25
+        player.fade = 0.0
+        player.callback(block, 8, None, None)
+        self.assertAlmostEqual(float(block[0, 0]), 1.0)
+        self.assertAlmostEqual(float(block[-1, 0]), 0.0)
+        player.callback(block, 8, None, None)
+        self.assertTrue(self.np.all(block == 0.0))
+        player.fade = 1.0
+        player.callback(block, 8, None, None)
+        self.assertAlmostEqual(float(block[-1, 0]), 0.25)
 
 
 @unittest.skipUnless(MLX_AUDIO, "mlx-audio missing (only in the .venv on the Mac)")
@@ -1122,12 +1728,42 @@ class PriorityWithRealPlayer(unittest.TestCase):
             rest = list(service.jobs.queue)[1]
         return len(player.audio_buffer), [e[:2] for e in rest.plan]
 
+    def _pause(self, played: int) -> tuple:
+        """Like _case, but the pause while the microphone is busy: it takes the started
+        sentence back too, recognized by the slice (base) of its audio in the buffer."""
+        import numpy as np
+        import speech_service
+        from mlx_audio.tts.audio_player import AudioPlayer
+
+        class NoDevice(AudioPlayer):
+            def start_stream(self):
+                self.playing = True
+
+            def stop_stream(self, *, abort=False):
+                self.playing = False
+
+        service = speech_service.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+        player = service.player = NoDevice(sample_rate=speech_service.qwen.SAMPLE_RATE)
+        service._enqueued = []
+        for sentence in ("one", "two", "three"):
+            sound = np.ones(1000, np.float32)
+            player.queue_audio(sound)
+            service._enqueued.append([sound, sentence, False, False, False])
+        player.callback(np.zeros((played, 1), np.float32), played, None, None)
+        with service._player_lock:
+            service._buffer_take_back()
+        return len(player.audio_buffer), [e[1] for e in service._enqueued if e[4]]
+
     def test_started_sentence_stays_an_untouched_one_goes_back(self):
         # One test, not two: without mlx-audio (CI) it skips itself, and lint.yml counts that
         with self.subTest("started"):
             self.assertEqual(self._case(300), (1, [("two", False), ("three", True)]))
         with self.subTest("played entirely, the next one untouched"):
             self.assertEqual(self._case(1000), (0, [("two", False), ("three", True)]))
+        with self.subTest("Pause: the started sentence comes back along"):
+            self.assertEqual(self._pause(300), (0, ["one", "two", "three"]))
+        with self.subTest("Pause: one played entirely does not"):
+            self.assertEqual(self._pause(1000), (0, ["two", "three"]))
 
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
@@ -1209,6 +1845,159 @@ class ForeignHistory(unittest.TestCase):
         receive.assert_called_once()
         self.assertEqual([(e["project"], e["text"]) for e in self._entries()],
                          [("Notes", "Hello.")])
+
+
+@unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
+class ProjectMuted(ForeignHistory):
+    """Projects muted for a while: only a call with the mark SPEAK_PROJECT stays silent, before
+    the service starts; the service drops a queued job when taking it. Inherits environment and
+    history from ForeignHistory, not its tests."""
+
+    def setUp(self):
+        super().setUp()
+        self.file = self.tmp / ".cache" / "voicemill" / self.s.MUTED_PROJECTS
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        self.file.write_text(f"{int(time.time()) + 600}\tDta agent\n", encoding="utf-8")
+        patch = unittest.mock.patch.object(self.s, "LAST_PCM", self.file.with_name("last.pcm"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    # The inherited tests would otherwise run twice
+    test_job_of_another_device = None
+    test_only_over_ssh_with_source_and_not_from_own_hook = None
+    test_replay_from_the_history_no_new_entry = None
+    test_missing_hook_script_costs_only_the_entry = None
+    test_deliver_writes_before_the_audio = None
+
+    def _main(self, *argv: str, project: str | None = None):
+        environment = {self.s.PROJECT_VARIABLE: project} if project is not None else {}
+        with unittest.mock.patch.object(sys, "argv", ["speech_service.py", *argv]), \
+                unittest.mock.patch.dict(os.environ, environment), \
+                unittest.mock.patch.object(self.s, "service_start", return_value=True) as start, \
+                unittest.mock.patch.object(self.s, "receive", return_value=0) as receive:
+            return self.s.main(), start, receive
+
+    def test_key_as_in_the_hook_script(self):
+        hook = self.s._hook_module()
+        for name in ("dta-agent", "Dta agent", "DTA_Agent", "a--b", " x  y "):
+            self.assertEqual(self.s._project_key(name), hook.project_key(name))
+        self.assertEqual((hook.MUTED_PROJECTS, hook.PROJECT_VARIABLE, hook.MUTED_PROJECT_RC,
+                          hook.SILENT_PROJECT),
+                         (self.s.MUTED_PROJECTS, self.s.PROJECT_VARIABLE,
+                          self.s.MUTED_PROJECT_RC, self.s.SILENT_PROJECT))
+
+    def test_muted_project_over_ssh(self):
+        rc, start, receive = self._main("--deliver", "--source", "abc", "--announce", "From X.",
+                                        "Hello.", project="dta-agent")
+        self.assertEqual(rc, self.s.MUTED_PROJECT_RC)
+        start.assert_not_called()
+        receive.assert_not_called()
+        [entry] = self._entries()
+        self.assertEqual((entry["project"], entry["silent"], entry["text"]),
+                         ("dta-agent", "project", "Hello."))
+
+    def test_without_mark_or_other_project_normal(self):
+        for project in (None, "", "notes"):
+            rc, start, receive = self._main("--deliver", "--source", "abc", "Hello.",
+                                            project=project)
+            self.assertEqual(rc, 0, project)
+            start.assert_called_once()
+            request = receive.call_args.args[0]
+            self.assertEqual(request.get("project"), project or None, project)
+        # The history takes the name from the mark before the announcement
+        self.assertIn("notes", [e["project"] for e in self._entries()])
+
+    def test_dropped_in_the_queue(self):
+        # Unmuted at the call, then muted: the service drops the job without audio, the call
+        # reports it with MUTED_PROJECT_RC and notes its entry
+        deadline = int(time.time()) + 600
+
+        def dropped(request, output, counted):
+            self.file.write_text(f"{deadline}\tnotes\n", encoding="utf-8")
+            return 0
+
+        def with_sound(request, output, counted):
+            counted.append(4800)
+            return 0
+
+        for receiving, expected, silent in ((dropped, self.s.MUTED_PROJECT_RC, "project"),
+                                            (with_sound, 0, "")):
+            for p in self.dir.glob("*.json"):
+                p.unlink()
+            self.file.write_text("", encoding="utf-8")
+            argv = ["speech_service.py", "--deliver", "--source", "abc", "Hello."]
+            with unittest.mock.patch.object(sys, "argv", argv), \
+                    unittest.mock.patch.dict(os.environ, {self.s.PROJECT_VARIABLE: "notes"}), \
+                    unittest.mock.patch.object(self.s, "service_start", return_value=True), \
+                    unittest.mock.patch.object(self.s, "receive", side_effect=receiving):
+                self.assertEqual(self.s.main(), expected)
+            [entry] = self._entries()
+            self.assertEqual(entry["silent"], silent)
+
+    def test_expired_deadline_sounds(self):
+        self.file.write_text(f"{int(time.time()) - 1}\tDta agent\n", encoding="utf-8")
+        rc, start, _ = self._main("--deliver", "--source", "abc", "Hello.", project="dta-agent")
+        self.assertEqual(rc, 0)
+        start.assert_called_once()
+
+    def test_status_names_the_speaking_project(self):
+        service = self.s.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+        self.assertEqual(service._speaking_project(), "")
+        hook = self.s._hook_module()
+        for project, announce, expected in (("dta-agent", "", "Dta agent"),
+                                            ("", "From Notes.", "Notes"), ("", "", "")):
+            service.current = self.s.Job(text="Hello.", voice="narrator", tempo=1.0,
+                                         keep_breath=True, round=service.round, source="abc",
+                                         announce=announce, project=project)
+            service.speaking = True
+            self.assertEqual(service._speaking_project(), expected, (project, announce))
+            if project:
+                self.assertEqual(self.s._project_display(project), hook.project_display(project))
+        service.speaking = False
+        self.assertEqual(service._speaking_project(), "")
+
+    def test_service_drops_queued_job(self):
+        service = self.s.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+        job = self.s.Job(text="Hello.", voice="narrator", tempo=1.0, keep_breath=True,
+                         round=service.round, source="abc", project="Dta agent")
+        self.assertTrue(service._project_silent(job))
+        self.assertTrue(job.done.is_set())
+        self.assertTrue(job.result["aborted"])
+        without = self.s.Job(text="Hello.", voice="narrator", tempo=1.0, keep_breath=True,
+                             round=service.round, source="abc")
+        self.assertFalse(service._project_silent(without))
+
+    def test_service_starts_without_mark(self):
+        with unittest.mock.patch.dict(os.environ, {self.s.PROJECT_VARIABLE: "notes"}), \
+                unittest.mock.patch.object(self.s.subprocess, "Popen") as popen:
+            self.s._service_process(None)
+        self.assertNotIn(self.s.PROJECT_VARIABLE, popen.call_args.kwargs["env"])
+
+    def test_options_for_the_hook_script(self):
+        with unittest.mock.patch.object(sys, "argv", ["speech_service.py", "--projects"]), \
+                unittest.mock.patch("builtins.print") as output:
+            self.assertEqual(self.s.main(), 0)
+        entries = json.loads(output.call_args.args[0])
+        self.assertEqual([p["name"] for p in entries["projects"]], ["Dta agent"])
+        deadline = str(int(time.time()) + 900)
+        with unittest.mock.patch.object(sys, "argv", ["speech_service.py", "--project-mute",
+                                                      "notes", deadline]), \
+                unittest.mock.patch("builtins.print") as output:
+            self.assertEqual(self.s.main(), 0)
+        self.assertIn("notes muted until", output.call_args.args[0])
+        self.assertIn(f"{deadline}\tnotes", self.file.read_text(encoding="utf-8"))
+        with unittest.mock.patch.object(sys, "argv", ["speech_service.py", "--project-mute",
+                                                      "notes", "soon"]):
+            self.assertEqual(self.s.main(), 1)
+        with unittest.mock.patch.object(sys, "argv", ["speech_service.py", "--project-unmute",
+                                                      "notes"]), \
+                unittest.mock.patch("builtins.print"):
+            self.assertEqual(self.s.main(), 0)
+        self.assertNotIn("notes", self.file.read_text(encoding="utf-8"))
+        with unittest.mock.patch.object(sys, "argv", ["speech_service.py", "--projects-unmute"]), \
+                unittest.mock.patch("builtins.print"):
+            self.assertEqual(self.s.main(), 0)
+        self.assertFalse(self.file.exists())
 
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")

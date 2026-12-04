@@ -5,6 +5,84 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-04: Volume slider, microphone pause, projects muted for a while
+
+Ported from Stimmwerk v0.35.0 to v0.38.0.
+
+### Added
+
+- **Mute one project for a while, keep hearing the others.** `/speak mute project 30m` mutes
+  the project of the session, with all its sessions; `/speak unmute project` lifts it earlier.
+  A project is never muted without a deadline: without a duration `SPEAK_MUTE_DURATION` applies,
+  otherwise one hour. Only finished answers stay silent. Questions, approvals and aborts by an
+  error come through, so that a project waiting for you does not stand still unnoticed. The mute
+  applies from the next answer on, also to one that was waiting for the service when you
+  switched; what is playing plays to the end.
+- **`claude_speak.py projects [--json]`, `project-mute NAME DURATION` and `project-unmute NAME |
+  --all`** for the menu and the terminal. The list lies as `~/.cache/voicemill/muted-projects`
+  on the device that computes; a device with `SPEAK_REMOTE` reads and switches it there through
+  `speak.sh --projects`, `--project-mute`, `--project-unmute` and `--projects-unmute`. `check`
+  names muted projects and reports a list it cannot read.
+- **Mac app: menu "Projects"** with the projects of the last 24 hours, newest first. A click
+  mutes a project for the duration chosen at the top of the menu, a second click unmutes it; a
+  check mark means muted. On the right it shows until when it is muted, that it is speaking, or
+  when it last spoke. The title counts the muted projects, "Unmute all" lifts them all.
+- **Mac app: the status line names the project** that is speaking, and the history marks an
+  answer of a muted project as "project muted".
+- **Pause while the microphone is busy** (macOS 14.2 and later only, off by default). If another
+  program uses the microphone, say for a call, a meeting or dictation, the speech service fades
+  out within about a second, also while the answer is still being computed. Three seconds after
+  the end it continues with the sentence it had started, from its beginning. If an answer comes
+  while the microphone is already busy, no sentence sounds. During the pause the service holds
+  the lock of the player: answers of other computers that are to play here wait, and one that is
+  playing is stopped; its text is in the history. Answers that wait longer than 5 minutes
+  expire, questions after 30 minutes.
+- **`claude_speak.py microphone [on|off] [--json]`** switches the pause on this device through
+  the file `~/.cache/voicemill/microphone`; where the query does not work, `on` refuses with
+  exit 1. `SPEAK_MICROPHONE_IGNORE` in the settings file excludes programs that hold the
+  microphone permanently; `com.rogueamoeba.arkaudiod` never counts. With the switch on, `check`
+  reports a line "Microphone".
+- **`tools/microphone.py`** asks Core Audio in two stages: whether a device with input is
+  running, and only then which programs are recording. With `--json` for troubleshooting,
+  standard library only, Python 3.9 and later.
+- **Mac app: entry "Pause for microphone"** with a check mark below "Mute for". During the pause
+  the status line reads, say, "Paused, microphone in use by zoom.us".
+- **Mac app: volume slider** at the top of the menu, between a quiet and a loud speaker. It sets
+  only the voice of voicemill, not the Mac, from 0 to 100 % and only for this device. A running
+  answer gets quieter at once while you drag, even when it is already fully computed in the
+  buffer. The curve is quadratic; in the middle the voice is about 12 dB quieter. If the hooks
+  point to a clone that does not know the command yet, the app says so and resets the slider.
+- **`claude_speak.py volume [PERCENT] [--json]`** reads or sets the volume of this device in
+  `~/.cache/voicemill/volume`; 100 deletes the file. It is applied when playing: in the speech
+  service that plays itself, and in the player under the lock, also for answers of other
+  computers whose hook script knows the command. The recording for "Replay", delivered sound and
+  audio files stay unchanged. Without `python3` on the device and on Windows it has no effect.
+  `check` reports a volume below 100 % as a notice, at 0 % with "so silent".
+
+### Changed
+
+- **The stop hook marks finished answers** with `SPEAK_PROJECT`, over ssh as `env` in front of
+  `speak.sh`. Only an answer marked this way may stay silent in a muted project; an older version
+  on the computer that computes ignores the variable. The speech service does not accept such an
+  answer in a muted project and ends with exit 76 before it starts, and drops it if the project
+  is muted while it waits. The status of the service names the project of the running job
+  (field `project`).
+- **Project names in announcement and menu** treat separators alike: `dta-agent` and `Dta agent`
+  are the same project.
+- **A device with an older hook** does not send the mark; its answers sound despite a muted
+  project. There the hook reads `/speak mute project 30m` as `mute` for all devices, without a
+  deadline.
+- **A Mac that only plays** (device choice) shows something in the menu "Projects" only once its
+  settings file sets `SPEAK_REMOTE` and `SPEAK_REMOTE_REPO` to the computer that computes. Then
+  "Mute" works on that computer from there as well.
+- **Folders with the same name** count as one project; a worktree with a folder name of its own,
+  or a session that starts in a subfolder, is a project of its own.
+
+### Fixed
+
+- **A stop without a source reported a paused answer as done.** Whoever waited with `--wait` for
+  an answer that was paused for a question got `"aborted": false` after a stop of all jobs.
+
 ## [0.8.0] - 2026-12-02: Mute with a deadline, questions first
 
 Ported from Stimmwerk v0.30.0 to v0.35.0.
@@ -455,6 +533,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.9.0]: https://github.com/fidpa/voicemill/releases/tag/v0.9.0
 [0.8.0]: https://github.com/fidpa/voicemill/releases/tag/v0.8.0
 [0.7.0]: https://github.com/fidpa/voicemill/releases/tag/v0.7.0
 [0.6.0]: https://github.com/fidpa/voicemill/releases/tag/v0.6.0

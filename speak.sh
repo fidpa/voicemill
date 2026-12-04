@@ -60,6 +60,9 @@ if [[ ! -x "${PY}" || "${WINDOWS}" == 1 ]]; then
         if [[ "${WINDOWS}" == 1 ]] && command -v py >/dev/null 2>&1; then
             exec py -3 "${DIR}/integrations/claude-code/claude_speak.py" file "$@"
         fi
+        # Intended: exec ends the loop at the first --file. shellcheck 0.12 takes the rest of
+        # the loop for reachable (SC2093), older versions such as the one in the CI do not
+        # shellcheck disable=SC2093
         exec python3 "${DIR}/integrations/claude-code/claude_speak.py" file "$@"
     done
     if [[ ! -x "${PY}" ]]; then

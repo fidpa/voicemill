@@ -35,11 +35,19 @@ enum Identity {
     /// ("30m"), as /speak mute 30m understands it (MUTE_MINUTES, MUTE_DURATION_LIMITS)
     static let muteMinutes = [5, 15, 30, 60, 120, 360]
     static let muteUnit = "m"
+    /// Note in the history when an answer stayed silent because its project is muted
+    /// (SILENT_PROJECT in the hook script)
+    static let silentProject = "project"
 
     /// SF Symbols of the menu entries, all present since macOS 13 (minimum macOS is 15)
     static let symbolStatus = "waveform"
+    /// Left and right of the volume slider, as in the Sound menu of macOS
+    static let symbolQuiet = "speaker.fill"
+    static let symbolLoud = "speaker.wave.3.fill"
     static let symbolMute = "speaker.slash"
     static let symbolMuteFor = "timer"
+    static let symbolProjects = "folder.badge.minus"
+    static let symbolMicrophone = "mic.slash"
     static let symbolStop = "stop"
     static let symbolReplay = "arrow.counterclockwise"
     static let symbolHistory = "clock.arrow.circlepath"
@@ -65,6 +73,11 @@ enum Identity {
     /// Directory of the mute switch (player_lock in claude_speak.py)
     static let muteDir = home.appendingPathComponent(".cache/voicemill")
     static let muteFile = "mute"
+    /// Volume of this device in percent, in the same directory (VOLUME in claude_speak.py)
+    static let volumeFile = "volume"
+    /// Switch of the pause while the microphone is busy, in the same directory (MICROPHONE in
+    /// claude_speak.py and speech_service.py)
+    static let microphoneFile = "microphone"
     static let log = home.appendingPathComponent("Library/Logs/voicemill/speech_service.log")
     static let claudeDir = home.appendingPathComponent(".claude")
     /// Where the command claude usually lies
@@ -86,4 +99,10 @@ enum Identity {
 
     /// UserDefaults: setup offered once
     static let setupShown = "setupShown"
+    /// UserDefaults: duration in minutes for which a click in the menu "Projects" mutes; without
+    /// a choice projectDurationDefault (as PROJECT_MUTE_DEFAULT in the hook script)
+    static let projectDuration = "projectDuration"
+    static let projectDurationDefault = 60
+    /// Right edge of the column in the menu "Projects" (until when muted, when last spoken)
+    static let projectColumn: CGFloat = 230
 }

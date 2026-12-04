@@ -1,6 +1,6 @@
 ---
 description: "Conversation mode on or off: Claude adds a spoken version to every answer, which the stop hook reads aloud via the speech service (Qwen3-TTS), or with file as an embedded audio file."
-argument-hint: "[off | file | mute [DURATION] | unmute]"
+argument-hint: "[off | file | mute [project] [DURATION] | unmute [project]]"
 disable-model-invocation: true
 ---
 
@@ -54,8 +54,9 @@ Conversation mode is on, the spoken version comes as a file.
 
 ## With `mute` or `unmute`
 
-The prompt hook flips the mute switch for all sessions before this instruction arrives. If it
-arrives anyway, the hook did not catch the input. Do not change the mode of this session and
+The prompt hook flips the mute switch for all sessions, and with `project` the one for the
+project of this session, before this instruction arrives.
+If it arrives anyway, the hook did not catch the input. Do not change the mode of this session and
 only answer: "The prompt hook flips the mute switch. It did not catch this input, `check` in
 the terminal shows what is missing."
 

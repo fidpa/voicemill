@@ -58,12 +58,15 @@ of the setup calls a command of the core and reads its JSON:
 | Menu "Tempo" | `claude_speak.py set SPEAK_TEMPO=… --json` |
 | Menu "Mute", "Stop", "Replay" | `claude_speak.py key-mute`, `key-stop`, `replay` |
 | Menu "Mute for" | `claude_speak.py key-mute 5m` to `key-mute 360m` |
+| Menu "Projects" | `claude_speak.py projects --json`; a click on a project `project-mute NAME 60m` (duration from the head of the menu, 5m to 360m) or `project-unmute NAME`, "Unmute all" `project-unmute --all`; the project in the status line from the status of the service (field `project`) |
+| Slider "Volume" | `claude_speak.py volume 0` to `volume 100`, each with `--json` |
+| Menu "Pause for microphone" | `claude_speak.py microphone on --json`, `microphone off --json` |
 | Menu "History" | `claude_speak.py history --json --count 25`, a click `replay --id …`, "Delete history …" `history --delete --json` |
 | Menu "Check"; at start the choice of the core, voice and tempo | `claude_speak.py check --json` |
 
 **Which core speaks:** if the hooks point to a clone (`hooks_core` from `check --json`), the app
-calls that one for sample, mute, stop, replay, history, voice and tempo, otherwise the core in
-the bundle.
+calls that one for sample, mute, stop, replay, history, voice, tempo, volume and the pause for
+the microphone, otherwise the core in the bundle.
 Set up and remove always concern the entries of the app. It starts the core with a `PATH` without
 Homebrew (`/usr/bin:/bin:/usr/sbin:/sbin`) and only the variables it needs.
 
@@ -101,6 +104,26 @@ does not know the deadline and stays muted afterwards until a newer computer pla
 "Mute" unmutes it again. If the hooks point to a clone that does not know the duration yet, the
 app reports that instead of quietly doing nothing. Which devices ssh did not reach the menu
 does not show; that is in `playback.log`.
+
+**Volume:** the slider at the top of the menu turns down only the voice of voicemill, not the
+volume of the Mac. Through `volume` it writes a number from 0 to 100 to
+`~/.cache/voicemill/volume`; 100 deletes the file. The service applies it while playing and reads
+it anew as long as it speaks, so a running answer also gets quieter within about 0.3 s. While
+dragging, at most one call runs, the last value waits. The slider works quadratically on the
+amplitude: the middle is about 12 dB quieter. It applies only to this Mac, also to answers of
+other computers that play here under the lock, as long as their hook script knows it already.
+Not affected are audio files (`--file`) and the boost `SPEAK_LOUDER`, which the slider only
+lowers. If the hooks point to a clone without the command, the app reports that and resets the
+slider.
+
+**Pause for microphone:** the entry below "Mute for" switches the file
+`~/.cache/voicemill/microphone` through `microphone on` or `off`; the app reads the check mark
+from it when the menu opens. The default is off. As long as the file lies there, the service on
+this Mac pauses when another program uses the microphone (a call, a meeting, dictation), and
+afterwards speaks on, starting the interrupted sentence from the beginning. The status line then
+reads, say, "Paused, microphone in use by zoom.us". How the pause works and where it does not
+apply is in the [README of the conversation mode](../integrations/claude-code/README.md#pause-while-the-microphone-is-busy).
+If the hooks point to a clone without the command, the app reports that.
 
 From the DMG or a translocation folder of macOS (App Translocation) the app sets up nothing: the
 path disappears after ejecting, and the hooks would then end quietly. `register` rejects such

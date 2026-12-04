@@ -26,9 +26,17 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private var coreState = ""
 
     private let statusLine = NSMenuItem(title: Texts.serviceOff, action: nil, keyEquivalent: "")
+    private let volumeSlider = NSSlider(value: 100, minValue: 0, maxValue: 100,
+                                        target: nil, action: nil)
+    /// At most one call of volume runs; what comes in the meantime while dragging waits as the
+    /// last value. So the core writes the values in the order of the slider
+    private var volumeRunning = false
+    private var volumePending: Int?
     private lazy var muteEntry = entry(Texts.mute, #selector(muteToggle), Identity.symbolMute)
     /// Fixed list, built once: menuWillOpen never changes it
     private let muteForMenu = NSMenu()
+    private lazy var microphoneEntry = entry(Texts.microphone, #selector(microphoneToggle),
+                                             Identity.symbolMicrophone)
     private let voicesMenu = NSMenu()
     private let tempoMenu = NSMenu()
     /// Entries whose title shows the value that applies ("Voice: coworker")
@@ -47,6 +55,16 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// Reason why the history was not readable; nil if the last reading worked
     private var historyError: String?
     private var historyReading = false
+    /// Projects muted for a while (projects --json): list read last, as with the history; the
+    /// submenu rebuilds only on a change
+    private let projectsMenu = NSMenu()
+    private let projectsEntry = NSMenuItem(title: Texts.projects, action: nil, keyEquivalent: "")
+    private var projects: [[String: Any]]?
+    private var projectsMore = 0
+    private var projectsError: String?
+    private var projectsReading = false
+    /// Project of the answer that is playing, from the status of the service; empty if none
+    private var speakingProject = ""
     private lazy var loginEntry = entry(Texts.startAtLogin, #selector(loginToggle),
                                         Identity.symbolLogin)
 
@@ -98,6 +116,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         MenuBar.symbol(statusLine, Identity.symbolStatus)
         menu.addItem(statusLine)
         menu.addItem(.separator())
+        menu.addItem(volumeEntry())
         menu.addItem(muteEntry)
         // An entry with a submenu is not a reliable switch, therefore next to "Mute"
         for minutes in Identity.muteMinutes {
@@ -107,6 +126,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
         menu.addItem(submenu(NSMenuItem(title: Texts.muteFor, action: nil, keyEquivalent: ""),
                              muteForMenu, Identity.symbolMuteFor))
+        menu.addItem(submenu(projectsEntry, projectsMenu, Identity.symbolProjects))
+        projectsFill()
+        menu.addItem(microphoneEntry)
         menu.addItem(entry(Texts.stop, #selector(stop), Identity.symbolStop))
         menu.addItem(entry(Texts.replay, #selector(replay), Identity.symbolReplay))
         menu.addItem(submenu(NSMenuItem(title: Texts.history, action: nil, keyEquivalent: ""),
@@ -135,6 +157,36 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return menu
     }
 
+    /// Entry with its own view as in the Sound menu of macOS: speaker quiet, slider, speaker
+    /// loud. The symbols are decoration, VoiceOver reads only the slider
+    private func volumeEntry() -> NSMenuItem {
+        volumeSlider.target = self
+        volumeSlider.action = #selector(volumeChosen(_:))
+        volumeSlider.isContinuous = true
+        volumeSlider.setAccessibilityLabel(Texts.volume)
+        volumeSlider.toolTip = Texts.volume
+        volumeSlider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        volumeSlider.widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
+        func image(_ name: String) -> NSImageView {
+            let view = NSImageView()
+            view.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+            view.contentTintColor = .secondaryLabelColor
+            view.setAccessibilityElement(false)
+            view.setContentHuggingPriority(.required, for: .horizontal)
+            return view
+        }
+        let row = NSStackView(views: [image(Identity.symbolQuiet), volumeSlider,
+                                      image(Identity.symbolLoud)])
+        row.orientation = .horizontal
+        row.spacing = 6
+        row.edgeInsets = NSEdgeInsets(top: 2, left: 14, bottom: 2, right: 14)
+        row.frame = NSRect(x: 0, y: 0, width: 240, height: 26)
+        row.autoresizingMask = [.width]
+        let e = NSMenuItem()
+        e.view = row
+        return e
+    }
+
     private func symbolSet() {
         item.button?.image = Symbol.organPipes(state.phase, mute: state.mute)
     }
@@ -144,8 +196,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === item.menu else { return }
         state.read()
+        if !volumeRunning {
+            volumeSlider.integerValue = ServiceState.volumeRead()
+        }
         muteEntry.state = state.mute ? .on : .off
         muteEntry.title = state.muteUntil.map(Texts.muteUntil) ?? Texts.mute
+        microphoneEntry.state = ServiceState.microphoneOn() ? .on : .off
         loginEntry.state = SMAppService.mainApp.status == .enabled ? .on : .off
         let option = NSEvent.modifierFlags.contains(.option)
         quitServiceEntry.isHidden = !option
@@ -158,6 +214,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
             voicesMenu.addItem(e)
         }
         tempoMenuFill()
+        // First rebuild with the last state, so that "4 min. ago" is right, then read anew
+        projectsFill()
+        projectsRead()
         historyRead()
         ServiceState.status { [weak self] status in self?.statusLineSet(status) }
     }
@@ -194,10 +253,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Project bold, "not played" italic, otherwise the font of the menu. No color: gray
-    /// would be hard to read on the highlight under the mouse pointer
+    /// Project bold, "not played" or "project muted" italic, otherwise the font of the menu.
+    /// No color: gray would be hard to read on the highlight under the mouse pointer
     private static func historyTitle(when: String, project: String, preview: String,
-                                     silent: Bool) -> NSAttributedString {
+                                     note: String) -> NSAttributedString {
         let font = NSFont.menuFont(ofSize: 0)
         let bold = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
         let italic = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
@@ -211,7 +270,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             part(project, bold)
         }
         part(Texts.historyGap, font)
-        if silent { part("\(Texts.notPlayed) ", italic) }
+        if !note.isEmpty { part("\(note) ", italic) }
         part(preview, font)
         return title
     }
@@ -232,12 +291,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
             for e in history {
                 let when = e["when"] as? String ?? "", project = e["project"] as? String ?? ""
                 let preview = e["preview"] as? String ?? ""
-                let silent = !(e["silent"] as? String ?? "").isEmpty
+                let silent = e["silent"] as? String ?? ""
+                let note = silent.isEmpty ? ""
+                    : (silent == Identity.silentProject ? Texts.projectMuted : Texts.notPlayed)
                 let item = entry(Texts.historyEntry(when: when, project: project,
-                                                    preview: preview, silent: silent),
+                                                    preview: preview, note: note),
                                  #selector(historyPlay(_:)))
                 item.attributedTitle = MenuBar.historyTitle(when: when, project: project,
-                                                            preview: preview, silent: silent)
+                                                            preview: preview, note: note)
                 item.representedObject = e["id"] as? String
                 item.toolTip = e["text"] as? String
                 historyMenu.addItem(item)
@@ -248,6 +309,155 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
         historyMenu.addItem(.separator())
         historyMenu.addItem(entry(Texts.historyDelete, #selector(historyDelete)))
+    }
+
+    // MARK: Projects muted for a while
+
+    /// Reads the projects in the background, as historyRead. If the field projects is missing,
+    /// the list is not readable; a core without the command ends silently with 0 and without JSON
+    private func projectsRead() {
+        guard !projectsReading else { return }
+        projectsReading = true
+        hook(["projects", "--json"]) { run in
+            self.projectsReading = false
+            let json = run.json
+            let new = json["projects"] as? [[String: Any]]
+            let error: String? = new == nil
+                ? (json.isEmpty && run.rc == 0 ? Texts.projectsCoreTooOld
+                   : (json["error"] as? String ?? run.message)) : nil
+            let more = json["more"] as? Int ?? 0
+            let changed = error != self.projectsError || more != self.projectsMore
+                || MenuBar.projectsKey(new) != MenuBar.projectsKey(self.projects)
+            guard changed else { return }
+            self.projects = new ?? self.projects
+            self.projectsError = error
+            self.projectsMore = more
+            self.projectsFill()
+        }
+    }
+
+    private static func projectsKey(_ entries: [[String: Any]]?) -> [String]? {
+        entries?.map { e in
+            [e["name"], e["muted_until"], e["last"]].map { "\($0 ?? "")" }.joined(separator: "|")
+        }
+    }
+
+    /// Deadline of a project from the JSON; nil if it sounds
+    private static func mutedUntil(_ e: [String: Any]) -> Date? {
+        (e["muted_until"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+    }
+
+    /// Time of the latest answer of a project from the JSON; nil without
+    private static func last(_ e: [String: Any]) -> Date? {
+        (e["last"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+    }
+
+    /// Duration for which a click on a project mutes (head of the menu)
+    private var projectDuration: Int {
+        let chosen = UserDefaults.standard.integer(forKey: Identity.projectDuration)
+        return Identity.muteMinutes.contains(chosen) ? chosen : Identity.projectDurationDefault
+    }
+
+    /// Name on the left, on the right in the same line until when muted or when last spoken,
+    /// through a right-aligned tab stop. No color, as in the history
+    private static func projectTitle(_ name: String, _ column: String) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.tabStops = [NSTextTab(textAlignment: .right, location: Identity.projectColumn)]
+        let font = NSFont.menuFont(ofSize: 0)
+        let title = NSMutableAttributedString(string: name, attributes: [
+            .font: font, .paragraphStyle: paragraph])
+        if !column.isEmpty {
+            title.append(NSAttributedString(string: "\t\(column)", attributes: [
+                .font: NSFont.menuFont(ofSize: font.pointSize - 1), .paragraphStyle: paragraph]))
+        }
+        return title
+    }
+
+    /// Head with the duration, below it one entry per project: a click mutes it for this
+    /// duration or unmutes it again. A check mark means muted. Never empty: an empty submenu
+    /// closes at once
+    private func projectsFill() {
+        projectsMenu.removeAllItems()
+        func gray(_ title: String, _ tip: String? = nil) {
+            let e = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            e.toolTip = tip
+            projectsMenu.addItem(e)
+        }
+        let entries = projects ?? []
+        let muted = entries.filter { MenuBar.mutedUntil($0) != nil }.count
+        projectsEntry.title = Texts.projectsTitle(muted: muted)
+        let duration = projectDuration
+        gray(Texts.projectsNotice)
+        let durationMenu = NSMenu()
+        for minutes in Identity.muteMinutes {
+            let e = entry(Texts.muteDuration(minutes), #selector(projectDurationChosen(_:)))
+            e.representedObject = minutes
+            e.state = minutes == duration ? .on : .off
+            durationMenu.addItem(e)
+        }
+        let durationEntry = NSMenuItem(title: Texts.projectsDuration(duration), action: nil,
+                                       keyEquivalent: "")
+        durationEntry.submenu = durationMenu
+        projectsMenu.addItem(durationEntry)
+        projectsMenu.addItem(.separator())
+        if let projectsError { gray(Texts.projectsUnreadable, projectsError) }
+        if projects == nil && projectsError == nil { gray(Texts.historyLoading) }
+        if projects != nil && entries.isEmpty && projectsError == nil { gray(Texts.projectsEmpty) }
+        let now = Date()
+        for e in entries {
+            guard let name = e["name"] as? String, !name.isEmpty else { continue }
+            let until = MenuBar.mutedUntil(e)
+            let column: String
+            if let until {
+                column = Texts.projectUntil(until)
+            } else if !speakingProject.isEmpty
+                        && name.caseInsensitiveCompare(speakingProject) == .orderedSame {
+                column = Texts.projectSpeaking
+            } else {
+                column = MenuBar.last(e).map {
+                    Texts.projectLast(ago: now.timeIntervalSince($0)) } ?? ""
+            }
+            let item = entry(name, #selector(projectToggle(_:)))
+            item.attributedTitle = MenuBar.projectTitle(name, column)
+            item.state = until == nil ? .off : .on
+            item.representedObject = ["name": name, "mute": until != nil] as [String: Any]
+            item.toolTip = until == nil ? Texts.projectTipMute(duration) : Texts.projectTipUnmute
+            projectsMenu.addItem(item)
+        }
+        if projectsMore > 0 { gray(Texts.projectsMore(projectsMore)) }
+        if muted > 0 {
+            projectsMenu.addItem(.separator())
+            projectsMenu.addItem(entry(Texts.allUnmuted, #selector(allProjectsUnmute)))
+        }
+    }
+
+    @objc private func projectDurationChosen(_ sender: NSMenuItem) {
+        guard let minutes = sender.representedObject as? Int else { return }
+        UserDefaults.standard.set(minutes, forKey: Identity.projectDuration)
+        projectsFill()
+    }
+
+    /// Muted for the chosen duration or unmuted again, depending on the check mark
+    @objc private func projectToggle(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? [String: Any],
+              let name = choice["name"] as? String else { return }
+        let arguments = choice["mute"] as? Bool == true ? ["project-unmute", name]
+            : ["project-mute", name, "\(projectDuration)\(Identity.muteUnit)"]
+        hook(arguments) { run in self.projectSwitched(run) }
+    }
+
+    @objc private func allProjectsUnmute() {
+        hook(["project-unmute", "--all"]) { run in self.projectSwitched(run) }
+    }
+
+    /// A new core always says a sentence; a core without the commands ends silently with 0
+    private func projectSwitched(_ run: Run) {
+        if run.rc != 0 {
+            report(Texts.errorTitle, run.message)
+        } else if run.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            report(Texts.errorTitle, Texts.projectsCoreTooOld)
+        }
+        projectsRead()
     }
 
     @objc private func historyPlay(_ sender: NSMenuItem) {
@@ -329,17 +539,30 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     private func statusLineSet(_ status: [String: Any]?) {
+        // An older core reports no project; then it stays at "Service is speaking"
+        let project = status?["ok"] as? Bool == true ? status?["project"] as? String ?? "" : ""
+        if project != speakingProject {
+            speakingProject = project
+            projectsFill()
+        }
         guard let status, status["ok"] as? Bool == true else {
             statusLine.title = Texts.serviceOff
             statusLine.toolTip = nil
             return
         }
-        let phase: String
+        var phase: String
         switch (status["state"] as? String, status["speaking"] as? Bool) {
-        case ("ready", true): phase = Texts.serviceSpeaking
+        case ("ready", true):
+            phase = project.isEmpty ? Texts.serviceSpeaking : Texts.serviceSpeakingProject(project)
         case ("ready", _): phase = Texts.serviceReady
         case ("loading", _): phase = Texts.serviceLoading
         default: phase = Texts.serviceError
+        }
+        // In the pause while the microphone is busy the service names the programs; an older
+        // core does not know the field
+        if let microphone = status["microphone"] as? [String: Any],
+           let busy = microphone["busy"] as? [String], !busy.isEmpty {
+            phase = Texts.servicePaused(busy)
         }
         let version = status["version"] as? String ?? ""
         let fromApp = (status["core"] as? String ?? "").contains(".app/Contents/Resources/")
@@ -431,6 +654,45 @@ final class MenuBar: NSObject, NSMenuDelegate {
             }
         }
     }
+
+    /// Pause while the microphone is busy on or off; menuWillOpen reads the check mark from the
+    /// file. A core without the command ends silently with 0 and without JSON, as with the volume
+    @objc private func microphoneToggle() {
+        hook(["microphone", ServiceState.microphoneOn() ? "off" : "on", "--json"]) { run in
+            if run.json["microphone"] is Bool { return }
+            self.report(Texts.errorTitle,
+                        run.rc != 0 ? run.message : Texts.microphoneCoreTooOld)
+        }
+    }
+
+    @objc private func volumeChosen(_ sender: NSSlider) {
+        volumeWrite(sender.integerValue)
+    }
+
+    /// Writes the volume through the core; the service takes it over while playing within about
+    /// 0.3 s. A core without the command ends silently with 0 and without JSON (argparse in main
+    /// of the hook script); then the app reports that and sets the slider to the value read
+    private func volumeWrite(_ value: Int) {
+        guard !volumeRunning else {
+            volumePending = value
+            return
+        }
+        volumeRunning = true
+        hook(["volume", String(value), "--json"]) { run in
+            self.volumeRunning = false
+            if let pending = self.volumePending {
+                self.volumePending = nil
+                return self.volumeWrite(pending)
+            }
+            if run.json["volume"] is Int { return }
+            self.volumeSlider.integerValue = ServiceState.volumeRead()
+            // The menu stays open at the slider; the notice comes only once it is closed
+            self.item.menu?.cancelTracking()
+            let text = run.rc != 0 ? run.message : Texts.volumeCoreTooOld
+            DispatchQueue.main.async { self.report(Texts.errorTitle, text) }
+        }
+    }
+
     @objc private func stop() { hook(["key-stop"]) }
     @objc private func replay() { hook(["replay"]) }
 

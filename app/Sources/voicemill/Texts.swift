@@ -12,6 +12,15 @@ enum Texts {
     static let serviceLoading = "Service is loading the model"
     static let serviceReady = "Service ready"
     static let serviceSpeaking = "Service is speaking"
+    /// Status line with the project of the answer that is playing: "Service is speaking: Notes"
+    static func serviceSpeakingProject(_ project: String) -> String {
+        "\(serviceSpeaking): \(project)"
+    }
+    /// Status line in the pause while the microphone is busy: "Paused, microphone in use by zoom.us"
+    static func servicePaused(_ programs: [String]) -> String {
+        programs.isEmpty ? "Paused, microphone in use"
+            : "Paused, microphone in use by \(programs.joined(separator: ", "))"
+    }
     static let serviceError = "Service reports an error"
     static let fromTheApp = "from the app"
     static let fromTheClone = "from the clone"
@@ -34,6 +43,35 @@ enum Texts {
         if minutes % 60 != 0 { return "\(minutes) minutes" }
         return minutes == 60 ? "1 hour" : "\(minutes / 60) hours"
     }
+    /// Projects muted for a while: "Projects", with muted ones "Projects (1 muted)"
+    static let projects = "Projects"
+    static func projectsTitle(muted: Int) -> String {
+        muted == 0 ? projects : "\(projects) (\(muted) muted)"
+    }
+    /// Head of the menu "Projects": what a click does, and the choice of the duration
+    static let projectsNotice = "A click mutes for"
+    static func projectsDuration(_ minutes: Int) -> String { "Duration: \(muteDuration(minutes))" }
+    /// Right column per project: "until 15:40" (muted), "speaking", "4 min. ago" (unmuted)
+    static func projectUntil(_ until: Date) -> String {
+        String(muteUntil(until).dropFirst(mute.count + 1))
+    }
+    static let projectSpeaking = "speaking"
+    static func projectLast(ago seconds: TimeInterval) -> String {
+        if seconds < 60 { return "just now" }
+        if seconds < 3600 { return "\(Int(seconds / 60)) min. ago" }
+        return "\(Int(seconds / 3600)) hr. ago"
+    }
+    /// Tooltip per project: what a click on it does
+    static func projectTipMute(_ minutes: Int) -> String {
+        "A click mutes for \(muteDuration(minutes)); questions still come through"
+    }
+    static let projectTipUnmute = "A click unmutes again"
+    static let allUnmuted = "Unmute all"
+    static let projectsEmpty = "No answers in the last 24 hours"
+    static let projectsUnreadable = "Projects not readable"
+    static func projectsMore(_ n: Int) -> String { "and \(n) more" }
+    static let projectsCoreTooOld = "The registered installation does not know muted projects "
+        + "yet. Update it or switch the conversation mode to the app."
     static let stop = "Stop"
     static let replay = "Replay"
     static let history = "History"
@@ -42,14 +80,16 @@ enum Texts {
     static let historyUnreadable = "History not readable"
     static let historyNoReply = "The registered installation does not know a history yet. "
         + "Update it or switch to the app in the conversation mode."
-    /// Entry in the menu History: time, project and beginning of the text; silent means the
-    /// answer did not sound (muted, no device in use). As plain text for VoiceOver, the menu
-    /// shows the same parts formatted (MenuBar.historyTitle)
+    /// Entry in the menu History: time, project and beginning of the text; note says why the
+    /// answer did not sound (notPlayed: muted, no device in use; projectMuted), empty when it
+    /// sounded. As plain text for VoiceOver, the menu shows the same parts formatted
+    /// (MenuBar.historyTitle)
     static let historyGap = "   "
     static let notPlayed = "(not played)"
+    static let projectMuted = "(project muted)"
     static func historyEntry(when: String, project: String, preview: String,
-                             silent: Bool) -> String {
-        [when, project, silent ? "\(notPlayed) \(preview)" : preview]
+                             note: String) -> String {
+        [when, project, note.isEmpty ? preview : "\(note) \(preview)"]
             .filter { !$0.isEmpty }.joined(separator: historyGap)
     }
     static func historyMore(_ n: Int) -> String {
@@ -108,6 +148,12 @@ enum Texts {
     }
     static let muteCoreTooOld = "The registered installation does not know a duration for Mute "
         + "yet. Update it or switch the conversation mode to the app."
+    static let volume = "Volume"
+    static let volumeCoreTooOld = "The registered installation does not know a volume yet. "
+        + "Update it or switch the conversation mode to the app."
+    static let microphone = "Pause for microphone"
+    static let microphoneCoreTooOld = "The registered installation does not know the pause while "
+        + "the microphone is busy yet. Update it or switch the conversation mode to the app."
     static let checkTitle = "Check of the conversation mode"
     static let checkAllPresent = "All present."
     static func checkProblems(_ n: Int) -> String { "\(n) problem(s) found." }

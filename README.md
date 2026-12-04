@@ -27,7 +27,7 @@ voicemill combines a natural voice that runs entirely on the Mac with a read-alo
 
 ## Features
 
-- **Voice mode for Claude Code:** With `/speak` Claude adds a spoken version to every answer, and two hooks pass it to the speech service. A stop word, a mute switch for all sessions, with a deadline if you like (`/speak mute 30m`), playback on the device you used last, computing on another device over ssh (Mac or Linux with an NVIDIA card, played back on Windows too; with a Vulkan card Windows also computes itself), and a file mode for phones come with it. Setup: [integrations/claude-code/](integrations/claude-code/README.md).
+- **Voice mode for Claude Code:** With `/speak` Claude adds a spoken version to every answer, and two hooks pass it to the speech service. A stop word, a mute switch for all sessions, with a deadline if you like (`/speak mute 30m`), single projects muted for a while (`/speak mute project 30m`), playback on the device you used last, computing on another device over ssh (Mac or Linux with an NVIDIA card, played back on Windows too; with a Vulkan card Windows also computes itself), and a file mode for phones come with it. Setup: [integrations/claude-code/](integrations/claude-code/README.md).
 - **Natural voice, locally:** Qwen3-TTS via MLX on the Mac's GPU (on Linux via CUDA, on Windows via llama.cpp with Vulkan).
 - **Read-aloud text for PDFs:** leaves out the table of contents, footnotes, page numbers, bibliography and web addresses, writes out abbreviations, dates and ordinals (`e.g.`, `cf. pp. 8-15`, `§ 2`, `2018-05-25`) and reads tables as sentences.
 - **Six voices in the repo:** `narrator` (audiobook narrator, default for audiobooks), `lecturer` (engaged lecturer), `devotional` (calm, reflective speaker for devotions and sermons), `marketing` (friendly conversational tone for short explainer and product videos, recommended with `-t 1.1`), `colleague` (matter-of-fact, even conversational tone, default of conversation mode) and `coworker` (the same with a female voice, selectable in conversation mode). All six are synthetic and belong to no real person. Your own voices come from a recording of 10 to 20 seconds.
@@ -85,7 +85,7 @@ Claude checks your Mac, sets everything up, asks about your texts and runs a lis
 
 ### Mac app for conversation mode
 
-If all you want is for Claude Code to read its answers aloud, you do not need the clone. The app for the menu bar brings its own Python, needs neither Homebrew nor ffmpeg, loads the models on the first start and registers the hooks in Claude Code after asking. The menu has Mute (also for a chosen duration), Stop, Replay, History, Voice, Tempo and Sample; the history renders earlier answers anew, also those that stayed silent. Audiobooks are still made by the clone.
+If all you want is for Claude Code to read its answers aloud, you do not need the clone. The app for the menu bar brings its own Python, needs neither Homebrew nor ffmpeg, loads the models on the first start and registers the hooks in Claude Code after asking. The menu has a slider for the volume of the voice (not of the Mac), Mute (also for a chosen duration), single projects muted for a while, a pause while another program uses the microphone, Stop, Replay, History, Voice, Tempo and Sample; the history renders earlier answers anew, also those that stayed silent. Audiobooks are still made by the clone.
 
 ```bash
 brew tap fidpa/voicemill

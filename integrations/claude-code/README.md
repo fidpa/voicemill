@@ -272,6 +272,7 @@ takes over the next start.
 | Audio file in the answer instead of sound, say on a phone | `/speak file`; back with `/speak` |
 | Abort the output | enter only a stop word: "Shh", "Shush", "Hush" or "Quiet", punctuation does not matter; Claude does not get it. Or `./speak.sh --stop` |
 | All sessions on all devices silent, say for a meeting | `/speak mute`, with a deadline `/speak mute 1h` or `/speak mute until 17:30`; back with `/speak unmute`. Claude gets neither, see below |
+| Stop hearing one project for a while, keep hearing the others | `/speak mute project 30m` for the project of this session, back with `/speak unmute project`; in the Mac app the menu "Projects". Questions, approvals and aborts come through, see below |
 | Ask further | just type: the running answer finishes speaking, the next one follows |
 | End the service | `./speak.sh --quit`; otherwise it ends 20 minutes after the last job (inputs without a spoken answer do not count; adjustable with `SPEECH_SERVICE_IDLE`) |
 
@@ -361,6 +362,38 @@ stay silent until a newer computer plays there and clears it away, or `/speak un
 it. Hooks before v0.8.0 read `/speak mute 30m` as `mute` without a deadline. `check` shows an
 expired file that still lies there as a notice.
 
+**A project muted for a while:** `/speak mute project 30m` mutes the project of this session,
+all sessions in it, on every device. The duration understands the same forms as above. Without
+a duration and with a duration the hook does not understand, `SPEAK_MUTE_DURATION` applies,
+otherwise one hour: a project is never muted without a deadline. `/speak unmute project` lifts
+it earlier. In the Mac app the menu "Projects" shows the projects that spoke in the last 24
+hours, newest first and with the name from the announcement. A click mutes a project for the
+duration chosen at the top of the menu (default one hour), a second one unmutes it; a check
+mark means muted. On the right it shows until when it is muted, "speaking" or when it last
+spoke. The title counts the muted ones, and the status line names the project that is speaking
+right now. In the terminal: `projects`, `project-mute NAME DURATION` and `project-unmute NAME`
+(or `--all`) of the hook script.
+
+- **What stays silent:** only finished answers. Questions, approvals and aborts by an error come
+  through, so that a project that waits for you does not stand still unnoticed. `replay` and the
+  history also play a muted answer; the history names it "project muted".
+- **From when:** from the next answer on, even if it was still waiting for the service when the
+  switch was set. What is playing right now plays to the end; "Stop" or a stop word ends it. The
+  same holds for an answer that is computed already and waits on the device that plays behind
+  the answer of another computer. If the service discards an answer that waited with it and
+  that it was to play itself, it stands in the history without the note "project muted".
+- **Where it applies:** The list lies as `~/.cache/voicemill/muted-projects` on the device that
+  computes. A device with `SPEAK_REMOTE` reads and switches it there, through `speak.sh`; a
+  device that only plays (device choice) needs `SPEAK_REMOTE` and `SPEAK_REMOTE_REPO` in its
+  settings file for that. With them `mute` from there also works on the computer that computes.
+- **Which project:** the directory name of the project, as in the announcement "From Notes.".
+  `dta-agent` and `Dta agent` are the same project. Directories of the same name fall together;
+  a worktree with its own directory name or a session that starts in a subdirectory is a
+  project of its own.
+- **Older versions:** A device with a hook before v0.9.0 does not send the mark of a finished
+  answer; its answers play despite a muted project. There the hook reads
+  `/speak mute project 30m` as `mute` for all devices, without a deadline.
+
 **Why "stop" is not a stop word:** With "stop" one often halts Claude itself, say in an
 interface that passes inputs on during a running answer. The word should then reach Claude and
 not be caught by the hook. Up to Stimmwerk v0.6.1 every new input aborted the output;
@@ -376,7 +409,7 @@ following is different:
 
 - **`$speak` instead of `/speak`.** Codex takes every input with `/` at the start as a command of
   its own and rejects `/speak` before a hook sees it. `$speak` with the same arguments (`off`,
-  `file`, `mute`, `unmute`) Codex passes on unchanged. The hook script recognizes both forms when
+  `file`, `mute`, `unmute`, also `mute project`) Codex passes on unchanged. The hook script recognizes both forms when
   they are the whole input.
 - **The SessionStart hook is required.** Codex does not know the command `speak.md`, the rules
   for the marker come only through the SessionStart hook. `$speak` therefore turns it on again
@@ -446,6 +479,7 @@ the full path, the hook would not find `~/bin/player`.
 | `SPEAK_DEVICES`, `SPEAK_IDLE` | empty, `1800` | device choice, see below |
 | `SPEECH_SERVICE_IDLE` | `1200` | seconds without a job after which the speech service ends, at least 60 |
 | `SPEAK_MUTE_DURATION` | empty | deadline for a `mute` without a duration, such as `2h`, also for the menu entry "Mute" and `key-mute` without a duration; applies only in this file, see "Mute with a deadline" above |
+| `SPEAK_MICROPHONE_IGNORE` | empty | bundle IDs or program names that do not count for the pause while the microphone is busy, separated by spaces; applies only in this file, see "Pause while the microphone is busy" below |
 
 **Voice per project:** `SPEAK_VOICES='voicemill=lecturer notes=narrator'` lets every named
 project speak with its voice, all others with `SPEAK_VOICE`. Project is the directory name that
@@ -701,6 +735,16 @@ Three commands for keyboard shortcuts on the device that plays. They read no std
 | `python3 <REPO>/integrations/claude-code/claude_speak.py replay` | plays the last answer this device played once more, under the same lock; returns at once. Not on a muted device. Older answers: history (below) |
 | `python3 <REPO>/integrations/claude-code/claude_speak.py key-mute` | flips the mute switch like `/speak mute` and `/speak unmute`, depending on whether this device is muted right now (an expired deadline counts as unmuted), and prints the message. It mutes with `SPEAK_MUTE_DURATION` from the settings file, otherwise without a deadline. With a duration (`key-mute 30m`, `key-mute until 17:30`, as with `/speak mute`) it always mutes, with this deadline from now on; what is not a duration switches nothing and ends with exit 2. It reads the devices from the settings file and from `settings.json`; ssh must go through without a prompt |
 
+The volume of this device is set by
+`python3 <REPO>/integrations/claude-code/claude_speak.py volume 60` (0 to 100, without a number
+only read, with `--json` as JSON; 100 is the default and deletes the file
+`~/.cache/voicemill/volume`). It applies only to the voice, not to the Mac, and only on the
+device on which the command runs. It is applied while playing: by the service that plays
+itself, within about 0.3 s also in the middle of an answer, and by the player under the lock per
+block. The recording for "Replay", delivered sound and audio files stay unchanged. Without
+`python3` on the device and on Windows it has no effect. The Mac app has a slider for it in the
+menu.
+
 For "Replay" the player under the lock records the sound (`~/.cache/voicemill/last.pcm`, about
 50 KB per second), as does the service what it plays itself. An aborted answer lies there only
 up to the point of the abort; an aborted "Replay" does not shorten it. Without `python3` on the
@@ -718,12 +762,62 @@ differ depending on the macOS version.
 
 **Linux with GNOME:** Settings, Keyboard, "Custom Shortcuts", with the same command.
 
+## Pause while the microphone is busy
+
+Only on macOS from 14.2, off by default. Turned on with
+`python3 <REPO>/integrations/claude-code/claude_speak.py microphone on` or in the menu of the
+Mac app ("Pause for microphone"); `microphone off` turns it off, without an argument it reads the
+state, with `--json` as `{"microphone": true}`. The switch is the file
+`~/.cache/voicemill/microphone` and applies only to the device on which it lies. Where the query
+does not work, `microphone on` refuses with exit 1.
+
+While it lies there, the speech service pauses when another program uses the microphone: a
+call, a meeting, dictation. The voice fades out within about a second, even if the answer is
+still being computed, and no sentence gets into a conversation that is already running. Three
+seconds after the end the service speaks on, starting the begun sentence from the start.
+During the pause it holds the lock of the player: answers of other computers that are to play
+here wait as well, and one that is playing right now aborts; its text is in the history.
+
+**How the service notices it:** Every 0.25 s it asks Core Audio whether a device with input is
+running (about 2 ms). If one is running, it asks at most every 2 s which programs are recording
+(60 to 600 ms, depending on the number of programs with sound); two hits half a second apart
+pause it. A headset with a microphone that only plays does not pause it. It asks only as long
+as the service has something to do or had less than a minute ago. Seen on 2026-12-03 (on
+Stimmwerk) with the dictation of macOS (`corespeechd`), `/voice` in Claude Code, the dictation
+in T3 Code, Voice Memos, meetings in the browser (Edge, DuckDuckGo as `com.apple.WebKit.GPU`)
+and AirPods.
+
+**Exceptions:** Programs that hold the microphone permanently without anyone speaking go on
+the list with `set SPEAK_MICROPHONE_IGNORE='<bundle ID> <bundle ID>'`; `check` or
+`python3 <REPO>/tools/microphone.py` names the bundle ID. The value applies only from the
+settings file, and the service reads it anew with every query. `com.rogueamoeba.arkaudiod`
+(Audio Hijack, Loopback, SoundSource) never counts.
+
+**Limits:**
+- A device that only plays (device choice or remote mode without its own service) does not
+  pause; nobody asks there. The same holds for a player that plays here but whose sound
+  another computer computed, as long as the pause is not running already.
+- During the pause the whole queue waits, also answers that never play here (`/speak file`,
+  answers for another device), and "Replay" waits for the lock. Answers that wait longer than 5
+  minutes expire, questions after 30 minutes; their text stays in the history.
+- Another computer whose player waits for the lock gives up after its own deadline, about two
+  to three minutes. If the pause ends just before, the answer aborts in the middle of a
+  sentence.
+- If a job for another device is being computed when the pause begins, it computes on; if the
+  buffers of ssh do not suffice, it aborts after 120 s.
+- A call over the iPhone on the Mac has not been measured yet. If a device does not report that
+  it runs, the service notices nothing; without a running device it does not ask the programs,
+  because `corespeechd` holds the input permanently for "Hey Siri".
+- If Core Audio hangs (seen after disconnecting AirPods), the pause ends after 5 s without an
+  answer, and the service speaks on without a query.
+
 ## History: earlier answers once more
 
 The stop hook and the announcements while waiting write the text of every speech marker into a
 history before they choose a device. The history therefore also lists what did not sound: on a muted device,
 when no device was in use or when the answer ran on another device of the device choice. Such
-entries carry the note "not played". If the Mac computes in remote mode for another device
+entries carry the note "not played", an answer from a muted project the note "project muted".
+If the Mac computes in remote mode for another device
 (`SPEAK_REMOTE` there), it also writes its answers into its own history, with the project from
 the announcement "From …". The other device needs no update for that; without an announcement
 (`SPEAK_ANNOUNCE=0` there) only the project is missing. If the other device renders an entry of
@@ -815,7 +909,9 @@ under `env`, over that those before the command of the stop hook. Per line it re
 | `Compute` | with `SPEAK_REMOTE`: whether ssh answers, state of the clone there and state of the service; otherwise the service here. `off` is not an error, the first job starts it |
 | `Player` | in remote mode the player here |
 | `Device` | per device from `SPEAK_DEVICES`: idle time and player, or that ssh does not answer. A sleeping device is only a notice as long as another one answers |
-| `Mute` | as a notice every muted device, since when and until when, and an expired deadline whose file still lies there; as an error a `SPEAK_MUTE_DURATION` in the file that is not a duration, as a notice one in `settings.json`, where it does not apply |
+| `Mute` | as a notice every muted device, since when and until when, and an expired deadline whose file still lies there; as a notice every muted project with its deadline (only on the device that computes), as an error an unreadable `muted-projects`; as an error a `SPEAK_MUTE_DURATION` in the file that is not a duration, as a notice one in `settings.json`, where it does not apply |
+| `Volume` | as a notice a volume of this device below 100 %, at 0 % with "so silent" |
+| `Microphone` | only with `microphone on`: whether the service here has paused right now and because of which program, otherwise what `microphone.py` reports; as a notice where the pause does not work (no own service, no macOS 14.2 or later) or a running service does not know it yet; as an error a core without `microphone.py` |
 
 The comparison runs per variable between the hooks that use it: `SPEAK_REMOTE` and
 `SPEAK_REMOTE_REPO` between Stop, StopFailure, UserPromptSubmit and the announcements while
