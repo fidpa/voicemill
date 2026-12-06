@@ -1,8 +1,8 @@
 // MenuBar.swift - symbol and menu in the menu bar
 //
 // Every entry calls a command of the core (plan, section 10). Which core, the hooks decide: if
-// they point to a clone, sample, mute, stop, replay, history, voice and tempo go there,
-// otherwise into the bundle. Set up and remove always concern the entries of the app.
+// they point to a clone, sample, mute, stop, replay, history, voice, tempo and the switches
+// (microphone, speech marker) go there, otherwise into the bundle. Set up and remove always concern the entries of the app.
 import AppKit
 import ServiceManagement
 
@@ -37,6 +37,21 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private let muteForMenu = NSMenu()
     private lazy var microphoneEntry = entry(Texts.microphone, #selector(microphoneToggle),
                                              Identity.symbolMicrophone)
+    private lazy var markerEntry = entry(Texts.marker, #selector(markerToggle),
+                                         Identity.symbolMarker)
+    /// Lower other sounds: switch, slider of the level (visible only when on) and the ducker,
+    /// which starts the watch and holds the tap (Ducker.swift)
+    private let ducker = Ducker()
+    private lazy var duckEntry = entry(Texts.duck, #selector(duckToggle), Identity.symbolDuck)
+    private let duckLevelSlider = NSSlider(value: Double(Identity.duckLevelDefault), minValue: 0,
+                                           maxValue: 100, target: nil, action: nil)
+    private var duckLevelRow: NSMenuItem?
+    private var duckLevelRunning = false
+    private var duckLevelPending: Int?
+    /// Visible only while SoundSource runs and the watch reports that the shortcuts are missing
+    private lazy var shortcutsEntry = entry(Texts.shortcutsSetUp, #selector(shortcutsSetUp),
+                                            Identity.symbolSetUp)
+    private var shortcutsRunning = false
     private let voicesMenu = NSMenu()
     private let tempoMenu = NSMenu()
     /// Entries whose title shows the value that applies ("Voice: coworker")
@@ -73,6 +88,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         state.watch()
         symbolSet()
         item.menu = menuBuild()
+        ducker.changed = { [weak self] in self?.duckShow() }
+        ducker.reconcile()
         coreDetermine { hooks in
             // On the first start without registered hooks: set up right away
             if hooks.isEmpty && !UserDefaults.standard.bool(forKey: Identity.setupShown) {
@@ -129,6 +146,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(submenu(projectsEntry, projectsMenu, Identity.symbolProjects))
         projectsFill()
         menu.addItem(microphoneEntry)
+        menu.addItem(duckEntry)
+        let row = duckLevelEntry()
+        duckLevelRow = row
+        menu.addItem(row)
+        menu.addItem(shortcutsEntry)
         menu.addItem(entry(Texts.stop, #selector(stop), Identity.symbolStop))
         menu.addItem(entry(Texts.replay, #selector(replay), Identity.symbolReplay))
         menu.addItem(submenu(NSMenuItem(title: Texts.history, action: nil, keyEquivalent: ""),
@@ -140,6 +162,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(entry(Texts.speakSample, #selector(sample), Identity.symbolSample, "p"))
         menu.addItem(.separator())
         let modeMenu = NSMenu()
+        markerEntry.toolTip = Texts.markerHelp
+        modeMenu.addItem(markerEntry)
         modeMenu.addItem(entry(Texts.setUp, #selector(setUp), Identity.symbolSetUp))
         modeMenu.addItem(entry(Texts.check, #selector(check), Identity.symbolCheck))
         modeMenu.addItem(entry(Texts.remove, #selector(remove), Identity.symbolRemove))
@@ -187,6 +211,70 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return e
     }
 
+    /// Slider of the level under "Lower other sounds": the name on the left, so that it differs
+    /// from the slider of the volume. 0 means silent, 100 unchanged
+    private func duckLevelEntry() -> NSMenuItem {
+        duckLevelSlider.target = self
+        duckLevelSlider.action = #selector(duckLevelChosen(_:))
+        duckLevelSlider.isContinuous = true
+        duckLevelSlider.setAccessibilityLabel(Texts.duckLevelHelp)
+        duckLevelSlider.toolTip = Texts.duckLevelHelp
+        duckLevelSlider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        duckLevelSlider.widthAnchor.constraint(greaterThanOrEqualToConstant: 110).isActive = true
+        let name = NSTextField(labelWithString: Texts.duckLevel)
+        name.textColor = .secondaryLabelColor
+        name.font = .menuFont(ofSize: 0)
+        name.setAccessibilityElement(false)
+        name.setContentHuggingPriority(.required, for: .horizontal)
+        let row = NSStackView(views: [name, duckLevelSlider])
+        row.orientation = .horizontal
+        row.spacing = 8
+        row.edgeInsets = NSEdgeInsets(top: 2, left: 38, bottom: 2, right: 14)
+        row.frame = NSRect(x: 0, y: 0, width: 240, height: 26)
+        row.autoresizingMask = [.width]
+        let e = NSMenuItem()
+        e.view = row
+        return e
+    }
+
+    /// Check mark, slider and notice of the ducking from the files and the state of the ducker
+    private func duckShow() {
+        let on = ServiceState.duckOn()
+        duckEntry.state = on ? .on : .off
+        let soundsource = on && ducker.soundsource
+        if on && ducker.disturbed {
+            duckEntry.title = Texts.duckDisturbed
+            duckEntry.toolTip = Texts.duckDisturbedHelp
+        } else if soundsource && ducker.shortcuts == true {
+            duckEntry.title = Texts.duck
+            duckEntry.toolTip = Texts.duckViaSoundSourceHelp
+        } else if soundsource && ducker.shortcuts == false {
+            duckEntry.title = Texts.duckShortcutsMissing
+            duckEntry.toolTip = Texts.duckShortcutsMissingHelp
+        } else if soundsource {
+            // An older core does not report the shortcuts and does not duck with SoundSource
+            duckEntry.title = Texts.duckSoundSource
+            duckEntry.toolTip = Texts.duckSoundSourceHelp
+        } else {
+            duckEntry.title = Texts.duck
+            duckEntry.toolTip = nil
+        }
+        shortcutsEntry.isHidden = !(soundsource && ducker.shortcuts == false)
+            && !shortcutsRunning
+        shortcutsEntry.title = shortcutsRunning ? Texts.shortcutsRunning
+            : Texts.shortcutsSetUp
+        shortcutsEntry.isEnabled = !shortcutsRunning
+        duckLevelRow?.isHidden = !on
+        if !duckLevelRunning {
+            duckLevelSlider.integerValue = ServiceState.duckLevelRead()
+        }
+    }
+
+    /// For the end of the app: stop the watch and dissolve the tap
+    func beforeEnd() {
+        ducker.stopBeforeEnd()
+    }
+
     private func symbolSet() {
         item.button?.image = Symbol.organPipes(state.phase, mute: state.mute)
     }
@@ -202,6 +290,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
         muteEntry.state = state.mute ? .on : .off
         muteEntry.title = state.muteUntil.map(Texts.muteUntil) ?? Texts.mute
         microphoneEntry.state = ServiceState.microphoneOn() ? .on : .off
+        markerEntry.state = ServiceState.markerOn() ? .on : .off
+        // The switch may also have changed in the terminal
+        ducker.reconcile()
+        duckShow()
         loginEntry.state = SMAppService.mainApp.status == .enabled ? .on : .off
         let option = NSEvent.modifierFlags.contains(.option)
         quitServiceEntry.isHidden = !option
@@ -246,10 +338,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
     }
 
-    /// What makes up an entry in the menu: ID, time and whether it stayed silent
+    /// What makes up an entry in the menu: ID, time, whether it stayed silent and whether the
+    /// whole reply is there; otherwise an update of the core would not rebuild the menu
     private static func historyKey(_ entries: [[String: Any]]?) -> [String]? {
         entries?.map { e in
-            [e["id"], e["when"], e["silent"]].map { "\($0 ?? "")" }.joined(separator: "|")
+            [e["id"], e["when"], e["silent"], e["full"]].map { "\($0 ?? "")" }
+                .joined(separator: "|")
         }
     }
 
@@ -300,8 +394,28 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 item.attributedTitle = MenuBar.historyTitle(when: when, project: project,
                                                             preview: preview, note: note)
                 item.representedObject = e["id"] as? String
-                item.toolTip = e["text"] as? String
                 historyMenu.addItem(item)
+                // An older core delivers no field full: then no alternative
+                guard let full = e["full"] as? Bool else {
+                    item.toolTip = e["text"] as? String
+                    continue
+                }
+                item.toolTip = [e["text"] as? String, Texts.fullTip].compactMap { $0 }
+                    .joined(separator: "\n\n")
+                // Alternative right behind it, visible while ⌥ is held. Without the whole reply
+                // gray, so that ⌥ does not silently do nothing
+                let other = full ? Texts.readInFull : Texts.shortVersionOnly
+                let alternative = entry(Texts.historyEntry(when: when, project: project,
+                                                           preview: preview, note: other),
+                                        #selector(historyFull(_:)))
+                alternative.attributedTitle = MenuBar.historyTitle(when: when, project: project,
+                                                                   preview: preview, note: other)
+                alternative.isAlternate = true
+                alternative.keyEquivalentModifierMask = .option
+                alternative.representedObject = e["id"] as? String
+                alternative.toolTip = e["text"] as? String
+                if !full { alternative.action = nil }
+                historyMenu.addItem(alternative)
             }
             if historyMore > 0 { gray(Texts.historyMore(historyMore)) }
         } else if historyError == nil {
@@ -458,6 +572,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
             report(Texts.errorTitle, Texts.projectsCoreTooOld)
         }
         projectsRead()
+    }
+
+    @objc private func historyFull(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        hook(["replay", "--full", "--id", id])
     }
 
     @objc private func historyPlay(_ sender: NSMenuItem) {
@@ -662,6 +781,79 @@ final class MenuBar: NSObject, NSMenuDelegate {
             if run.json["microphone"] is Bool { return }
             self.report(Texts.errorTitle,
                         run.rc != 0 ? run.message : Texts.microphoneCoreTooOld)
+        }
+    }
+
+    /// Show the speech marker in apps on or off; menuWillOpen reads the check mark from the
+    /// file. If the hook MessageDisplay is missing, the app says how it gets added: without it
+    /// the switch has no effect. A core without the command ends silently with 0 and without JSON
+    @objc private func markerToggle() {
+        hook(["marker", ServiceState.markerOn() ? "off" : "on", "--json"]) { run in
+            guard let on = run.json["marker"] as? Bool else {
+                self.report(Texts.errorTitle, run.rc != 0 ? run.message : Texts.markerCoreTooOld)
+                return
+            }
+            if on, run.json["registered"] as? Bool == false {
+                self.report(Texts.marker, Texts.markerWithoutHook)
+            }
+        }
+    }
+
+    /// Lower other sounds on or off; then the ducker starts or stops the watch. A core without
+    /// the command ends silently with 0 and without JSON
+    @objc private func duckToggle() {
+        hook(["duck", ServiceState.duckOn() ? "off" : "on", "--json"]) { run in
+            self.ducker.reconcile()
+            self.duckShow()
+            if run.json["duck"] is Bool { return }
+            self.report(Texts.errorTitle, run.rc != 0 ? run.message : Texts.duckCoreTooOld)
+        }
+    }
+
+    /// Set up shortcuts for SoundSource: the core makes and signs them, Shortcuts shows the
+    /// import, then the core calls them once. That takes until the user has confirmed both
+    /// imports; until then the entry is disabled. The watch sees the shortcuts within
+    /// SHORTCUTS_ROUND (duck.py) and reports them, then the entry disappears
+    @objc private func shortcutsSetUp() {
+        guard !shortcutsRunning else { return }
+        report(Texts.shortcutsTitle, Texts.shortcutsImport)
+        shortcutsRunning = true
+        duckShow()
+        hook(["duck", "shortcuts", "--json"]) { run in
+            self.shortcutsRunning = false
+            self.duckShow()
+            if run.json["shortcuts"] is Bool {
+                self.report(Texts.shortcutsTitle, run.message)
+            } else {
+                self.report(Texts.errorTitle,
+                            run.rc == 2 ? Texts.duckCoreTooOld : run.message)
+            }
+        }
+    }
+
+    @objc private func duckLevelChosen(_ sender: NSSlider) {
+        duckLevelWrite(sender.integerValue)
+    }
+
+    /// As volumeWrite: at most one call at a time, the last value waits. The watch reads the
+    /// file every round, so a new value applies within 0.2 s, also while speaking
+    private func duckLevelWrite(_ value: Int) {
+        guard !duckLevelRunning else {
+            duckLevelPending = value
+            return
+        }
+        duckLevelRunning = true
+        hook(["duck-level", String(value), "--json"]) { run in
+            self.duckLevelRunning = false
+            if let pending = self.duckLevelPending {
+                self.duckLevelPending = nil
+                return self.duckLevelWrite(pending)
+            }
+            if run.json["duck_level"] is Int { return }
+            self.duckLevelSlider.integerValue = ServiceState.duckLevelRead()
+            self.item.menu?.cancelTracking()
+            let text = run.rc != 0 ? run.message : Texts.duckCoreTooOld
+            DispatchQueue.main.async { self.report(Texts.errorTitle, text) }
         }
     }
 

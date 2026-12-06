@@ -48,6 +48,8 @@ enum Identity {
     static let symbolMuteFor = "timer"
     static let symbolProjects = "folder.badge.minus"
     static let symbolMicrophone = "mic.slash"
+    static let symbolMarker = "quote.bubble"
+    static let symbolDuck = "music.note"
     static let symbolStop = "stop"
     static let symbolReplay = "arrow.counterclockwise"
     static let symbolHistory = "clock.arrow.circlepath"
@@ -78,6 +80,28 @@ enum Identity {
     /// Switch of the pause while the microphone is busy, in the same directory (MICROPHONE in
     /// claude_speak.py and speech_service.py)
     static let microphoneFile = "microphone"
+    /// Switch "Show the speech marker in apps", in the same directory (MARKER_SHOW in
+    /// claude_speak.py)
+    static let markerFile = "marker"
+    /// Switch and level of the lowering of other sounds, in the same directory (DUCK, DUCK_LEVEL
+    /// and DUCK_LEVEL_DEFAULT in claude_speak.py, SWITCH and LEVEL in tools/duck.py)
+    static let duckFile = "duck"
+    static let duckLevelFile = "duck-level"
+    static let duckLevelDefault = 50
+    /// Log of the watch (stderr) and of the ducker, next to the one of the service
+    static let duckLog = home.appendingPathComponent("Library/Logs/voicemill/duck.log")
+    /// Without a sign of life from the watch for this long the ducker dissolves the tap (ALIVE
+    /// in duck.py is 1 s); it restarts after duckRestart, at most duckAttempts times per start
+    /// of the app; RC_ALREADY_RUNNING in duck.py means: another watch runs
+    static let duckSilent: TimeInterval = 3
+    static let duckRestart: TimeInterval = 5
+    static let duckAttempts = 3
+    static let duckAlreadyRunning: Int32 = 3
+    /// This often the ducker looks at the switch, which may also change in the terminal
+    static let duckSwitchRound: TimeInterval = 2
+    /// Ramp of the level down and up, in seconds
+    static let duckDown: Float = 0.3
+    static let duckUp: Float = 0.6
     static let log = home.appendingPathComponent("Library/Logs/voicemill/speech_service.log")
     static let claudeDir = home.appendingPathComponent(".claude")
     /// Where the command claude usually lies

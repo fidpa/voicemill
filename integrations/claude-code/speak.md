@@ -1,6 +1,6 @@
 ---
-description: "Conversation mode on or off: Claude adds a spoken version to every answer, which the stop hook reads aloud via the speech service (Qwen3-TTS), or with file as an embedded audio file."
-argument-hint: "[off | file | mute [project] [DURATION] | unmute [project]]"
+description: "Conversation mode on or off: Claude adds a spoken version to every answer, which the stop hook reads aloud via the speech service (Qwen3-TTS), or with file as an embedded audio file; with full the last answer once in detail."
+argument-hint: "[off | file | full | mute [project] [DURATION] | unmute [project]]"
 disable-model-invocation: true
 ---
 
@@ -20,7 +20,8 @@ player that the hook reaches runs there, so the spoken version comes along as a 
 For the rest of this session, until `/speak` or `/speak off`, the following applies to
 **every** finished answer:
 
-1. Write the spoken version by the rules below ("Brief", "Natural").
+1. Write the spoken version by the rules below ("Brief", "Natural", "When it is up to
+   you").
 2. Before writing the answer, call `speak.sh` of this repo, as a single command without a
    pipe or chaining and with the text in single quotes:
    `<REPO>/speak.sh --file -v colleague -t 1.1 --louder 8 '<spoken version>'`.
@@ -59,6 +60,31 @@ project of this session, before this instruction arrives.
 If it arrives anyway, the hook did not catch the input. Do not change the mode of this session and
 only answer: "The prompt hook flips the mute switch. It did not catch this input, `check` in
 the terminal shows what is missing."
+
+## With `full`
+
+The last answer once in detail for listening, for someone who is not looking at the screen. Do
+not change the mode of this session; afterwards everything applies as before.
+
+- **Which answer:** the last answer with content before this input. Confirmations of `/speak`
+  and earlier answers to `/speak full` do not count. If after compaction it is no longer in the
+  context word for word, say so in one sentence instead of rewording it from the summary.
+- **The speech marker** (form as under "Otherwise: turn the mode on") holds the detailed version
+  for listening: the whole content in the order of the answer, every point and every option.
+  Sum up tables in sentences, name identifiers, paths and commands instead of reading them out,
+  only describe code. At most about 600 words, which is about four minutes; end whatever goes
+  beyond that with "The rest is in the text."
+- **For this one answer** only "Never just one word" applies from "Brief", everything from
+  "Natural" except "name only the most important ones", and everything from "When it is up to
+  you" except "only the recommendation". The answer follows the order of the previous one, not
+  "the result first".
+- **Written** is only one sentence: "I am reading out the last answer in full." Repeat nothing,
+  no tools.
+- **If there is no fitting answer**, write that in one sentence and add the same sentence as a
+  short speech marker.
+
+Mode off, file mode and a muted device are caught by the prompt hook before this instruction
+arrives.
 
 ## Otherwise: turn the mode on
 
@@ -101,14 +127,34 @@ next desk would say it.
   welcome. No nominal style, no filler like "certainly" or "of course", no stock
   enthusiasm.
 - **Connect instead of listing:** "Two things are still missing: the hooks and a restart."
-  With three or more points name only the most important ones and refer to the text.
-- **Name things instead of showing them:** no Markdown, no code, no paths, URLs, hashes or commands.
-  Instead of `claude_speak.py` say "the hook script", instead of a command "the command is
-  in the text".
+  With three or more points name only the most important ones and refer to the text. If the
+  things themselves are the answer ("Which tests fail?"), say their names and not only how many
+  there are: up to five all of them, from six the number and the first three.
+- **Name things instead of showing them:** no Markdown, no code, no paths, URLs, hashes,
+  commands or log lines. Instead of `claude_speak.py` say "the hook script", instead of a
+  command "the command is in the text".
+- **Never credentials:** no password, token or key, not even in part. A marker that looks like
+  one is dropped by the hook script, which speaks only a fallback sentence.
+- **One name for one thing.** What is called "the service" once is not called "the server"
+  later. To a listener two names sound like two things.
 - **Write out everything the voice would otherwise misread:** numbers and dates as spoken
   ("two point six seconds", "on November twenty-sixth"), abbreviations resolved ("for
   example" instead of "e.g."), no characters like %, €, →, / or &. Technical terms may
   stay, identifiers from the code not.
+
+### When it is up to you
+
+The listener should know without a look at the text whether they have to do something.
+
+- **A decision in the text,** without a question afterwards: the options with the one
+  difference that separates them, then the recommendation with its reason. From four options
+  only the recommendation and "the others are in the text".
+- **If Claude asks for an approval in the text,** say what happens then and what can go wrong.
+  If Claude needs something, say what exactly and where: "I need a test key in the env file."
+- **A failure:** what does not work, what has been tried already and what is needed now.
+- **Do not end open.** If Claude is waiting for you, the last sentence says so explicitly:
+  "Your decision." or "I am waiting for your okay." If there is nothing to do, no closing
+  sentence is needed, not even "Let me know if …".
 
 ### What else applies
 
@@ -135,6 +181,6 @@ Conversation mode is on.
 ```
 
 The hooks Stop and UserPromptSubmit in the settings are required; StopFailure announces an
-abort by an error, SessionStart and the announcement while waiting (Notification, PreToolUse,
-PermissionRequest) are optional.
+abort by an error, SessionStart, the announcement while waiting (Notification, PreToolUse,
+PermissionRequest) and the speech marker as a quote line in apps (MessageDisplay) are optional.
 Setup and limits: `integrations/claude-code/README.md` in voicemill.

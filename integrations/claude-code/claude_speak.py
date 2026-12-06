@@ -19,15 +19,19 @@ Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this
     .venv/bin/python integrations/claude-code/claude_speak.py question  announce a question
     .venv/bin/python integrations/claude-code/claude_speak.py approval  announce an approval
     .venv/bin/python integrations/claude-code/claude_speak.py abort     abort by an error
+    .venv/bin/python integrations/claude-code/claude_speak.py display   show the marker in apps
     .venv/bin/python integrations/claude-code/claude_speak.py check [--json]  check
     .venv/bin/python integrations/claude-code/claude_speak.py register [--always-on]
-        [--announce-waiting] [--switch] [--apply [CHECK_VALUE]] [--json]   register the hooks
+        [--announce-waiting] [--display] [--switch] [--apply [CHECK_VALUE]] [--json]
+        register the hooks
     .venv/bin/python integrations/claude-code/claude_speak.py unregister
         [--apply [CHECK_VALUE]] [--json]                                   unregister the hooks
     .venv/bin/python integrations/claude-code/claude_speak.py set NAME=VALUE [--json]
     python3 integrations/claude-code/claude_speak.py key-stop  end what is playing here
     python3 integrations/claude-code/claude_speak.py replay    the last answer here once more
     python3 integrations/claude-code/claude_speak.py replay N | --id ID   from the history
+    python3 integrations/claude-code/claude_speak.py replay --full [N | --id ID]
+        the whole answer from the history, prepared for listening (audible)
     python3 integrations/claude-code/claude_speak.py history [--json [--count N]] | --delete
     python3 integrations/claude-code/claude_speak.py key-mute  mute or unmute all devices
         (muted with SPEAK_MUTE_DURATION if the settings file sets it)
@@ -44,6 +48,14 @@ Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this
     python3 integrations/claude-code/claude_speak.py microphone [on|off] [--json]
         pause while another program uses the microphone, macOS only; exit 1 if that does not
         work here
+    python3 integrations/claude-code/claude_speak.py duck [on|off|watch|shortcuts]
+        [--json]   other sounds quieter while voicemill sounds here, macOS only and only with
+        the Mac app; shortcuts sets up the shortcuts for SoundSource if that path does not rest
+    python3 integrations/claude-code/claude_speak.py duck-level [PERCENT] [--json]
+        how loud other sounds stay meanwhile, 0 to 100 (default 50)
+    python3 integrations/claude-code/claude_speak.py marker [on|off] [--json]
+        show the speech marker as a quote line in apps that embed Claude Code (T3 Code); needs
+        register --display
     python3 integrations/claude-code/claude_speak.py file TEXT file without .venv, sound over ssh
 
 What the hooks do, when they stay silent and how remote mode and device choice work
@@ -96,9 +108,13 @@ together is in README.md next to this file; here only what is needed to read the
 - key-stop and replay are for keyboard shortcuts on the device that plays: they act on
   player.lock and LAST_PCM next to it, where the service runs also on its own playback.
 - The Stop and Notification hooks write the text of every speech marker into the history
-  (HISTORY_DIR) before a device is chosen; fixed sentences not. If the answer stays silent,
-  the entry notes that. replay N and replay --id render an entry anew, through the device
-  choice like an answer; history lists and deletes. The Mac app shows it in the menu.
+  (HISTORY_DIR) before a device is chosen; fixed sentences not, except the fallback sentence of
+  the Stop hook. The Stop hook adds the whole answer (field reply), except in the turn of
+  /speak full. If the answer stays silent, the entry notes that. replay N and replay
+  --id render an entry anew, through the device choice like an answer, with --full the
+  whole answer (audible); history lists and deletes. The Mac app shows it in the menu.
+- /speak full goes to Claude (speak.md, "With full") and does not change the mode; the
+  prompt hook catches it where nobody heard the answer (full_block).
 - /speak mute and /speak unmute (or key-mute) create or delete the file MUTE next to
   player.lock on this device, on the devices of the device choice and on the Mac that
   computes. Where it lies, nothing plays (LOCK_PY, REMOTE_PLAYER, play, speak_out, plus
@@ -124,6 +140,19 @@ together is in README.md next to this file; here only what is needed to read the
   microphone (speech_service.py, _microphone_watch, through microphone.py), and it holds
   player.lock meanwhile, so that no other computer plays here. A device without its own
   service does not pause.
+- duck on (menu of the app) creates the file DUCK next to player.lock on this device only,
+  duck-level (slider of the app) the level next to it. The app starts duck watch
+  (tools/duck.py), which watches player.lock without taking the lock. While something sounds
+  here, the app takes the sound of all other programs with a process tap of Core Audio. While
+  SoundSource runs, the ducking rests (SOUNDSOURCE_DUCKS in duck.py); what an earlier version
+  ducked there and backed up in duck.soundsource, the watch or duck off restores. Without the
+  app, on Linux and on Windows nothing ducks.
+- marker on (menu of the app) creates the file MARKER_SHOW next to player.lock, on the device
+  where Claude Code runs. The hook MessageDisplay (display, register --display) then turns the
+  last marker into the line "> 🔊 …", but only when a message comes at once (index 0 and
+  final). That is how Claude Code delivers it through the Agent SDK to apps like T3 Code, which
+  otherwise make HTML comments invisible. In the terminal every line comes on its own, there
+  the marker stays raw.
 - On Windows (WINDOWS) without LOCK_PY: playback is always in the background process with
   ffplay, whether the sound comes from remote mode or from the service here (after setup.sh,
   Vulkan card; it only delivers, core_command). The background process locks with msvcrt,
@@ -227,7 +256,8 @@ PREAMBLE = (START_MARKER + " (SessionStart hook of voicemill), without confirmat
 # Without START_MARKER, otherwise mode() would read the context in the transcript as "on"
 FILE_SECTION = "## With `file`"
 FILE_CONFIRM = "Confirm with exactly this answer"
-# The section refers to the rules "Brief" and "Natural" further down; they come along
+# The section refers to the rules "Brief", "Natural" and "When it is up to you"
+# further down; they come along
 BRIEF = "### Brief"
 ALSO_APPLIES = "### What else applies"
 PREAMBLE_FILE = ("The conversation mode of this session is set to file (/speak file, recorded "
@@ -468,10 +498,32 @@ FILE_AGE = 7 * 24 * 3600  # seconds
 # player.lock, not under XDG_RUNTIME_DIR, which disappears on Linux with the logout. Per entry
 # <id>.json with mode 600, the ID is the time in nanoseconds and the PID
 HISTORY_DIR = Path(".cache") / "voicemill" / "history"
-HISTORY_AGE = 7 * 24 * 3600  # seconds; about 250 answers a day are about 1 MB per week
+HISTORY_AGE = 7 * 24 * 3600  # seconds; measured on Stimmwerk 877 entries in 7 days (2026-12-05)
 HISTORY_MAX = 5000  # a safeguard in case unusually much is spoken on one day
 HISTORY_ID = re.compile(r"\d+-\d+\Z")
 HISTORY_PREVIEW = 60  # characters of the beginning of the text in menu and list
+# Whole answer (last_assistant_message) in the field reply, for replay --full. Measured on
+# Stimmwerk on 1,438 answers (2026-12-05): median 1,579 bytes, at most 8,199; the limit is only
+# a safeguard
+REPLY_MAX = 32000  # characters
+# /speak full: Claude puts the last answer as a detailed version for listening into the marker
+# (speak.md, "With full"). Like mute and unmute it does not change the mode, but it does not
+# belong to SWITCHES: there it would unmute all devices
+FULL = "full"
+# A turn of /speak full: the prompt hook notes it per session, the stop branch then writes no
+# whole answer, otherwise replay --full would only read "I am reading … out"
+FULL_DIR = "full"
+# audible(): the whole answer for replay --full prepared for listening
+AUDIBLE_TABLE_MAX = 8  # rows without the header; larger tables it only names (a setting)
+AUDIBLE_WORDS_MAX = 600  # about four minutes, below LOCK_AGE (a setting)
+AUDIBLE_DURATION_FROM = 300  # words; from here a sentence in front announces the duration
+# Estimated, not measured: about 150 words per minute at tempo 1.2, the hook speaks with 1.1
+AUDIBLE_WORDS_PER_MINUTE = 140
+AUDIBLE_CODE_BLOCK = "There is a code block in the text."
+AUDIBLE_TABLE_LARGE = "There is a table with {} rows in the text."
+AUDIBLE_SKIPPED = "A paragraph is left out."
+AUDIBLE_REST = "The rest is in the text."
+AUDIBLE_DURATION = "The whole answer, about {} minutes."
 # Source when rendering anew, for stop word and key-stop. speech_service.py keeps the same value
 # and does not write jobs with it into the history, over ssh either
 HISTORY_SOURCE = "history"
@@ -525,6 +577,8 @@ PLAYER_CHOICE = (
 # holds it at the start of the pause it then ends.
 # Instead of a PID a word stands in the file then: int() fails on it, and neither the waiting
 # here nor STOP_PY end the service. What it plays the hook stops via its socket.
+# After word and time follows the PID of the service, for the watch of the ducking (duck.py): it
+# exempts the service from the ducking. It reads the lock with F_GETLK, without taking it.
 # With the lock the player is a child, and the holder records the sound next to the lock
 # file (LAST_PCM, also when aborted): "Replay" plays it on the device that played it.
 # If the holder reads a file, that is "Replay", and it does not record: a stop in the
@@ -546,6 +600,14 @@ LAST_PCM = "last.pcm"
 MUTE = "mute"
 VOLUME = "volume"
 MICROPHONE = "microphone"  # switch of the pause while the microphone is busy (microphone_command)
+# Show the speech marker in apps as a quote line (marker_command, display): on the device where
+# Claude Code runs, not where it plays
+MARKER_SHOW = "marker"
+# Duck other sounds while something sounds here (duck_command, tools/duck.py): the switch and
+# the level in percent (slider of the app), as SWITCH and LEVEL there
+DUCK = "duck"
+DUCK_LEVEL = "duck-level"
+DUCK_LEVEL_DEFAULT = 50  # percent, as LEVEL_DEFAULT in duck.py
 MUTE_RC = 75  # no error of the player, play reports it as muted
 LOCK_AGE = 600  # seconds; a spoken answer rarely lasts a minute
 LOCK_PY = (
@@ -723,7 +785,7 @@ REMOTE_PLAYER_NAME = (REMOTE_PATH + re.sub(r"exec (\S+)[^;]*;", r"printf %s \1;"
 # Entries in settings.json and the subcommand each event calls
 HOOKS = {"Stop": "stop", "UserPromptSubmit": "prompt", "SessionStart": "start",
          "Notification": "notification", "PreToolUse": "question", "PermissionRequest": "approval",
-         "StopFailure": "abort"}
+         "StopFailure": "abort", "MessageDisplay": "display"}
 HOOKS_REQUIRED = ("Stop", "UserPromptSubmit")
 # register always registers these. StopFailure is not required, but closes the same gap as the
 # fallback sentence at the end of a turn: without it an abort by an error stays silent
@@ -731,6 +793,9 @@ HOOKS_BASE = (*HOOKS_REQUIRED, "StopFailure")
 # The announcement while waiting (register --announce-waiting): three hooks that deduplicate
 # each other
 HOOKS_WAITING = ("Notification", "PreToolUse", "PermissionRequest")
+# Show the speech marker in apps (register --display, switch marker). Not in the base set:
+# Claude Code waits for the hook at every batch of lines in the terminal, about 0.06 s per line
+HOOKS_DISPLAY = ("MessageDisplay",)
 # What may stand in the settings file per device (config_path); SPEAK_OFF not, it applies
 # to a service, not to the device
 CONFIG_NAMES = ("SPEAK_VOICE", "SPEAK_VOICES", "SPEAK_ANNOUNCE", "SPEAK_TEMPO",
@@ -757,10 +822,18 @@ COMPARISON = (
 log = logging.getLogger("claude_speak")
 
 
+def _line_blank(line: str) -> str:
+    """A line of spaces, as long as the old one; its line end stays, a rare one like U+2028
+    becomes as many \\n, so that positions fit the original text."""
+    content = line.splitlines()[0] if line.splitlines() else ""
+    end = line[len(content):]
+    return " " * len(content) + (end if not end or end.endswith("\n") else "\n" * len(end))
+
+
 def _without_code_blocks(text: str) -> str:
-    """The text with emptied lines in code blocks, fences included. A block ends with a fence
-    of the same character, at least as long, without an info line; an open block reaches to the
-    end."""
+    """The text with spaces instead of the lines in code blocks, fences included, as long as
+    the original. A block ends with a fence of the same character, at least as long, without an
+    info line; an open block reaches to the end."""
     parts = []
     fence_open = ""
     for line in text.splitlines(keepends=True):
@@ -769,21 +842,22 @@ def _without_code_blocks(text: str) -> str:
             if (fence and fence.group(1)[0] == fence_open[0]
                     and len(fence.group(1)) >= len(fence_open) and not fence.group(2).strip()):
                 fence_open = ""
-            parts.append("\n")
+            parts.append(_line_blank(line))
         elif fence and not (fence.group(1)[0] == "`" and "`" in fence.group(2)):
             fence_open = fence.group(1)
-            parts.append("\n")
+            parts.append(_line_blank(line))
         else:
             parts.append(line)
     return "".join(parts)
 
 
-def marker_find(reply: str) -> str | None:
-    """Content of the last speech marker that counts, whitespace collapsed; None without a
-    marker, empty for an empty one. A marker counts outside a code block that begins a line or
-    is followed only by whitespace. A marker in backticks, in a quote or in the middle of the
-    text is an example, say when Claude works on this script. Measured on 2026-12-02 on about
-    1 000 answers with a marker (in Stimmwerk): no real one stood otherwise."""
+def marker_locate(reply: str) -> tuple[int, int, str] | None:
+    """Start, end and content of the last speech marker that counts, in the text of the answer;
+    content with collapsed whitespace, None without a marker. A marker counts outside a code
+    block that begins a line or is followed only by whitespace. A marker in backticks, in a
+    quote or in the middle of the text is an example, say when Claude works on this script.
+    Measured on 2026-12-02 on about 1 000 answers with a marker (in Stimmwerk): no real one
+    stood otherwise."""
     text = _without_code_blocks(reply or "")
     last = None
     for hit in MARKER.finditer(text):
@@ -791,7 +865,53 @@ def marker_find(reply: str) -> str | None:
         line_start = not before.strip() and len(before.expandtabs(4)) <= MARKER_INDENT
         if line_start or not text[hit.end():].strip():
             last = hit
-    return " ".join(last.group(1).split()) if last else None
+    if not last:
+        return None
+    return last.start(), last.end(), " ".join(last.group(1).split())
+
+
+def marker_find(reply: str) -> str | None:
+    """Content of the last speech marker that counts (marker_locate); None without a marker,
+    empty for an empty one."""
+    position = marker_locate(reply)
+    return position[2] if position else None
+
+
+def marker_as_quote(reply: str) -> str | None:
+    """The answer with the last speech marker as a visible quote line ("> 🔊 content"), for
+    the MessageDisplay hook (display); None if there is nothing to reshape. Unchanged stay an
+    empty marker, one in a quote and one after an open comment at the start of a line: the HTML
+    block that ended at the close of the marker would otherwise swallow the quote line. If text
+    stands before or after it, a blank line separates it, so that it does not slip into the
+    quote."""
+    position = marker_locate(reply)
+    if not position or not position[2]:
+        return None
+    start, end, content = position
+    text = _without_code_blocks(reply)
+    if text[start:end] != reply[start:end]:
+        return None  # the hit reaches over a code block
+    line_start = reply.rfind("\n", 0, start) + 1
+    before = reply[line_start:start]
+    if before.lstrip().startswith(">"):
+        return None
+    openings = list(re.finditer(r"(?m)^ {0,3}<!--", text[:start]))
+    if openings and "-->" not in text[openings[-1].end():start]:
+        return None
+    newline = "\r\n" if "\r\n" in reply else "\n"
+    previous = reply[:start]
+    if before.strip():
+        previous = previous.rstrip(" \t") + newline * 2
+    elif len(before.expandtabs(4)) > MARKER_INDENT:
+        previous = reply[:line_start]  # otherwise the quote line would be indented code
+    after = reply[end:]
+    if after.strip():
+        line_rest = re.match(r"[ \t]*(\r?\n)?", after)
+        if not line_rest.group(1):
+            after = newline * 2 + after.lstrip(" \t")
+        elif after[line_rest.end():].split("\n", 1)[0].strip():
+            after = newline + after
+    return f"{previous}> 🔊 {content}{after}"
 
 
 def spoken_text(reply: str) -> str:
@@ -818,18 +938,25 @@ def _first_word(arguments: str) -> str:
 
 
 def _mode_word(arguments: str) -> str | None:
-    """Mode from the arguments of /speak: "off", "file", otherwise "on"; None for mute and
-    unmute, which do not change the mode of the session."""
+    """Mode from the arguments of /speak: "off", "file", otherwise "on"; None for mute, unmute
+    and full, which do not change the mode of the session."""
     first = _first_word(arguments)
-    if first in SWITCHES:
+    if first in SWITCHES or first == FULL:
         return None
     return first if first in ("off", "file") else "on"
 
 
 def mode_from_input(prompt: str) -> str | None:
-    """Mode that an input /speak [off | file] sets; None for any other input."""
+    """Mode that an input /speak [off | file] sets; None for any other input, also for
+    /speak mute, unmute and full."""
     hits = SPEAK_INPUT.match(prompt or "")
     return _mode_word(hits.group(1) or "") if hits else None
+
+
+def full_from_input(prompt: str) -> bool:
+    """Whether the input is /speak full (or $speak full)."""
+    hits = SPEAK_INPUT.match(prompt or "")
+    return bool(hits) and _first_word(hits.group(1) or "") == FULL
 
 
 def switch_from_input(prompt: str) -> str | None:
@@ -2462,6 +2589,81 @@ def microphone_on() -> bool:
     return player_lock().with_name(MICROPHONE).exists()
 
 
+def marker_show_on() -> bool:
+    return player_lock().with_name(MARKER_SHOW).exists()
+
+
+def display(payload: dict) -> str | None:
+    """MessageDisplay: the text an app should show instead of the answer, or None for the
+    original. Only for a whole message at once (index 0 and final), as Claude Code delivers it
+    through the Agent SDK (T3 Code and other apps that embed it). The terminal sends line by
+    line and keeps the marker as it is; with "verbose": true it draws the finished answer from
+    the original anyway (measured on Stimmwerk, 2026-12-06)."""
+    if payload.get("index") != 0 or payload.get("final") is not True:
+        return None
+    delta = payload.get("delta")
+    if not isinstance(delta, str) or not marker_show_on():
+        return None
+    return marker_as_quote(delta)
+
+
+def display_command() -> int:
+    """Hook MessageDisplay (register --display). Prints nothing if there is nothing to reshape;
+    always ends with 0, so that Claude Code shows the original on any error."""
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    try:
+        if not isinstance(payload, dict) or os.environ.get("SPEAK_OFF") == "1":
+            return 0
+        text = display(payload)
+    # Broad: an error here must not disfigure an answer; Claude Code then shows the original
+    except Exception as e:
+        log.error("display: %s", e)
+        return 0
+    if text is not None:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "MessageDisplay",
+                                                 "displayContent": text}}))
+    return 0
+
+
+def marker_command(arguments: list[str]) -> int:
+    """marker [on|off] [--json]: show the speech marker as a quote line in apps that embed
+    Claude Code (T3 Code). Applies on the device where Claude Code runs and needs the hook
+    MessageDisplay (register --display). Prints the state, with --json as
+    {"marker": true|false, "registered": true|false}; exit 2 on a wrong call."""
+    parser = argparse.ArgumentParser(prog="claude_speak.py marker",
+                                     description="Show the speech marker in apps")
+    parser.add_argument("switch", nargs="?", choices=("on", "off"),
+                        help="without a value only read")
+    parser.add_argument("--json", action="store_true", help="result as JSON")
+    args = parser.parse_args(arguments)
+    file = player_lock().with_name(MARKER_SHOW)
+    try:
+        if args.switch == "on":
+            _replace(file, b"")
+        elif args.switch == "off":
+            file.unlink(missing_ok=True)
+    except OSError as e:
+        log.error("Switch of the speech marker not writable: %s", e)
+        return 1
+    try:
+        registered = HOOKS["MessageDisplay"] in hooks_read(settings_read()[0])[1].get(
+            "MessageDisplay", [])
+    except (OSError, UnicodeDecodeError, ValueError):
+        registered = False
+    on = marker_show_on()
+    if args.json:
+        print(json.dumps({"marker": on, "registered": registered}))
+        return 0
+    print(f"Speech marker in apps {'shown' if on else 'not shown'}")
+    if on and not registered:
+        print("Notice: the hook MessageDisplay is missing, first register --display",
+              file=sys.stderr)
+    return 0
+
+
 def microphone_script() -> Path:
     """tools/microphone.py next to speak.sh, in the clone as in the bundle of the app."""
     return speak_sh().parent / "tools" / "microphone.py"
@@ -2515,13 +2717,165 @@ def microphone_command(arguments: list[str]) -> int:
     return 0
 
 
-def speak_out(payload: dict, text: str, marker: str = "", priority: bool = False) -> None:
+def duck_on() -> bool:
+    return player_lock().with_name(DUCK).exists()
+
+
+def duck_script() -> Path:
+    """tools/duck.py next to speak.sh, in the clone as in the bundle of the app."""
+    return speak_sh().parent / "tools" / "duck.py"
+
+
+def duck_module():
+    """duck.py, loaded only in the command, so that no hook loads it."""
+    spec = importlib.util.spec_from_file_location("duck", duck_script())
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def duck_level_read() -> int:
+    """Level in percent from DUCK_LEVEL next to player.lock, by the same rules as level_read in
+    duck.py: without a file or without a number 50, above 100 counts as 100."""
+    try:
+        content = player_lock().with_name(DUCK_LEVEL).read_text(encoding="utf-8",
+                                                                 errors="replace")
+    except OSError:
+        return DUCK_LEVEL_DEFAULT
+    line = (content.splitlines()[:1] or [""])[0].strip()
+    if not line or line.strip("0123456789"):
+        return DUCK_LEVEL_DEFAULT
+    return min(int(line), 100)
+
+
+
+def duck_command(arguments: list[str]) -> int:
+    """duck [on|off|watch|shortcuts] [--json]: other sounds quieter while voicemill sounds here.
+    on and off switch on this device (file DUCK next to player.lock), without a value only read;
+    with --json as {"duck": true|false}. The ducking is done by the Mac app: it starts duck
+    watch while the switch is on, and creates the tap (Ducker.swift); if SoundSource runs, the
+    watch ducks through its shortcuts. Without the app the switch has no effect. watch runs
+    until the switch is gone or SIGTERM comes, exit 3 if another one still runs after 40 s. off
+    restores sources ducked in SoundSource if no watch runs (otherwise that one does it when it
+    ends). shortcuts creates the two shortcuts, opens them for import and calls them once, with
+    --json as {"shortcuts": true|false, "message": …}; exit 1 if that did not work. macOS only:
+    on, watch and shortcuts end with exit 1 elsewhere."""
+    parser = argparse.ArgumentParser(prog="claude_speak.py duck",
+                                     description="Duck other sounds while voicemill speaks")
+    parser.add_argument("switch", nargs="?", choices=("on", "off", "watch", "shortcuts"),
+                        help="without a value only read")
+    parser.add_argument("--json", action="store_true", help="result as JSON")
+    args = parser.parse_args(arguments)
+    if args.switch in ("on", "watch", "shortcuts") and sys.platform != "darwin":
+        log.error("Ducking other sounds works only on macOS")
+        return 1
+    if args.switch in ("watch", "shortcuts"):
+        try:
+            module = duck_module()
+        # Broad: a missing or broken duck.py should report, not end with a traceback
+        except Exception as e:
+            log.error("duck.py not loadable: %s", e)
+            return 1
+        if args.switch == "shortcuts":
+            return _shortcuts_setup(module, args.json)
+        lock = player_lock()
+        state = Path(os.environ.get("SPEECH_SERVICE_SOCKET") or SERVICE_SOCKET)
+        return module.watch_run(lock.parent, lock, state.with_suffix(".state"))
+    file = player_lock().with_name(DUCK)
+    try:
+        if args.switch == "on":
+            _replace(file, b"")
+        elif args.switch == "off":
+            file.unlink(missing_ok=True)
+    except OSError as e:
+        log.error("Switch of the ducking not writable: %s", e)
+        return 1
+    if args.switch == "off" and sys.platform == "darwin":
+        _soundsource_restore()
+    on = duck_on()
+    print(json.dumps({"duck": on}) if args.json
+          else f"Duck other sounds {'on' if on else 'off'}")
+    return 0
+
+
+def _shortcuts_setup(module, as_json: bool) -> int:
+    """duck shortcuts: setup() from duck.py, only with SoundSource running. The signed files
+    stay under the cache of the service only until the import."""
+    if not getattr(module, "SOUNDSOURCE_DUCKS", True):
+        ok, message = False, ("Ducking through SoundSource rests in this version: on macOS 27.2 "
+                              "every call of a shortcut takes memory in a system process that "
+                              "macOS does not free. The shortcuts are therefore not needed")
+    elif not module.soundsource_running():
+        ok, message = False, ("SoundSource is not running. The shortcuts operate SoundSource; "
+                              "without SoundSource the app ducks without them")
+    else:
+        dir = Path(os.environ.get("SPEECH_SERVICE_SOCKET") or SERVICE_SOCKET).parent
+        ok, message = module.setup(module.Shortcuts(), dir / "shortcuts",
+                                   report=log.info)
+    if as_json:
+        print(json.dumps({"shortcuts": ok, "message": message}, ensure_ascii=False))
+    else:
+        print(message)
+    return 0 if ok else 1
+
+
+def _soundsource_restore() -> None:
+    """After duck off: restore sources that are ducked in SoundSource, but only if no watch runs
+    (otherwise that one does it when it ends) and SoundSource runs. Only reports."""
+    try:
+        module = duck_module()
+        dir = player_lock().parent
+        if not module.backup_read(dir).get("ducked"):
+            return
+        running, _ = module.lock_check(dir / module.WATCH_LOCK)
+        if running or not module.soundsource_running():
+            return
+        _, rest = module.restore(module.Shortcuts(), dir)
+    # Broad: the switching off itself has happened already and should not end with a traceback
+    except Exception as e:
+        log.error("Restoring in SoundSource did not work: %s", e)
+        return
+    if rest:
+        log.info("%s source(s) in SoundSource still ducked, because they are not playing right "
+                 "now; duck off restores them as soon as they play again", rest)
+
+
+def duck_level_command(arguments: list[str]) -> int:
+    """duck-level [PERCENT] [--json]: how loud other sounds stay while voicemill speaks,
+    0 (silent) to 100 (unchanged), default 50; slider of the app. Applies only when duck is on,
+    and only on this device. Prints the value, with --json as {"duck_level": N}; exit 2 on a
+    wrong call, 1 if the file is not writable."""
+    parser = argparse.ArgumentParser(prog="claude_speak.py duck-level",
+                                     description="Read or set the level of the ducking")
+    parser.add_argument("percent", nargs="?", help="0 to 100; without a value only read")
+    parser.add_argument("--json", action="store_true", help="result as JSON")
+    args = parser.parse_args(arguments)
+    if args.percent is not None:
+        value = args.percent.strip()
+        value = value[:-1].strip() if value.endswith("%") else value
+        if not value or value.strip("0123456789") or int(value) > 100:
+            parser.error(f'"{args.percent}" is not a number from 0 to 100')
+        try:
+            _replace(player_lock().with_name(DUCK_LEVEL), f"{int(value)}\n".encode())
+        except OSError as e:
+            log.error("Level of the ducking not writable: %s", e)
+            return 1
+    value = duck_level_read()
+    print(json.dumps({"duck_level": value}) if args.json
+          else f"Other sounds while speaking at {value} %")
+    return 0
+
+
+def speak_out(payload: dict, text: str, marker: str = "", priority: bool = False,
+              reply: str = "") -> None:
     """Text with voice, session and announcement to the service. marker is the part of the text
-    that comes from a speech marker; only it goes into the history, fixed sentences not."""
+    that comes from a speech marker; only it goes into the history, fixed sentences not, except
+    the fallback sentence of the stop branch. reply is the whole answer there for replay
+    --full."""
     session = str(payload.get("session_id") or "")
     name = announcement(payload) if session and os.environ.get("SPEAK_ANNOUNCE") != "0" else ""
     voice = project_voice(payload)
-    entry_id = history_note(payload, marker, voice) if marker else ""
+    entry_id = history_note(payload, marker, voice, reply=reply) if marker else ""
     render(text, voice, session, name, entry_id, priority)
 
 
@@ -2596,16 +2950,20 @@ def _history_clean(dir: Path) -> None:
 
 
 def history_note(payload: dict, text: str, voice: str, project_name: str | None = None,
-                 silent: str = "") -> str:
+                 silent: str = "", *, reply: str = "") -> str:
     """Text of a speech marker into the history before a device is chosen: so it also lists
     what stayed silent. Returns the ID, empty if nothing was written. An error does not hold
     up the answer. project_name replaces the project from the payload; this is how
-    speech_service.py calls it for jobs of other devices (note_foreign_job). silent notes at
-    once that the answer stays silent (SILENT_PROJECT)."""
+    speech_service.py calls it for jobs of other devices (note_foreign_job), with positions,
+    which is why reply stands behind them only as a keyword. silent notes at once that the
+    answer stays silent (SILENT_PROJECT). reply is the whole answer (only from the stop
+    branch), unfiltered as in the transcript; audible filters per paragraph when reading out."""
     entry_id = f"{time.time_ns()}-{os.getpid()}"
     name = project(payload) if project_name is None else project_name
     entry = {"time": time.time(), "project": name, "voice": voice,
              "source": str(payload.get("session_id") or ""), "text": text, "silent": silent}
+    if reply:
+        entry["reply"] = reply[:REPLY_MAX]
     dir = history_dir()
     try:
         dir.mkdir(parents=True, exist_ok=True)
@@ -2632,6 +2990,100 @@ def history_silent(entry_id: str, reason: str) -> None:
         pass  # deleted in the meantime
     except (OSError, ValueError) as e:
         log.error("History not amended: %s", e)
+
+
+def history_complete(session: str, marker: str, reply: str) -> None:
+    """Adds the whole answer to the entry that Notification, question or approval wrote for the
+    same marker: if the marker sounded before the question already, the stop branch writes no
+    entry of its own. The newest entry of the session with this text, at most one day old;
+    otherwise nothing."""
+    if not (session and marker and reply):
+        return
+    limit = time.time() - 24 * 3600
+    try:
+        entries = history_read()
+    except OSError as e:
+        log.error("History not readable: %s", e)
+        return
+    for entry in entries:
+        if entry["time"] < limit:
+            return
+        if entry.get("source") == session and entry.get("text") == marker:
+            entry_id = entry.pop("id")
+            entry["reply"] = reply[:REPLY_MAX]
+            try:
+                _history_write(history_dir() / f"{entry_id}.json", entry)
+            except OSError as e:
+                log.error("History not amended: %s", e)
+            return
+
+
+def _full_path(session: str) -> Path:
+    return state_dir() / FULL_DIR / _ident(session)
+
+
+def full_record(session: str) -> None:
+    """For the prompt hook: this turn answers /speak full (full_redeem)."""
+    if not session:
+        return
+    target = _full_path(session)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _clear_old(target.parent)
+        target.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+    except OSError as e:
+        log.error("/speak full not recorded: %s", e)
+
+
+def full_forget(session: str) -> None:
+    """For the prompt hook: a new input begins a new turn."""
+    if not session:
+        return
+    try:
+        _full_path(session).unlink(missing_ok=True)
+    except OSError as e:
+        log.error("/speak full not forgotten: %s", e)
+
+
+def full_block(prompt: str, session: str, payload: dict) -> str:
+    """Sentence with which the prompt hook catches /speak full instead of letting Claude write a
+    turn that nobody hears; empty if the input goes to Claude. The mode comes from mode_read as
+    in the stop branch: without a file the Stop hook speaks every marker."""
+    if prompt.lstrip().startswith("$"):
+        # Codex does not load speak.md as a command and does not know the section "With full"
+        return ("Conversation mode: Codex does not have /speak full yet, in the terminal "
+                "replay --full reads the answer out.")
+    mode = mode_read(session)
+    if mode == "off":
+        return "Conversation mode: it is off in this session, /speak turns it on."
+    if mode == "file":
+        return ("Conversation mode: file mode has no /speak full, in the terminal "
+                "replay --full reads the answer out.")
+    if muted_since() is not None:
+        return "Conversation mode: this device is muted, /speak unmute lifts it."
+    name = project(payload)
+    if name and not os.environ.get("SPEAK_REMOTE"):
+        until = project_muted_until(name)
+        if until is not None:
+            return (f"Conversation mode: this project is muted until "
+                    f"{time.strftime('%H:%M', time.localtime(until))}, /speak unmute project "
+                    "lifts it.")
+    return ""
+
+
+def full_redeem(session: str) -> bool:
+    """For the stop branch: whether this turn answered /speak full; the note is gone
+    afterwards."""
+    if not session:
+        return False
+    try:
+        _full_path(session).unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        log.error("/speak full not readable: %s", e)
+        return False
+    return True
 
 
 def history_read() -> list[dict]:
@@ -2681,6 +3133,259 @@ def _preview(text: str) -> str:
     return text[:cut].rstrip(" ,;:-") + " …"
 
 
+# --- Whole answer for listening (audible) -----------------------------------------------
+# Markdown without a parser, standard library only, from Python 3.9. First put code blocks and
+# inline code aside, then the other rules, so that asterisks and underscores in code do not
+# count as emphasis (order as in strip_markdown of Pipecat). Not readaloud.py: in Stimmwerk the
+# speakable() of hoerfassung.py turned "Code" into "Kohd", "Art. Danach" into "Artikel Danach"
+# and paths into chains of the German "or" (measured on Stimmwerk, 2026-12-05); the rules of
+# readaloud.py for printed text (abbreviations, slashes) would misread code and paths the same way
+_CODE_BLOCK = re.compile(r"^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\1[ \t]*$|\Z)", re.M | re.S)
+_INLINE_CODE = re.compile(r"`([^`\n]+)`")
+_SLOT = "\x01"  # encloses the number of an inline code put aside
+_CODE_LINE = "\x00"  # a line that stands for a code block
+# Escaped characters (\* \_ \|) as characters from the private use area until the end, so that
+# they become neither emphasis nor a table cell
+_ESCAPED = {"*": "\U0000E000", "_": "\U0000E001", "|": "\U0000E002"}
+_TABLE_DIVIDER = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
+_LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[([ xX])\]\s+)?(.*)$")
+_HEADING = re.compile(r"^\s*#{1,6}\s+(.*?)\s*#*\s*$")
+_RULE = re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$")
+# Emoji and pictographs that say nothing; ✅, ❌ and ⚠ in tables say yes, no, warning
+_EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿⬀-⯿\U0000FE0F\U0000200D]")
+_CELL_SIGNS = (("✅", "yes"), ("✔\U0000FE0F", "yes"), ("✔", "yes"), ("❌", "no"), ("✖", "no"),
+               ("⚠\U0000FE0F", "warning"), ("⚠", "warning"))
+# Abbreviations whose periods would otherwise count as the end of a sentence; etc. and et al.
+# often stand at the end of a sentence
+_ABBREVIATIONS = (
+    (r"\be\.\s?g\.", "for example"), (r"\bi\.\s?e\.", "that is"),
+    (r"\bvs\.", "versus"), (r"\bapprox\.", "approximately"),
+    (r"\bincl\.", "including"), (r"\bcf\.", "compare"), (r"\besp\.", "especially"),
+    (r"\bresp\.", "respectively"),
+)
+_ABBREVIATIONS_SENTENCE_END = ((r"\betc\.", "et cetera"), (r"\bet al\.", "and others"))
+_COUNT_WORDS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
+
+
+def _inline_code(code: str) -> str:
+    """Inline code for listening: words stay, of a path and file:line the last part without
+    line and extension, underscore and hyphen as spaces; commands, hashes and everything with
+    special characters is dropped."""
+    code = code.strip()
+    if re.fullmatch(r"[0-9a-f]{7,}", code):
+        return ""
+    if re.search(r"\s", code) and re.search(r"(^|\s)--?\w|[|=$<>&;]", code):
+        return ""
+    # file:line only after an extension, otherwise it would hit times like 17:30
+    code = re.sub(r"(\.[A-Za-z]{1,6}):\d+(?:-\d+)?$", r"\1", code)
+    if "/" in code:
+        parts = [t for t in code.split("/") if t]
+        code = parts[-1] if parts else ""
+    code = code.strip("~.-_")
+    code = re.sub(r"\(\)$", "", code)
+    code = re.sub(r"(?<=[A-Za-z0-9])\.[A-Za-z]{1,6}$", "", code)
+    code = re.sub(r"(?<=\w)[_-]+(?=\w)", " ", code)
+    if re.search(r"[^\w\s.,:]", code):
+        return ""
+    return code.strip(" _")
+
+
+def _without_markup(line: str, codes: list[str]) -> str:
+    """Emphasis, links, images, footnotes and HTML out of a line; inline code back."""
+    t = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
+    t = re.sub(r"<https?://[^>]*>", "", t)
+    t = re.sub(r"https?://\S+", "", t)
+    t = re.sub(r"\[\^[^\]]+\]", "", t)
+    t = re.sub(r"<br\s*/?>", ", ", t, flags=re.I)
+    t = re.sub(r"</?[A-Za-z][^>]*>", "", t)
+    t = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m.group(1) or m.group(2), t)
+    t = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"\1", t)
+    t = re.sub(r"(?<![\w_])_(?!\s)(.+?)(?<!\s)_(?![\w_])", r"\1", t)
+    t = re.sub(r"~~(.+?)~~", r"\1", t)
+    t = t.replace("→", ",").replace("⇒", ",")
+    t = re.sub(rf"{_SLOT}(\d+){_SLOT}", lambda m: _inline_code(codes[int(m.group(1))]), t)
+    t = re.sub(r"\(\s*\)", "", t)
+    # If the code before "-dir" was dropped, "dir" stays
+    t = re.sub(r"(?<![\w-])-(?=[^\W\d_])", "", t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+    for char, substitute in _ESCAPED.items():
+        t = t.replace(substitute, char)
+    return " ".join(t.split())
+
+
+def _sentence(text: str) -> str:
+    """Text with a punctuation mark at the end; empty stays empty. A punctuation mark before a
+    closing quotation mark or parenthesis counts."""
+    text = text.strip(" ,;")
+    core = text.rstrip("“”\"'’»«)")
+    if core and core[-1] not in ".!?:…":
+        text += "."
+    return text
+
+
+def _table(lines: list[str], codes: list[str]) -> str:
+    """Table as sentences: per row the first cell as the label, the others as header: value;
+    with two columns "label: value." More than AUDIBLE_TABLE_MAX rows only named."""
+    def cells(line: str) -> list[str]:
+        line = line.strip()
+        if line.startswith("|"):
+            line = line[1:]
+        if line.endswith("|"):
+            line = line[:-1]
+        values = []
+        for cell in line.split("|"):
+            for char, word in _CELL_SIGNS:
+                cell = cell.replace(char, f" {word} ")
+            values.append(_EMOJI.sub("", _without_markup(cell, codes)).strip(" ,"))
+        return values
+
+    header = cells(lines[0])
+    data = [cells(z) for z in lines[2:]]
+    if len(data) > AUDIBLE_TABLE_MAX:
+        return AUDIBLE_TABLE_LARGE.format(len(data))
+    sentences = []
+    for values in data:
+        parts = [(header[i] if i < len(header) else "", w) for i, w in enumerate(values) if w]
+        if not parts:
+            continue
+        if len(values) == 2 and values[0] and values[1]:
+            sentences.append(_sentence(f"{values[0]}: {values[1]}"))
+            continue
+        first = values[0] if values and values[0] else ""
+        rest = [f"{k}: {w}" if k else w for k, w in (parts[1:] if first else parts)]
+        sentences.append(" ".join(_sentence(t) for t in ([first] if first else []) + rest))
+    return " ".join(sentences)
+
+
+def _abbreviations(text: str) -> str:
+    for pattern, word in _ABBREVIATIONS:
+        text = re.sub(pattern, word, text)
+    for pattern, word in _ABBREVIATIONS_SENTENCE_END:
+        # If a new sentence or the end follows, the period was also the end of the sentence
+        text = re.sub(pattern + r"(?=\s+[A-Z]|\s*$)", word + ".", text)
+        text = re.sub(pattern, word, text)
+    return text
+
+
+def _shorten(blocks: list[str]) -> list[str]:
+    """At most AUDIBLE_WORDS_MAX words, at a sentence boundary; from AUDIBLE_DURATION_FROM the
+    estimated duration in front."""
+    words = sum(len(b.split()) for b in blocks)
+    if words > AUDIBLE_WORDS_MAX:
+        shortened, number = [], 0
+        for block in blocks:
+            sentences = re.split(r"(?<=[.!?:])\s+", block)
+            keep = []
+            for sentence in sentences:
+                if number + len(sentence.split()) > AUDIBLE_WORDS_MAX:
+                    break
+                keep.append(sentence)
+                number += len(sentence.split())
+            if keep:
+                shortened.append(" ".join(keep))
+            if len(keep) < len(sentences):
+                break
+        blocks = [*shortened, AUDIBLE_REST]
+        words = number
+    if words >= AUDIBLE_DURATION_FROM:
+        minutes = max(2, round(words / AUDIBLE_WORDS_PER_MINUTE))
+        blocks = [AUDIBLE_DURATION.format(_COUNT_WORDS.get(minutes, str(minutes))), *blocks]
+    return blocks
+
+
+def audible(reply: str) -> str:
+    """Whole answer (Markdown) for listening: without speech marker and code blocks, tables and
+    lists as sentences, inline code after _inline_code, paragraphs suspected of credentials left
+    out, at most AUDIBLE_WORDS_MAX words. Paragraphs separated by blank lines, as the service
+    reads them (qwen.read_paragraphs)."""
+    text = re.sub(r"<!--.*?(?:-->|\Z)", "", reply.replace("\r\n", "\n"), flags=re.S)
+    text = _CODE_BLOCK.sub(f"\n\n{_CODE_LINE}\n\n", text)
+    codes: list[str] = []
+
+    def aside(hit: re.Match) -> str:
+        codes.append(hit.group(1))
+        return f"{_SLOT}{len(codes) - 1}{_SLOT}"
+
+    text = _INLINE_CODE.sub(aside, text)
+    text = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>~])",
+                  lambda m: _ESCAPED.get(m.group(1), m.group(1)), text)
+    lines = text.split("\n")
+    blocks: list[str] = []
+    paragraph: list[str] = []
+    items: list[str] = []
+
+    def paragraph_close() -> None:
+        if paragraph:
+            raw = " ".join(paragraph)
+            if secret_suspected(raw):
+                blocks.append(AUDIBLE_SKIPPED)
+            else:
+                sentence = _sentence(_EMOJI.sub("", _without_markup(raw, codes)))
+                if sentence:
+                    blocks.append(sentence)
+            paragraph.clear()
+        if items:
+            if secret_suspected(" ".join(items)):
+                blocks.append(AUDIBLE_SKIPPED)
+            else:
+                sentences = []
+                for item in items:
+                    hit = _LIST_ITEM.match(item)
+                    check, content = (hit.group(1), hit.group(2)) if hit else (None,
+                                                                               item)
+                    sentence = _sentence(_EMOJI.sub("", _without_markup(content, codes)))
+                    if sentence and check is not None:
+                        sentence = ("done: " if check.strip() else "open: ") + sentence
+                    if sentence:
+                        sentences.append(sentence)
+                if sentences:
+                    blocks.append(" ".join(sentences))
+            items.clear()
+
+    i = 0
+    while i < len(lines):
+        line = re.sub(r"^\s*(>\s?)+", "", lines[i])
+        if line.strip() == _CODE_LINE:
+            paragraph_close()
+            if not blocks or blocks[-1] != AUDIBLE_CODE_BLOCK:
+                blocks.append(AUDIBLE_CODE_BLOCK)
+        elif (line.strip().startswith("|") and i + 1 < len(lines)
+              and _TABLE_DIVIDER.match(lines[i + 1])):
+            paragraph_close()
+            table = [line, lines[i + 1]]
+            i += 2
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                table.append(lines[i])
+                i += 1
+            if secret_suspected("\n".join(table)):
+                blocks.append(AUDIBLE_SKIPPED)
+            else:
+                sentences = _table(table, codes)
+                if sentences:
+                    blocks.append(sentences)
+            continue
+        elif _HEADING.match(line):
+            paragraph_close()
+            title = _sentence(_EMOJI.sub("", _without_markup(_HEADING.match(line).group(1),
+                                                             codes)))
+            if title:
+                blocks.append(title)
+        elif _RULE.match(line) or not line.strip():
+            paragraph_close()
+        elif _LIST_ITEM.match(line):
+            if paragraph:
+                paragraph_close()
+            items.append(line)
+        elif items:
+            items[-1] += " " + line.strip()  # continuation of the list item
+        else:
+            paragraph.append(line.strip())
+        i += 1
+    paragraph_close()
+    blocks = [_abbreviations(b) for b in blocks]
+    return "\n\n".join(_shorten(blocks))
+
+
 def history_command(arguments: list[str]) -> int:
     """history: list of the spoken answers, newest first; --delete deletes them.
     Exit 0, 1 for an unreadable history, 2 for a wrong call. With --json always one line
@@ -2725,7 +3430,8 @@ def history_command(arguments: list[str]) -> int:
         print(json.dumps({"ok": True, "more": len(entries) - len(shown), "entries": [
             {"id": e["id"], "when": _when(e["time"], now),
              "project": str(e.get("project") or ""), "preview": _preview(e["text"]),
-             "text": e["text"], "silent": str(e.get("silent") or "")} for e in shown]},
+             "text": e["text"], "silent": str(e.get("silent") or ""),
+             "full": bool(e.get("reply"))} for e in shown]},
             ensure_ascii=False))
         return 0
     if not shown:
@@ -2735,15 +3441,19 @@ def history_command(arguments: list[str]) -> int:
     for number, e in enumerate(shown, 1):
         project_name = str(e.get("project") or "")
         silent = "(not played) " if e.get("silent") else ""
-        print(f"{number:>3}  {_when(e['time'], now):>12}  "
+        full = "+" if e.get("reply") else " "
+        print(f"{number:>3}{full} {_when(e['time'], now):>12}  "
               f"{project_name:<{width}}  {silent}{_preview(e['text'])}")
+    if any(e.get("reply") for e in shown):
+        print("\n+ whole answer in the history, replay --full N reads it out")
     return 0
 
 
-def history_play(entry: dict) -> int:
+def history_play(entry: dict, text: str | None = None) -> int:
     """Render an entry anew, through the device choice like an answer: whoever clicks in the
     menu has just used the device. Voice from the entry, tempo and volume as set, source
-    HISTORY_SOURCE (stop word and key-stop hit it), no announcement, no new entry."""
+    HISTORY_SOURCE (stop word and key-stop hit it), no announcement, no new entry.
+    text replaces the text of the entry (the whole answer from audible)."""
     if muted_since() is not None:
         log.error("This device is muted, /speak unmute lifts it")
         return 1
@@ -2752,21 +3462,27 @@ def history_play(entry: dict) -> int:
     available = available_voices()
     if available and voice not in available:
         voice = default
-    return render(entry["text"], voice, HISTORY_SOURCE)
+    return render(entry["text"] if text is None else text, voice, HISTORY_SOURCE)
 
 
 def replay_command(arguments: list[str]) -> int:
     """replay: without an argument the last output of this device (last.pcm), with N or
-    --id an entry of the history, rendered anew. Exit 0, 1 error, 2 wrong call."""
+    --id an entry of the history, rendered anew; with --full the whole answer of the entry
+    (without N the newest), prepared with audible. Exit 0, 1 error, 2 wrong call."""
     parser = argparse.ArgumentParser(prog="claude_speak.py replay",
                                      description="an earlier answer once more")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("number", nargs="?", type=int,
                        help="entry of the history, 1 is the newest")
     group.add_argument("--id", help="entry of the history with this ID")
+    parser.add_argument("--full", action="store_true",
+                        help="the whole answer instead of the speech marker, without code, at "
+                             f"most about {AUDIBLE_WORDS_MAX} words")
     args = parser.parse_args(arguments)
     if args.number is None and args.id is None:
-        return replay()
+        if not args.full:
+            return replay()
+        args.number = 1
     if args.id is not None and not HISTORY_ID.match(args.id):
         log.error("Not a valid ID: %s", args.id)
         return 1
@@ -2782,9 +3498,21 @@ def replay_command(arguments: list[str]) -> int:
     else:
         entry = entries[args.number - 1] if args.number <= len(entries) else None
     if entry is None:
-        log.error("This entry does not exist in the history (any more)")
+        log.error("The history is empty" if not entries
+                  else "This entry does not exist in the history (any more)")
         return 1
-    return history_play(entry)
+    if not args.full:
+        return history_play(entry)
+    reply = entry.get("reply")
+    if not isinstance(reply, str) or not reply.strip():
+        # Older entries, jobs of other devices and the turn of /speak full
+        log.error("For this entry only the short version is in the history")
+        return 1
+    text = audible(reply)
+    if not text.strip():
+        log.error("There is nothing to read out in this answer")
+        return 1
+    return history_play(entry, text)
 
 
 def notice(payload: dict) -> str:
@@ -3409,6 +4137,51 @@ MICROPHONE_EXEMPT = (f"a program that holds it permanently is exempted by set "
                      f"{MICROPHONE_IGNORE}=… with its bundle ID")
 
 
+def _duck_check() -> str:
+    """Line Ducking in check, if the switch lies. Whether a watch runs, F_GETLK asks on its lock,
+    without taking it: a watch that is just starting would otherwise end with exit 3."""
+    if sys.platform != "darwin":
+        return "ducking other sounds works only on macOS; duck off clears it away"
+    level = f"other sounds while speaking at {duck_level_read()} %"
+    try:
+        module = duck_module()
+        running, _ = module.lock_check(player_lock().with_name(module.WATCH_LOCK))
+        soundsource = module.soundsource_running()
+        rests = soundsource and not getattr(module, "SOUNDSOURCE_DUCKS", True)
+        shortcuts = soundsource and not rests and module.Shortcuts().present()
+    # Broad: a missing or broken duck.py should only change the line
+    except Exception as e:
+        return f"{level}, but duck.py is not loadable ({e})"
+    if rests:
+        return (f"{level}, but SoundSource runs: it plays out the voice itself too, so "
+                "voicemill does not duck while SoundSource runs. The path through the shortcuts "
+                "of SoundSource rests, because on macOS 27.2 every call of a shortcut takes "
+                "memory in a system process that macOS does not free")
+    if soundsource and not shortcuts:
+        return (f"{level}, but SoundSource runs, and the shortcuts for it are missing: without "
+                "them voicemill does not duck while SoundSource runs. duck shortcuts sets them "
+                'up, in the app the entry "Set up shortcuts for SoundSource"')
+    if running:
+        return f"{level}; the Mac app ducks" + (" through SoundSource" if soundsource else "")
+    return (f"{level}, but no watch runs: the ducking works only while the Mac app runs"
+            + ("" if soundsource else " and has access to system audio"))
+
+
+def _soundsource_check() -> str | None:
+    """Line SoundSource in check, if sources are backed up there as ducked, also with the
+    ducking switched off; otherwise None."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        module = duck_module()
+        dir = player_lock().parent
+        running, _ = module.lock_check(dir / module.WATCH_LOCK)
+        return module.backup_describe(dir, running)
+    # Broad: a missing or broken duck.py shows the line Ducking already
+    except Exception:
+        return None
+
+
 def _microphone_check(target: str, status: dict | None) -> tuple[str, bool, bool]:
     """Line Microphone in check, if the switch lies there: (text, problem, notice). If the
     service runs here, its status applies; otherwise microphone.py asks with the Python of the
@@ -3694,6 +4467,17 @@ def check(as_json: bool = False) -> int:
     if microphone_on():
         text, problem, notice = _microphone_check(target, status_here)
         report("Microphone", text, problem, notice)
+    if duck_on():
+        report("Ducking", _duck_check(), notice=True)
+    if marker_show_on():
+        if HOOKS["MessageDisplay"] in registered.get("MessageDisplay", []):
+            report("Marker", "speech marker in apps as a quote line (marker off switches it off)")
+        else:
+            report("Marker", "show the speech marker in apps is on, but the hook MessageDisplay "
+                   "is missing (register --display)", notice=True)
+    soundsource = _soundsource_check()
+    if soundsource:
+        report("SoundSource", soundsource, notice=True)
 
     if as_json:
         # hooks_core: the hook scripts that settings.json calls. For sample, mute, replay and
@@ -3720,6 +4504,9 @@ HOOK_FIELDS: dict[str, dict] = {
     "PreToolUse": {"async": True},
     "PermissionRequest": {"async": True},
     "StopFailure": {"async": True},
+    # Not asynchronous: Claude Code shows what the hook prints. A short deadline, because the
+    # display waits; after it the original applies
+    "MessageDisplay": {"timeout": 2},
 }
 NOTIFICATION_MATCHER = "permission_prompt|elicitation_dialog|elicitation_url_dialog"
 MATCHER = {"Notification": NOTIFICATION_MATCHER, "PreToolUse": QUESTION_MATCHER}
@@ -4219,6 +5006,9 @@ def setup(command: str, arguments: list[str]) -> int:
         parser.add_argument("--announce-waiting", action="store_true",
                             help="hooks Notification, PreToolUse and PermissionRequest: notice "
                             "when Claude asks or waits for an approval")
+        parser.add_argument("--display", action="store_true",
+                            help="hook MessageDisplay: be able to show the speech marker in apps "
+                            "like T3 Code (switch: marker on)")
         parser.add_argument("--switch", action="store_true",
                             help="switch entries of another installation to this one")
     parser.add_argument("--apply", nargs="?", const="", default=None, metavar="CHECK_VALUE",
@@ -4243,6 +5033,8 @@ def setup(command: str, arguments: list[str]) -> int:
             events.append("SessionStart")
         if args.announce_waiting:
             events += HOOKS_WAITING
+        if args.display:
+            events += HOOKS_DISPLAY
         new, steps, conflicts = plan_register(data, events, args.switch)
         if in_bundle(REPO) and ("/AppTranslocation/" in str(SCRIPT)
                                 or str(SCRIPT).startswith("/Volumes/")):
@@ -4469,6 +5261,21 @@ def main() -> int:
     if sys.argv[1:2] == ["microphone"]:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         return microphone_command(sys.argv[2:])
+    if sys.argv[1:2] == ["marker"]:
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        return marker_command(sys.argv[2:])
+    # The hook on the way of the display: early and without the settings file, because Claude
+    # Code waits for it; after utf8_on_windows, otherwise Windows would disfigure the non-ASCII
+    # characters of the whole answer
+    if sys.argv[1:2] == ["display"]:
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format=LOG_FORMAT,
+                            datefmt=LOG_TIME)
+        return display_command()
+    if sys.argv[1:2] in (["duck"], ["duck-level"]):
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        if sys.argv[1] == "duck":
+            return duck_command(sys.argv[2:])
+        return duck_level_command(sys.argv[2:])
     # History and replay: the settings file applies, because device choice and player come from it
     if sys.argv[1:2] in (["history"], ["replay"]):
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
@@ -4609,9 +5416,18 @@ def main() -> int:
                               "reason": mute_set(switch == "mute", deadline, not_understood)},
                              ensure_ascii=False))
             return 0
+        # /speak full goes to Claude (speak.md, "With full"), unless nobody heard the answer
+        full = full_from_input(prompt)
+        sentence = full_block(prompt, session, payload) if full else ""
+        if sentence:
+            print(json.dumps({"decision": "block", "reason": sentence}, ensure_ascii=False))
+            return 0
         spoken_forget(session)
         announced_forget(session)
         aborted_forget(session)
+        full_forget(session)
+        if full:
+            full_record(session)
         new = mode_from_input(prompt)
         if new and session:
             try:
@@ -4639,6 +5455,8 @@ def main() -> int:
     # comes before queued answers of other sessions. Only with a fixed sentence, a marker alone is
     # an ordinary answer
     priority = False
+    # Whole answer for the history (replay --full), only from the stop branch
+    for_history = ""
     if args.event == "notification":
         text = notice(payload)
         # First the answer, then the sentence why Claude is waiting; notice checks the mode
@@ -4676,13 +5494,19 @@ def main() -> int:
         text = ""
     else:
         reply = str(payload.get("last_assistant_message", ""))
+        # The answer to /speak full is only the sentence "I am reading … out"; replay --full
+        # should still find the answer before it afterwards
+        if not full_redeem(session):
+            for_history = reply
         found = marker_find(reply)
         text = found or ""
         if text and spoken_by(session, text) == SPOKEN_NOTICE:
             # The marker stood before a question and has already sounded; no new text came
-            # afterwards. No fallback: it would say "Done" although the answer is already spoken
+            # afterwards. No fallback: it would say "Done" although the answer is already spoken.
+            # The entry was written by the hook of the question, the whole answer comes only now
             log.info("Marker already spoken before the question")
             spoken_record(session, text, SPOKEN_STOP)
+            history_complete(session, text, for_history)
             return 0
         if text:
             spoken_record(session, text, SPOKEN_STOP)
@@ -4698,7 +5522,8 @@ def main() -> int:
             # that it can be heard later, a fallback sentence does not play either. In remote
             # mode the computer there checks (PROJECT_VARIABLE)
             if marker:
-                history_note(payload, marker, project_voice(payload), silent=SILENT_PROJECT)
+                history_note(payload, marker, project_voice(payload), silent=SILENT_PROJECT,
+                             reply=for_history)
             log.info("Project %s is muted, the answer stays silent", project_name)
             return 0
         if project_name:
@@ -4714,8 +5539,10 @@ def main() -> int:
                 reason = "Answer without speech marker"
             log_line(f"{reason}, fallback ({_ident(session)})")
             text = FALLBACK
+            # With an entry, so that just this answer can be read out in full
+            marker = FALLBACK if for_history else ""
     if text:
-        speak_out(payload, text, marker, priority)
+        speak_out(payload, text, marker, priority, reply=for_history)
     return 0
 
 

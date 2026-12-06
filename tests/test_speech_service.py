@@ -702,6 +702,9 @@ class PlayerLock(unittest.TestCase):
         self.assertNotEqual(self.played, [])
         # A word instead of a PID: the stop word sends SIGTERM to the PID there
         self.assertEqual(self.while_playing[0].split()[0], self.s.LOCK_HOLDER)
+        # Once the first audio is with the player, the watch ducks at once (duck.py, PLAYING)
+        self.assertEqual(self.while_playing[0].split()[2:], [str(os.getpid()),
+                                                              self.s.LOCK_PLAYING])
         self.assertEqual(self.while_playing[1], "held")
         self.assertFalse(self._locked())
         self.assertFalse(job.result["aborted"])
@@ -1355,7 +1358,9 @@ class MicrophonePause(unittest.TestCase):
         self._watch()
         self.assertTrue(_wait_until(lambda: self.service.pause))
         self.assertEqual(self.service.microphone_busy, ["VoiceMemos"])
-        self.assertTrue(self._busy_for_others())
+        # _pause_begin takes the lock only after pause = True; asked at once, the test failed
+        # on Linux in about one of three runs (Stimmwerk)
+        self.assertTrue(_wait_until(self._busy_for_others))
         status = self.service._handle({"cmd": "status"})["microphone"]
         self.assertEqual((status["on"], status["query"], status["busy"]),
                          (True, "ok", ["VoiceMemos"]))
@@ -2312,6 +2317,9 @@ class Protocol(unittest.TestCase):
     def test_state_file_for_the_app(self):
         # The Mac app shows the state at the symbol, without asking the service in a loop
         file = self.path.with_suffix(".state")
+        # setUp waits only for the socket; run() writes the file after that, read at once the
+        # test failed on Linux in one of nine runs (Stimmwerk)
+        self.assertTrue(_wait_until(file.exists))
         content = json.loads(file.read_text(encoding="utf-8"))
         self.assertEqual(content["pid"], os.getpid())
         self.assertIn(content["state"], ("loading", "ready"))

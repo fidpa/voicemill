@@ -13,8 +13,8 @@ voices unless they say otherwise.
 | Part | File | Task |
 |---|---|---|
 | Speech service | `speak.sh`, `tools/speech_service.py` | keeps the model loaded, speaks sentence by sentence, stop per session |
-| Hook script | `claude_speak.py` | Stop: speech marker from the answer to `speak.sh`, on request over ssh and to the device used last; UserPromptSubmit: `--stop` on a stop word; StopFailure: announcement when an error of the API aborts the turn; SessionStart (optional): mode from the start; PreToolUse, PermissionRequest and Notification (optional): announcement when Claude asks or waits for an approval; Stop and the announcements write every speech marker into the history; `check`: check the setup |
-| Command | `speak.md` | `/speak` turns the mode on, `/speak file` switches to audio files in the answer, `/speak off` turns it off again |
+| Hook script | `claude_speak.py` | Stop: speech marker from the answer to `speak.sh`, on request over ssh and to the device used last; UserPromptSubmit: `--stop` on a stop word; StopFailure: announcement when an error of the API aborts the turn; SessionStart (optional): mode from the start; PreToolUse, PermissionRequest and Notification (optional): announcement when Claude asks or waits for an approval; MessageDisplay (optional): show the speech marker as a quote line in apps like T3 Code; Stop and the announcements write every speech marker into the history, Stop also the whole answer; `replay --full`: the whole answer prepared for listening; `check`: check the setup |
+| Command | `speak.md` | `/speak` turns the mode on, `/speak file` switches to audio files in the answer, `/speak off` turns it off again; `/speak full` lets Claude speak the last answer once in detail |
 
 In conversation mode Claude writes an HTML comment `<!-- speak: … -->` at the end of every
 answer. Only this text is spoken. Without `/speak` there is no marker, and the hooks do
@@ -32,7 +32,8 @@ of only one of them per device.
   (experimental), as for the rest of the repo (without a suitable card: remote mode, below;
   Windows: "On Windows")
 - `./setup.sh` run once
-- Claude Code with hooks (stop hooks get the answer text in the field `last_assistant_message`)
+- Claude Code with hooks (stop hooks get the answer text in the field `last_assistant_message`);
+  for `--display` version 2.1.152 or later (hook MessageDisplay)
 
 ## Setup
 
@@ -67,6 +68,7 @@ stays. Running sessions usually take over changed hooks at once
 |---|---|
 | `--always-on` | also the SessionStart hook (see "Optional: always on" below) |
 | `--announce-waiting` | also the hooks PreToolUse, PermissionRequest and Notification (see "Optional: notice when Claude waits") |
+| `--display` | also the hook MessageDisplay (see "Show the speech marker in apps") |
 | `--switch` | switch entries of another installation (a second clone, the Mac app) to this one; without the option the command reports them as a conflict and changes nothing |
 | `--apply [CHECK_VALUE]` | write; without a check value with the state at the call |
 | `--json` | result as JSON, for the Mac app |
@@ -96,6 +98,10 @@ Replace `<REPO>` by the absolute path of this repo:
     "command": "<REPO>/.venv/bin/python <REPO>/integrations/claude-code/claude_speak.py abort"}]}]
 }
 ```
+
+With `--display` comes `"MessageDisplay": [{"hooks": [{"type": "command", "timeout": 2,
+"command": "… claude_speak.py display"}]}]`, without `async`: Claude Code shows what the hook
+prints.
 
 `async` on the stop hook does not hold Claude Code up while the job is handed over.
 StopFailure is not required, but `register` always registers it (see "Abort by an error"); if a
@@ -150,7 +156,8 @@ The UserPromptSubmit hook records the mode that `/speak` sets per session in a f
 (`voicemill/mode/` under `XDG_RUNTIME_DIR`, otherwise `~/.cache`; the next write clears away
 files older than 30 days). On compaction and on resume the session ID stays the same, and the
 SessionStart hook prints the recorded mode: after `/speak off` no context, after `/speak file`
-the section "With file" together with the rules "Brief" and "Natural". At the first start of
+the section "With file" together with the rules "Brief", "Natural" and "When it is up to you".
+At the first start of
 a session the SessionStart hook creates the file with "on". A fork (`--fork-session`,
 `/branch`, `/fork`, a session that moves to the background) gets a new session ID, but its
 transcript contains the history of the original session; the hook then reads the mode from
@@ -228,12 +235,15 @@ such as `sk-…` or `ghp_…`, `Bearer` with a value, a private key, `password:`
 contains a digit, long hex or Base64 strings), the hook speaks the fixed sentence instead:
 "Claude has a question for you.", for an approval the sentence without the description, for an
 answer "Done, the answer is in the text." Such a marker does not go into the history, a line in
-`playback.log` notes it. The patterns are a list of known forms; what resembles none of them the
+`playback.log` notes it; after `/speak full` the sentence thus replaces the whole long version.
+`replay --full` checks per paragraph and leaves out only the paragraph that looks suspicious
+("A paragraph is left out."). The patterns are a list of known forms; what resembles none of them the
 hook speaks.
 
 All three speak only when the session is in conversation mode. They read that from the file of
 the UserPromptSubmit hook (above), and only without it from the transcript: there the last call
-of `/speak` or the context of the SessionStart hook counts. After `/speak off` and `/speak file`
+of `/speak` (without `mute`, `unmute` and `full`, which do not change the mode) or the context
+of the SessionStart hook counts. After `/speak off` and `/speak file`
 they stay silent. Limit of the fallback: the format of the transcript is not documented, and if
 it changes, the announcement stays silent without the file. The notice after 60 seconds without
 input (`idle_prompt`) `notification` does not speak, it would otherwise follow every spoken
@@ -273,6 +283,7 @@ takes over the next start.
 | Abort the output | enter only a stop word: "Shh", "Shush", "Hush" or "Quiet", punctuation does not matter; Claude does not get it. Or `./speak.sh --stop` |
 | All sessions on all devices silent, say for a meeting | `/speak mute`, with a deadline `/speak mute 1h` or `/speak mute until 17:30`; back with `/speak unmute`. Claude gets neither, see below |
 | Stop hearing one project for a while, keep hearing the others | `/speak mute project 30m` for the project of this session, back with `/speak unmute project`; in the Mac app the menu "Projects". Questions, approvals and aborts come through, see below |
+| Hear the last answer in full, say when you are not at the screen | `/speak full`: Claude speaks it once in detail, up to about 600 words, tables as sentences; the mode stays. In mode off, in file mode, on a muted device or project only the hook answers. Without a turn of Claude: `replay --full` (see history) or in the Mac app ⌥ in the menu "History" |
 | Ask further | just type: the running answer finishes speaking, the next one follows |
 | End the service | `./speak.sh --quit`; otherwise it ends 20 minutes after the last job (inputs without a spoken answer do not count; adjustable with `SPEECH_SERVICE_IDLE`) |
 
@@ -322,7 +333,8 @@ when the long answer was computed completely already, and on an M1 Mac after 11 
 instead of about 60. Limits: the priority applies only where the service plays itself (without
 device choice, or the device choice picks `here`). In remote mode, on another device of the
 device choice and on Windows the locks at the player order the sequence, there it stays one after
-another. "Replay" after a paused answer plays only its last part; the whole one is in the history
+another. A whole answer (`/speak full`, `replay --full`) lasts up to about four minutes there,
+and a question waits that long behind it. "Replay" after a paused answer plays only its last part; the whole one is in the history
 (`replay --id`). A stop word in the session of the paused answer hits its rest, not the
 announcement that is sounding.
 
@@ -410,7 +422,8 @@ following is different:
 - **`$speak` instead of `/speak`.** Codex takes every input with `/` at the start as a command of
   its own and rejects `/speak` before a hook sees it. `$speak` with the same arguments (`off`,
   `file`, `mute`, `unmute`, also `mute project`) Codex passes on unchanged. The hook script recognizes both forms when
-  they are the whole input.
+  they are the whole input. `$speak full` does not exist in Codex, the hook answers it with a
+  sentence.
 - **The SessionStart hook is required.** Codex does not know the command `speak.md`, the rules
   for the marker come only through the SessionStart hook. `$speak` therefore turns it on again
   only in a session that knows them already.
@@ -419,6 +432,8 @@ following is different:
   you have checked and approved them in `/hooks`.
 - **No announcement while waiting.** Notification does not exist in Codex. `question` and
   `approval` are not checked there.
+- **No speech marker as a quote line.** MessageDisplay does not exist in Codex, `marker on` has
+  no effect there.
 - **Hooks in `~/.codex` also apply to `codex exec`.** A script that calls Codex without an
   interface would then get the rules and speak its answers. Such calls set `SPEAK_OFF=1`; Codex
   passes its environment on to the hooks.
@@ -733,6 +748,7 @@ Three commands for keyboard shortcuts on the device that plays. They read no std
 |---|---|
 | `python3 <REPO>/integrations/claude-code/claude_speak.py key-stop` | ends what is playing on this device: the player that holds the lock and, where the service runs, its own playback. Waiting answers stay |
 | `python3 <REPO>/integrations/claude-code/claude_speak.py replay` | plays the last answer this device played once more, under the same lock; returns at once. Not on a muted device. Older answers: history (below) |
+| `python3 <REPO>/integrations/claude-code/claude_speak.py replay --full` | reads out the whole newest answer in the history, prepared for listening (history, below); on the computer that runs Claude Code |
 | `python3 <REPO>/integrations/claude-code/claude_speak.py key-mute` | flips the mute switch like `/speak mute` and `/speak unmute`, depending on whether this device is muted right now (an expired deadline counts as unmuted), and prints the message. It mutes with `SPEAK_MUTE_DURATION` from the settings file, otherwise without a deadline. With a duration (`key-mute 30m`, `key-mute until 17:30`, as with `/speak mute`) it always mutes, with this deadline from now on; what is not a duration switches nothing and ends with exit 2. It reads the devices from the settings file and from `settings.json`; ssh must go through without a prompt |
 
 The volume of this device is set by
@@ -761,6 +777,55 @@ adds Homebrew to PATH itself, because the app starts without it. The labels in t
 differ depending on the macOS version.
 
 **Linux with GNOME:** Settings, Keyboard, "Custom Shortcuts", with the same command.
+
+## Show the speech marker in apps
+
+In the terminal the speech marker stands as an HTML comment under the answer. Apps that embed
+Claude Code and render Markdown, such as T3 Code, hide it. Whoever wants to see there what
+voicemill reads out turns on the quote line:
+
+```bash
+.venv/bin/python integrations/claude-code/claude_speak.py register --display   # show
+.venv/bin/python integrations/claude-code/claude_speak.py register --display --apply <check value>
+.venv/bin/python integrations/claude-code/claude_speak.py marker on
+```
+
+`register --display` registers the hook MessageDisplay (together with the other options that
+apply already, such as `--always-on`), `marker on` and `marker off` switch it, in the Mac app
+the entry "Show the speech marker in apps" under "Conversation mode". The app then shows under
+the answer, instead of the invisible marker, a line `> 🔊 …` with the spoken text. Only the
+marker that is also spoken is reshaped; text before or after it is separated by a blank line.
+An empty marker, one in a quote and one after an unclosed comment stay as they are.
+
+- **Only in apps.** The hook acts only when Claude Code sends a message at once, as through the
+  Agent SDK. The terminal sends line by line, there the marker stays raw. With
+  `"verbose": true` the terminal draws the finished answer from the original anyway (measured
+  in Stimmwerk on 2026-12-06 with Claude Code 2.1.337).
+- **Cost.** Claude Code waits for the hook at every batch of lines in the terminal, even when
+  `marker off` applies: about 0.06 s per line (measured in Stimmwerk), more on Windows. That is
+  why `--display` is not part of the base setup.
+- **Applies where Claude Code runs.** The hook reads the file `~/.cache/voicemill/marker` on the
+  device of the session. If T3 Code works in an environment on a server, the switch applies
+  there, not on the Mac.
+- **Programs using the Agent SDK** get the reshaped text with `marker on`. A service with
+  `SPEAK_OFF=1` stays untouched.
+- **Limits.** With `--resume` the restored history does not pass through the hook. If another
+  program registers a second MessageDisplay hook, the one that answers last wins.
+- **To remove only this hook:** delete the entry `MessageDisplay` in `~/.claude/settings.json` by
+  hand; `unregister` takes out all hooks.
+
+## Lower other sounds
+
+Only with the Mac app, off by default. Turned on in the menu of the app ("Lower other sounds")
+or with `claude_speak.py duck on`; the slider "Other sounds" or `duck-level 0` to
+`duck-level 100` says how loud other programs stay while voicemill speaks (default 50, about
+12 dB quieter). Both apply only to the device on which the files lie, and there to everything
+that sounds under the lock of the player: own answers, answers of other computers and replay.
+How the app ducks is in [app/README.md](../../app/README.md). While SoundSource runs, the
+ducking rests; the path through its sliders rests too, the reason is there. If an earlier version
+ducked programs there, `duck off` restores them if no watch runs, otherwise the watch does.
+`duck shortcuts` sets up nothing in this version and says why. Without the running app, on
+Linux and on Windows nothing ducks.
 
 ## Pause while the microphone is busy
 
@@ -823,14 +888,28 @@ the announcement "From …". The other device needs no update for that; without 
 (`SPEAK_ANNOUNCE=0` there) only the project is missing. If the other device renders an entry of
 its history anew (`replay N`), the Mac creates no new one for it. Answers that stayed silent there the Mac
 does not compute and therefore does not know. Fixed sentences such as "Claude is waiting for
-your approval." and the fallback without a marker do not go in.
+your approval." do not go in. The fallback sentence of an answer without a marker goes in, so
+that just this answer can be read out in full.
+
+**Whole answer.** The stop hook writes the whole answer into the entry along with the marker,
+also for a muted project and after a question whose marker sounded already. Not for the turn of
+`/speak full`, whose answer is only one sentence, and not for jobs of other devices: their
+whole answer lies in the history of the device on which the session ran. `replay --full`
+prepares it for listening: without speech marker and code blocks ("There is a code block in the
+text."), tables up to eight rows as sentences (larger ones only named), lists and headings as
+sentences. Of inline code the words stay, of paths the last part; commands, hashes and
+expressions with special characters are dropped, the sentence keeps a gap there. Read out are
+at most about 600 words, about four minutes, then "The rest is in the text."; from 300 words a
+sentence names the duration first. In the Mac app ⌥ turns every entry in the menu "History"
+into "read in full", or into "short version only" where the whole answer is missing.
 
 | Command | Effect |
 |---|---|
-| `claude_speak.py history` | lists the entries, newest first, with number, time, project and beginning of the text |
-| `claude_speak.py history --json [--count N]` | the same as one JSON line, for the Mac app |
+| `claude_speak.py history` | lists the entries, newest first, with number, time, project and beginning of the text; "+" after the number means: whole answer there |
+| `claude_speak.py history --json [--count N]` | the same as one JSON line, for the Mac app, with the field `full` |
 | `claude_speak.py replay N` | renders entry N anew (1 is the newest) |
 | `claude_speak.py replay --id ID` | renders the entry with this ID anew |
+| `claude_speak.py replay --full [N \| --id ID]` | reads out the whole answer of the entry, without N that of the newest; if it is missing there, the command says so instead of taking an older one |
 | `claude_speak.py history --delete` | deletes the whole history |
 
 What plays is not the sound of back then but the text rendered anew: with the voice of the
@@ -843,8 +922,10 @@ applies here too, stop word and `key-stop` abort. On Windows the history works a
 
 The history lies in `~/.cache/voicemill/history/` on the computer that runs Claude Code, one
 file per answer with mode 600, the directory with 700. What is older than seven days is deleted
-by the next write; at about 250 answers a day that is about 1 MB. The texts are answers of
-Claude from your projects. They do not leave the computer, but a backup such as Time Machine
+by the next write. Measured in Stimmwerk on 2026-12-05 there were 877 entries in seven days,
+3.5 MB on disk, because every file takes at least one block; with the whole answer (median
+about 1.6 KB) it becomes a bit more. The texts are answers of Claude from your projects, the
+whole answer as it also stands in the transcript. They do not leave the computer, but a backup such as Time Machine
 takes them along as long as `~/.cache` is included in it.
 
 ## On the phone: file instead of sound (`/speak file`)
@@ -912,6 +993,9 @@ under `env`, over that those before the command of the stop hook. Per line it re
 | `Mute` | as a notice every muted device, since when and until when, and an expired deadline whose file still lies there; as a notice every muted project with its deadline (only on the device that computes), as an error an unreadable `muted-projects`; as an error a `SPEAK_MUTE_DURATION` in the file that is not a duration, as a notice one in `settings.json`, where it does not apply |
 | `Volume` | as a notice a volume of this device below 100 %, at 0 % with "so silent" |
 | `Microphone` | only with `microphone on`: whether the service here has paused right now and because of which program, otherwise what `microphone.py` reports; as a notice where the pause does not work (no own service, no macOS 14.2 or later) or a running service does not know it yet; as an error a core without `microphone.py` |
+| `Ducking` | only with `duck on`, as a notice: how loud other sounds stay while speaking and whether the Mac app ducks right now; without a running watch, that it works only with the app; with SoundSource running, that it rests and why; outside macOS, that it does not work there |
+| `Marker` | only with `marker on`: that the speech marker appears as a quote line in apps, as a notice if the hook MessageDisplay is missing |
+| `SoundSource` | also without `duck on`, as a notice: programs that are backed up as ducked in SoundSource, with the value before, and who restores them; after 30 minutes without success, that the sliders are to be checked by hand |
 
 The comparison runs per variable between the hooks that use it: `SPEAK_REMOTE` and
 `SPEAK_REMOTE_REPO` between Stop, StopFailure, UserPromptSubmit and the announcements while
@@ -955,7 +1039,8 @@ sets its check mark from it. For `SPEAK_MUTE_DURATION` only the file applies.
 | No sound although the service runs | The answer carries no speech marker | call `/speak` again |
 | Output breaks off in the middle of a sentence | stop word, or `SPEAK_INTERRUPT=1` and a new input or the report of a background agent in the same session | intended with the stop word; otherwise remove `SPEAK_INTERRUPT` |
 | The voice lags behind the text | several inputs in a short time, the answers are queued | "Shh" empties the queue of the session |
-| The speech marker is visible in the window | the interface does not hide HTML comments | display only |
+| The speech marker is visible in the window | the terminal does not hide HTML comments | display only; in apps like T3 Code it is invisible, except with `marker on` |
+| `marker on`, but no line with 🔊 in T3 Code | hook MessageDisplay missing, Claude Code older than 2.1.152, or the marker stands in a quote or after an open comment | `check` (line `Marker`), `register --display` |
 | Remote mode: no sound | Mac not reachable, ssh asks for a password, or no player found | read `playback.log`; `echo "This is a sentence from the Mac." \| ssh <MAC> '<REPO>/speak.sh --deliver -' \| <player>` by hand |
 | Device choice: sound on the wrong device or none | idle times other than expected, device does not answer, or all over `SPEAK_IDLE` | read the line `Device choice:` in `playback.log` |
 | `playback.log`: `Playback on … aborted after … (upper limit)`, `Player ssh ended with 255` or `speak.sh on … did not end … after the player, ended` | The device fell asleep during playback, or the connection broke. ssh gives up after about 15 s, otherwise the playback ends at the latest at the upper limit (two minutes plus a quarter second per character) | nothing to do, the next answer plays again; if it happens often, check the sleep settings of the device |

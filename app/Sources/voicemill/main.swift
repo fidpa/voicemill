@@ -5,7 +5,7 @@
 // ~/Library/Caches/voicemill/speech_service.sock, which a clone and the hooks use as well. Built
 // by app/build.sh with xcrun swiftc, without an Xcode project. Texts are in Texts.swift, names
 // and paths in Identity.swift, the symbol in Symbol.swift, the menu in MenuBar.swift, the setup
-// window in Setup.swift.
+// window in Setup.swift, the lowering of other sounds in Ducker.swift.
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -13,6 +13,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.start()
+    }
+
+    /// Stop the watch of the ducking and dissolve a tap; if the app ended without that, the
+    /// tap ends with it, and the watch notices it by the parent process
+    func applicationWillTerminate(_ notification: Notification) {
+        menu.beforeEnd()
     }
 }
 

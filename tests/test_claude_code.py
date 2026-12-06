@@ -28,7 +28,7 @@ sys.path.insert(0, str(SCRIPT.parent))
 # kept running this way for 20 minutes each). The class Prestart turns it on again for itself
 os.environ["SPEAK_PRESTART"] = "0"
 
-from claude_speak import announcement, secret_suspected, spoken_text  # noqa: E402
+from claude_speak import announcement, audible, secret_suspected, spoken_text  # noqa: E402
 
 # How the context of the SessionStart hook stands in the transcript of a session
 START = {"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [
@@ -55,7 +55,7 @@ def _ps_works() -> bool:
 PS_WORKS = _ps_works()
 
 # Which speech marker counts: name, answer, spoken text, recognized (marker_find not None).
-# The column "recognized" also says which marker a display might hide
+# Only a recognized marker may be reshaped by the display (marker_as_quote, QUOTE_CASES)
 FENCE3 = "```"
 MARKER_CASES = (
     ("simple", "Text\n\n<!-- speak: Done. -->", "Done.", True),
@@ -91,6 +91,35 @@ MARKER_CASES = (
      "<!-- speak: Real. -->", "Real.", True),
     ("last-of-many", "<!-- speak: old -->\nText\n<!-- Speak : new -->", "new", True),
 )
+# What the hook display makes of a recognized marker, whole text; None: no output, the app shows
+# the original. Cases of MARKER_CASES missing here are not recognized
+QUOTE_CASES = {
+    "simple": "Text\n\n> 🔊 Done.",
+    "multiline": "Table\n\n> 🔊 First sentence. Second sentence.",
+    "stimmwerk": "Text\n> 🔊 The tests are green.",
+    "crlf": "Text\r\n" + FENCE3 + "\r\n<!-- speak: Example. -->\r\n" + FENCE3
+            + "\r\n> 🔊 Real.\r\n",
+    "indented": "- Point\n\n  > 🔊 In the list.\n\nMore text.",
+    # Text before it: a blank line, so that "Done." stays and the quote line is one of its own
+    "inline": "Done.\n\n> 🔊 Done.",
+    "mention-open": "The marker `<!-- speak: …` starts like this.\n\n> 🔊 Real.",
+    # The open comment at the start of a line begins an HTML block that would end at the close
+    # of the marker; without the close it would swallow the quote line
+    "open-at-line-start": None,
+    # Text after it: a blank line, otherwise in Markdown it would still belong to the quote
+    "mention-after-real": "> 🔊 Real.\n\nThe marker `<!-- speak: … -->` explains",
+    "empty-body": None,
+    "no-fence-line": f"{FENCE3}x` is no fence\n> 🔊 Real.",
+    "fenced-then-real": f"{FENCE3}\n<!-- speak: Example. -->\n{FENCE3}\n\n> 🔊 Real.",
+    "last-of-many": "<!-- speak: old -->\nText\n> 🔊 new",
+}
+# Cases only for the display: name, answer, displayed text or None
+QUOTE_EXTRA = (
+    ("quote-at-end", "Text\n> <!-- speak: In the quote. -->", None),
+    ("tab-at-end", "Text\n\t<!-- speak: Indented. -->", "Text\n> 🔊 Indented."),
+    ("text-in-the-line", "<!-- speak: First. --> and on", "> 🔊 First.\n\nand on"),
+    ("over-code-block", f"<!-- speak: a\n{FENCE3}\nx\n{FENCE3}\n-->", None),
+)
 
 
 class Marker(unittest.TestCase):
@@ -100,6 +129,20 @@ class Marker(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertEqual(spoken_text(reply), spoken)
                 self.assertEqual(marker_find(reply) is not None, recognized)
+
+    def test_quote_line(self):
+        from claude_speak import marker_as_quote, marker_locate
+        for name, reply, _, recognized in MARKER_CASES:
+            with self.subTest(case=name):
+                self.assertEqual(name in QUOTE_CASES, recognized)
+                self.assertEqual(marker_as_quote(reply), QUOTE_CASES.get(name))
+                position = marker_locate(reply)
+                if position:
+                    # The position fits the original text, also behind code blocks
+                    self.assertRegex(reply[position[0]:position[1]], r"(?is)^<!--.*-->$")
+        for name, reply, displayed in QUOTE_EXTRA:
+            with self.subTest(case=name):
+                self.assertEqual(marker_as_quote(reply), displayed)
 
     def test_markers_in_speak_md_are_examples(self):
         # The rules show the marker in code blocks; the confirmation Claude writes from it is the
@@ -125,6 +168,75 @@ class Marker(unittest.TestCase):
     def test_last_marker_wins(self):
         self.assertEqual(spoken_text("<!-- speak: old -->\nText\n<!-- Speak : new -->"),
                          "new")
+
+
+# audible: (name, answer in Markdown, what is read out). Written by hand, not taken from the
+# output; paragraphs are separated by a blank line as in the service (qwen.read_paragraphs)
+AUDIBLE_CASES = [
+    ("marker-gone", "Hello.\n\n<!-- speak: Short. -->", "Hello."),
+    ("marker-open", "Hello.\n<!-- speak: without an end", "Hello."),
+    ("code-blocks-one-sentence", "Before:\n\n```bash\nls -la\n```\n\n~~~\nx\n~~~\nAfter",
+     "Before:\n\nThere is a code block in the text.\n\nAfter."),
+    ("code-block-open", "Text\n```\nwithout an end",
+     "Text.\n\nThere is a code block in the text."),
+    ("table-two-columns",
+     "| Place | Change |\n|---|---|\n| `docs/a.md` | New |\n| Memory | ✅ |",
+     "a: New. Memory: yes."),
+    ("table-three-columns",
+     "| Item | Effort | Benefit |\n|:--|--:|---|\n| B7 | small | **low** |\n| B8 | | ❌ |",
+     "B7. Effort: small. Benefit: low. B8. Benefit: no."),
+    ("table-large", "| a | b |\n|---|---|\n" + "| x | y |\n" * 9,
+     "There is a table with 9 rows in the text."),
+    ("table-escaped-bar", "| a | b |\n|---|---|\n| x \\| y | z |", "x | y: z."),
+    ("heading-with-emoji", "## 🖥\U0000FE0F Menu-bar app\nText", "Menu-bar app.\n\nText."),
+    ("list", "Two points:\n- first point\n- **second**: bold\n  with continuation\n1. third!",
+     "Two points:\n\nfirst point. second: bold with continuation. third!"),
+    ("tasks", "- [x] Tests\n- [ ] Docs", "done: Tests. open: Docs."),
+    ("link-image-url-footnote",
+     "See [the docs](https://x.y/z), ![Image](a.png) and https://a.b/c.[^1]",
+     "See the docs, Image and."),
+    ("inline-code",
+     "In `claude_speak.py:2590` `history_note()` runs with `git log --oneline` and "
+     "`a1b2c3d4` at `17:30` the option `--full` and `_private`.",
+     "In claude speak history note runs with and at 17:30 the option full and private."),
+    ("inline-code-path", "The file `~/.cache/voicemill/history/` and `app/MenuBar.swift`.",
+     "The file history and MenuBar."),
+    ("inline-code-in-compound", "The two `models--x=y`-dirs and the build-cache-dir.",
+     "The two dirs and the build-cache-dir."),
+    ("emphasis-and-escaped", "No \\*star\\* and *italic*, __bold__ and ~~gone~~.",
+     "No *star* and italic, bold and gone."),
+    ("quote-rule-html", "> Quote here\n\n---\n\nLine<br>two <b>bold</b>",
+     "Quote here.\n\nLine, two bold."),
+    ("arrow-and-quotes", "A → B. He said “Yes.”", "A, B. He said “Yes.”"),
+    ("credentials-paragraph",
+     "Normal.\n\nThe value is token=ghp_abcdefghijklmnopqrstuvwxyz0123456789.\n\nOn.",
+     "Normal.\n\nA paragraph is left out.\n\nOn."),
+    ("credentials-table", "| a | b |\n|---|---|\n| Password: secret123 | x |",
+     "A paragraph is left out."),
+    ("abbreviations", "It works e.g. like this, i.e. well, etc. After that et al.",
+     "It works for example like this, that is well, et cetera. After that and others."),
+    ("only-code", "```\nx\n```", "There is a code block in the text."),
+    ("empty", "<!-- speak: Only the marker. -->", ""),
+]
+
+
+class Audible(unittest.TestCase):
+    def test_cases(self):
+        for name, reply, expected in AUDIBLE_CASES:
+            with self.subTest(case=name):
+                self.assertEqual(audible(reply), expected)
+
+    def test_long_answer_with_duration_and_rest(self):
+        sentence = "One two three four five six seven eight nine ten."
+        text = audible("\n\n".join([sentence] * 70))
+        blocks = text.split("\n\n")
+        self.assertEqual(blocks[0], "The whole answer, about four minutes.")
+        self.assertEqual(blocks[-1], "The rest is in the text.")
+        self.assertEqual(sum(len(b.split()) for b in blocks[1:-1]), 600)
+        # Below without the rest, from 300 words with the duration
+        self.assertNotIn("The rest", audible("\n\n".join([sentence] * 60)))
+        self.assertTrue(audible("\n\n".join([sentence] * 30)).startswith("The whole answer, about"))
+        self.assertFalse(audible("\n\n".join([sentence] * 29)).startswith("The whole answer"))
 
 
 class Credentials(unittest.TestCase):
@@ -840,6 +952,47 @@ class Hook(unittest.TestCase):
         self.assertEqual(self._notice(START, self._command("off"), self._command("mute")), "")
         self.assertNotEqual(self._notice(START, self._command("unmute")), "")
 
+    def test_speak_full_goes_to_claude_and_does_not_change_the_mode(self):
+        # Without a mode file the stop hook would speak every marker: no block
+        for payload in ("/speak full", "/speak Full.", "/speak full project"):
+            self.assertEqual(self._prompt(payload), ("", ""), payload)
+            self.assertIsNone(self._mode(), payload)
+        # Neither muted nor unmuted
+        self.assertFalse((self.tmp / ".cache" / "voicemill" / "mute").exists())
+        self.assertFalse((self.tmp / ".cache" / "voicemill" / "muted-projects").exists())
+        self._prompt("/speak file")
+        self._prompt("/speak")
+        self._prompt("/speak full")
+        self.assertEqual(self._mode(), "on")
+        # Without a mode file the mode before counts in the transcript
+        shutil.rmtree(self.tmp / "run" / "voicemill" / "mode")
+        self.assertEqual(self._notice(START, self._command("off"), self._command("full")), "")
+        self.assertNotEqual(self._notice(START, self._command("full")), "")
+
+    def test_speak_full_blocks_when_nobody_heard(self):
+        def block(payload: str) -> str:
+            _, output = self._prompt(payload)
+            return json.loads(output)["reason"] if output else ""
+
+        self.assertIn("Codex", block("$speak full"))
+        self._prompt("/speak off")
+        self.assertIn("off in this session", block("/speak full"))
+        self.assertEqual(self._mode(), "off")
+        self._prompt("/speak file")
+        self.assertIn("file mode", block("/speak full"))
+        self.assertEqual(self._mode(), "file")
+        self._prompt("/speak")
+        mute = self.tmp / ".cache" / "voicemill" / "mute"
+        mute.parent.mkdir(parents=True, exist_ok=True)
+        mute.write_text("1700000000\n", encoding="utf-8")
+        self.assertIn("is muted", block("/speak full"))
+        # Blocked also means: no note for the stop branch
+        notes = self.tmp / "run" / "voicemill" / "full"
+        self.assertEqual(list(notes.iterdir()) if notes.exists() else [], [])
+        mute.unlink()
+        self.assertEqual(block("/speak full"), "")
+        self.assertEqual(len(list(notes.iterdir())), 1)
+
     def test_mute_stops_the_service_here(self):
         mute = self.tmp / ".cache" / "voicemill" / "mute"
         mute.parent.mkdir(parents=True)
@@ -877,12 +1030,14 @@ class Hook(unittest.TestCase):
         self.assertIn("--file", context)
         self.assertNotIn("from the start", context)
         self.assertNotIn("Confirm", context)
-        # The section refers to "Brief" and "Natural"; without them the rules for the spoken
-        # version would be missing. The speech marker does not belong to it
+        # The section refers to "Brief", "Natural" and "When it is up to you"; without them the
+        # rules for the spoken version would be missing. The speech marker does not belong to it
         self.assertIn("### Brief", context)
         self.assertIn("### Natural", context)
+        self.assertIn("### When it is up to you", context)
         self.assertNotIn("<!-- speak:", context)
         self.assertNotIn("### What else applies", context)
+        self.assertNotIn("With `full`", context)
         rc, call = self._run("stop", {"session_id": "abc",
                                       "last_assistant_message": "<!-- speak: Hello. -->"})
         self.assertEqual((rc, call), (0, ""))
@@ -2257,10 +2412,14 @@ class History(unittest.TestCase):
         self.assertRegex(file.name, r"^\d+-\d+\.json$")
 
     def test_fixed_sentences_do_not_go_into_the_history(self):
-        # Conversation mode on, answer without a marker: the fallback sounds, nothing is noted
+        # Conversation mode on, answer without a marker: the fallback sounds and goes into the
+        # history with the whole answer, so that just this one can be read out in full
         self._run("start", payload={"session_id": "abc", "source": "startup"})
         self._run("stop", payload={"session_id": "abc", "last_assistant_message": "Text."})
         self.assertTrue(self._call().endswith("Done, the answer is in the text."))
+        self.assertEqual([(e["text"], e["reply"]) for e in self._entries()],
+                         [("Done, the answer is in the text.", "Text.")])
+        shutil.rmtree(self.dir)
         # A notice without a marker before it as well
         transcript = self.tmp / "session.jsonl"
         transcript.write_text(json.dumps(START) + "\n", encoding="utf-8")
@@ -2278,10 +2437,13 @@ class History(unittest.TestCase):
         self._run("notification", payload=notice)
         self.assertTrue(self._call().endswith("May I post? Claude is waiting for your approval."))
         self.assertEqual([e["text"] for e in self._entries()], ["May I post?"])
-        # The Stop hook afterwards does not speak the marker again and does not note it twice
+        self.assertNotIn("reply", self._entries()[0])
+        # The Stop hook afterwards does not speak the marker again and does not note it twice;
+        # it adds the whole answer to the entry of the question
         self._run("stop", payload={"session_id": "abc", "last_assistant_message":
                                    "Done. <!-- speak: May I post? -->"})
-        self.assertEqual(len(self._entries()), 1)
+        [entry] = self._entries()
+        self.assertEqual(entry["reply"], "Done. <!-- speak: May I post? -->")
 
     def test_mute_notes_the_silent_answer(self):
         (self.tmp / ".cache" / "voicemill").mkdir(parents=True)
@@ -2407,6 +2569,107 @@ class History(unittest.TestCase):
         config.write_text("SPEAK_TEMPO=1.3\n", encoding="utf-8")
         self.assertEqual(self._run("replay", "1").returncode, 0)
         self.assertTrue(self._call().startswith("-v colleague -t 1.3 "), self._call())
+
+    # --- Whole answer (replay --full, /speak full) -----------------------------------------
+
+    def test_stop_notes_the_whole_answer(self):
+        reply = "| a | b |\n|---|---|\n| x | y |\n\n<!-- speak: Hello. -->"
+        self._run("stop", payload={"session_id": "abc", "last_assistant_message": reply})
+        [entry] = self._entries()
+        self.assertEqual((entry["text"], entry["reply"]), ("Hello.", reply))
+        [shown] = self._list()["entries"]
+        self.assertTrue(shown["full"])
+        self.assertNotIn("reply", shown)  # the app gets only the mark
+        run = self._run("history")
+        self.assertRegex(run.stdout, r"^\s+1\+ ")
+        self.assertIn("replay --full N", run.stdout)
+
+    def test_without_whole_answer_no_mark(self):
+        self._create("1000-1", 1.0, "One.")
+        self.assertFalse(self._list()["entries"][0]["full"])
+        self.assertNotIn("--full", self._run("history").stdout)
+
+    def test_long_answer_stored_shortened(self):
+        reply = "x" * 40000 + "\n<!-- speak: Hello. -->"
+        self._run("stop", payload={"session_id": "abc", "last_assistant_message": reply})
+        self.assertEqual(len(self._entries()[0]["reply"]), 32000)
+
+    def test_replay_full_reads_the_prepared_answer(self):
+        self._create("1000-1", 1.0, "Old.", voice="lecturer",
+                     reply="Old answer with `code`.\n<!-- speak: Old. -->")
+        self._create("2000-1", 2.0, "New.", reply="## Title\n- Point\n<!-- speak: New. -->")
+        run = self._run("replay", "--full")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self._call(),
+                         "-v colleague -t 1.1 --louder 8 --source history -\nTitle.\n\nPoint.")
+        self.assertEqual(self._run("replay", "--full", "2").returncode, 0)
+        self.assertEqual(self._call(), "-v lecturer -t 1.1 --louder 8 --source history -\n"
+                         "Old answer with code.")
+        self.assertEqual(self._run("replay", "--full", "--id", "2000-1").returncode, 0)
+        self.assertTrue(self._call().endswith("\nTitle.\n\nPoint."))
+        self.assertEqual(len(self._entries()), 2)
+
+    def test_replay_full_without_answer_does_not_skip(self):
+        # The newest entry counts, also without a whole answer; an older one does not sound
+        # silently
+        self._create("1000-1", 1.0, "Old.", reply="Old answer.")
+        self._create("2000-1", 2.0, "New.")
+        run = self._run("replay", "--full")
+        self.assertEqual((run.returncode, self._call()), (1, ""))
+        self.assertIn("only the short version", run.stderr)
+        self._create("3000-1", 3.0, "Code.", reply="```\nx\n```\n<!-- speak: Code. -->")
+        self._create("4000-1", 4.0, "Empty.", reply="<!-- speak: Empty. -->")
+        run = self._run("replay", "--full")
+        self.assertEqual((run.returncode, self._call()), (1, ""))
+        self.assertIn("nothing to read out", run.stderr)
+        # A code block alone is something to read out: the sentence that it is in the text
+        self.assertEqual(self._run("replay", "--full", "2").returncode, 0)
+
+    def test_replay_full_with_empty_history_and_muted(self):
+        run = self._run("replay", "--full")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("The history is empty", run.stderr)
+        self._create("1000-1", 1.0, "One.", reply="One in full.")
+        (self.dir.parent / "mute").touch()
+        run = self._run("replay", "--full")
+        self.assertEqual((run.returncode, self._call()), (1, ""))
+        self.assertIn("muted", run.stderr)
+
+    def test_turn_of_speak_full_notes_no_answer(self):
+        # Otherwise replay --full would afterwards only read "I am reading … out"
+        self._run("start", payload={"session_id": "abc", "source": "startup"})
+        self.assertEqual(self._run("prompt", payload={"session_id": "abc",
+                                                      "prompt": "/speak full"}).stdout, "")
+        self._run("stop", payload={"session_id": "abc", "last_assistant_message":
+                                   "I am reading out.\n<!-- speak: The long version. -->"})
+        self.assertEqual([("reply" in e, e["text"]) for e in self._entries()],
+                         [(False, "The long version.")])
+        # The next turn notes again
+        self._run("prompt", payload={"session_id": "abc", "prompt": "Go on"})
+        self._run("stop", payload={"session_id": "abc",
+                                   "last_assistant_message": "New.\n<!-- speak: New. -->"})
+        self.assertTrue(self._entries()[-1].get("reply"))
+        # Another input after /speak full lifts the note, also without a stop in between
+        self._run("prompt", payload={"session_id": "abc", "prompt": "/speak full"})
+        self._run("prompt", payload={"session_id": "abc", "prompt": "Never mind"})
+        self._run("stop", payload={"session_id": "abc",
+                                   "last_assistant_message": "Two.\n<!-- speak: Two. -->"})
+        self.assertTrue(self._entries()[-1].get("reply"))
+
+    def test_history_complete_only_matching_entry(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import claude_speak as c
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            now = time.time()
+            self._create("1000-1", now - 10, "Question?")
+            self._create("2000-1", now - 5, "Question?", source="others")
+            self._create("3000-1", now - 2 * 24 * 3600, "Old?")
+            c.history_complete("abc", "Question?", "Whole answer.")
+            c.history_complete("abc", "Old?", "Too late.")
+            c.history_complete("abc", "Does not exist", "Nothing.")
+        entries = {e["text"] + e["source"]: e.get("reply") for e in self._entries()}
+        self.assertEqual(entries, {"Question?abc": "Whole answer.", "Question?others": None,
+                                   "Old?abc": None})
 
 
 class MuteSwitch(unittest.TestCase):
@@ -2765,6 +3028,7 @@ class SessionStart(unittest.TestCase):
         # is missing, stdout stays empty and json.loads above fails
         self.assertIn("### Brief", context)
         self.assertIn("### What else applies", context)
+        self.assertNotIn("With `full`", context)
         self.assertNotIn("Confirm", context)
         self.assertNotIn("## With `file`", context)
 
@@ -3340,6 +3604,75 @@ class CoreInBundle(unittest.TestCase):
                          ("Service ready", False))
 
 
+class Display(unittest.TestCase):
+    """Hook display (MessageDisplay) as a subprocess and the switch marker [on|off]."""
+
+    REPLY = "Text\n<!-- speak: Hello. -->"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="display"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.switch = self.tmp / ".cache" / "voicemill" / "marker"
+
+    def _run(self, payload, env: dict | None = None, *arguments: str):
+        command = [sys.executable, str(SCRIPT), *(arguments or ("display",))]
+        data = payload if isinstance(payload, str) else json.dumps(payload)
+        return subprocess.run(command, input=data, text=True, capture_output=True, timeout=30,
+                              env={"PATH": "/usr/bin:/bin", "HOME": str(self.tmp),
+                                   "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"), **(env or {})})
+
+    def _payload(self, **fields) -> dict:
+        return {"hook_event_name": "MessageDisplay", "message_id": "m", "index": 0,
+                "final": True, "delta": self.REPLY, **fields}
+
+    def test_shows_the_marker_as_a_quote_line(self):
+        self.switch.parent.mkdir(parents=True)
+        self.switch.touch()
+        run = self._run(self._payload())
+        self.assertEqual(run.returncode, 0)
+        self.assertEqual(json.loads(run.stdout), {"hookSpecificOutput": {
+            "hookEventName": "MessageDisplay", "displayContent": "Text\n> 🔊 Hello."}})
+
+    def test_stays_silent(self):
+        self.switch.parent.mkdir(parents=True)
+        self.switch.touch()
+        for name, payload, env in (
+                # The terminal sends line by line: index above 0 or final still false
+                ("index", self._payload(index=1), None),
+                ("not final", self._payload(final=False), None),
+                ("without marker", self._payload(delta="Just text."), None),
+                ("no text", self._payload(delta=None), None),
+                ("SPEAK_OFF", self._payload(), {"SPEAK_OFF": "1"}),
+                ("broken", "{no json", None),
+                ("list", [1, 2], None)):
+            with self.subTest(case=name):
+                run = self._run(payload, env)
+                self.assertEqual((run.returncode, run.stdout, run.stderr), (0, "", ""))
+        self.switch.unlink()
+        run = self._run(self._payload())
+        self.assertEqual((run.returncode, run.stdout), (0, ""))
+
+    def test_switch(self):
+        def marker(*arguments):
+            run = self._run("", None, "marker", *arguments, "--json")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return json.loads(run.stdout)
+
+        self.assertEqual(marker(), {"marker": False, "registered": False})
+        self.assertEqual(marker("on"), {"marker": True, "registered": False})
+        self.assertTrue(self.switch.exists())
+        (self.tmp / "claude").mkdir()
+        command = f"/usr/bin/python3 /x/{'integrations/claude-code/claude_speak.py'} display"
+        (self.tmp / "claude" / "settings.json").write_text(json.dumps({"hooks": {
+            "MessageDisplay": [{"hooks": [{"type": "command", "command": command}]}]}}),
+            encoding="utf-8")
+        self.assertEqual(marker(), {"marker": True, "registered": True})
+        self.assertEqual(marker("off"), {"marker": False, "registered": True})
+        self.assertFalse(self.switch.exists())
+        run = self._run("", None, "marker", "unmute")
+        self.assertEqual(run.returncode, 2)
+
+
 class Setup(unittest.TestCase):
     """register, unregister and set against settings.json in a CLAUDE_CONFIG_DIR of its own;
     the real setup stays untouched."""
@@ -3417,6 +3750,26 @@ class Setup(unittest.TestCase):
         self.assertEqual(rc, 0)
         # Equal in content, not byte for byte: json.dump writes with its own indentation
         self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), previous)
+
+    def test_display_only_with_option(self):
+        rc, plan = self._json("register", "--display")
+        self.assertEqual(rc, 0)
+        rc, result = self._json("register", "--display", "--apply", plan["check_value"])
+        self.assertEqual(rc, 0, result)
+        data = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(data["hooks"]),
+                         ["MessageDisplay", "Stop", "StopFailure", "UserPromptSubmit"])
+        display = data["hooks"]["MessageDisplay"][0]
+        self.assertNotIn("matcher", display)
+        # Synchronous with a short deadline: Claude Code shows what the hook prints
+        self.assertNotIn("async", display["hooks"][0])
+        self.assertEqual(display["hooks"][0]["timeout"], 2)
+        self.assertTrue(display["hooks"][0]["command"].endswith("claude_speak.py display"))
+        run = self._run("marker", "--json")
+        self.assertEqual(json.loads(run.stdout)["registered"], True)
+        rc, _ = self._json("unregister", "--apply")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), {})
 
     def test_stopfailure_gets_the_prefix_of_the_stop_hook_and_foreign_stays(self):
         # A setup from before the StopFailure hook with remote mode before the stop hook and
@@ -4002,6 +4355,198 @@ class Microphone(unittest.TestCase):
             self.assertIn("only on macOS", self.c._microphone_check("", None)[0])
 
 
+class Shortcuts:
+    """Stands for `shortcuts` together with SoundSource: list and run of "read" and "set" of
+    the shortcuts from duck.py. No test starts a real `shortcuts`."""
+
+    def __init__(self, module, sources=None, present=True):
+        self.module = module
+        self.sources = dict(sources or {})
+        self.present = present
+
+    def __call__(self, argv, payload, deadline):
+        if argv[:2] == ["shortcuts", "list"]:
+            return 0, (f"{self.module.SHORTCUT_READ} (L)\n{self.module.SHORTCUT_SET} (S)\n"
+                       if self.present else "")
+        if argv[:2] == ["shortcuts", "run"] and argv[2] == "L":
+            target = Path(argv[argv.index("-o") + 1])
+            target.write_text(self.module.HEADER_LINE + "\n" + "".join(
+                f"{n}\t{v}\n" for n, v in self.sources.items()), encoding="utf-8")
+            return 0, ""
+        if argv[:2] == ["shortcuts", "run"] and argv[2] == "S":
+            for name, value in json.loads(payload).items():
+                name = name.replace(self.module.DOT, ".")
+                if name in self.sources:
+                    self.sources[name] = value
+            return 1, ""
+        raise AssertionError(f"unexpected call {argv}")
+
+
+class Duck(unittest.TestCase):
+    """duck [on|off|watch|shortcuts] and duck-level [PERCENT]: switch and level next to
+    player.lock, restoring through SoundSource, the lines in check and the names that the app
+    and duck.py name as well."""
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.tmp = Path(tempfile.mkdtemp(prefix="duck"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.dir = self.tmp / "voicemill"
+        patch = mock.patch.object(claude_speak, "player_lock",
+                                  return_value=self.dir / "player.lock")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _call(self, command, *arguments: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+            try:
+                rc = command(list(arguments))
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue()
+
+    def test_on_off_and_read(self):
+        command = self.c.duck_command
+        with mock.patch.object(self.c.sys, "platform", "darwin"):
+            self.assertEqual(self._call(command, "--json"), (0, '{"duck": false}\n'))
+            self.assertEqual(self._call(command, "on", "--json"), (0, '{"duck": true}\n'))
+            self.assertTrue((self.dir / "duck").exists())
+            self.assertEqual(self._call(command), (0, "Duck other sounds on\n"))
+            self.assertEqual(self._call(command, "off"), (0, "Duck other sounds off\n"))
+        self.assertFalse((self.dir / "duck").exists())
+        self.assertEqual(self._call(command, "unmute"), (2, ""))
+
+    def test_only_on_macos(self):
+        with mock.patch.object(self.c.sys, "platform", "linux"), \
+                self.assertLogs("claude_speak", "ERROR"):
+            self.assertEqual(self._call(self.c.duck_command, "on"), (1, ""))
+            self.assertEqual(self._call(self.c.duck_command, "watch"), (1, ""))
+        self.assertFalse((self.dir / "duck").exists())
+        # off clears away everywhere
+        self.assertEqual(self._call(self.c.duck_command, "off", "--json"),
+                         (0, '{"duck": false}\n'))
+
+    def test_level_set_and_read(self):
+        command = self.c.duck_level_command
+        self.assertEqual(self._call(command, "--json"), (0, '{"duck_level": 50}\n'))
+        self.assertEqual(self._call(command, "30%", "--json"), (0, '{"duck_level": 30}\n'))
+        self.assertEqual((self.dir / "duck-level").read_text(), "30\n")
+        self.assertEqual(self._call(command, "0"), (0, "Other sounds while speaking at 0 %\n"))
+        for invalid in ("101", "-1", "much"):
+            self.assertEqual(self._call(command, invalid)[0], 2)
+        (self.dir / "duck-level").write_text("broken\n")
+        self.assertEqual(self.c.duck_level_read(), self.c.DUCK_LEVEL_DEFAULT)
+
+    def test_same_reading_as_duck_py(self):
+        module = self.c.duck_module()
+        self.dir.mkdir(parents=True)
+        for content in ("", "75\n", "300\n", "x\n", " 12 \n"):
+            (self.dir / "duck-level").write_text(content)
+            self.assertEqual(self.c.duck_level_read(), module.level_read(self.dir), content)
+        self.assertEqual((self.c.DUCK, self.c.DUCK_LEVEL, self.c.DUCK_LEVEL_DEFAULT),
+                         (module.SWITCH, module.LEVEL, module.LEVEL_DEFAULT))
+
+    def test_check(self):
+        with mock.patch.object(self.c.sys, "platform", "linux"):
+            self.assertIn("only on macOS", self.c._duck_check())
+        module = self.c.duck_module()
+        real = module.Shortcuts
+        for watch, soundsource, present, on, expected in (
+                (False, False, False, True, "no watch runs"),
+                (True, False, False, True, "at 50 %; the Mac app ducks"),
+                (True, True, False, True, "the shortcuts for it are missing"),
+                (True, True, True, True, "the Mac app ducks through SoundSource"),
+                (True, True, True, False, "The path through the shortcuts of SoundSource rests"),
+                (True, False, False, False, "at 50 %; the Mac app ducks")):
+            fake = Shortcuts(module, present=present)
+            with mock.patch.object(self.c.sys, "platform", "darwin"), \
+                    mock.patch.object(self.c, "duck_module", return_value=module), \
+                    mock.patch.object(module, "lock_check", return_value=(watch, "")), \
+                    mock.patch.object(module, "soundsource_running", return_value=soundsource), \
+                    mock.patch.object(module, "SOUNDSOURCE_DUCKS", on), \
+                    mock.patch.object(module, "Shortcuts", lambda a=fake: real(a)):
+                self.assertIn(expected, self.c._duck_check())
+
+    def with_backup(self, module):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        module.backup_write(self.dir, {"since": 1_000_000, "ducked": {
+            "Safari": {"normal": 100, "target": 25}}})
+
+    def test_off_restores_when_no_watch_runs(self):
+        module = self.c.duck_module()
+        real = module.Shortcuts
+        for watch, soundsource, expected in ((True, True, 25), (False, False, 25),
+                                             (False, True, 100)):
+            self.with_backup(module)
+            fake = Shortcuts(module, {"Safari": 25})
+            with mock.patch.object(self.c.sys, "platform", "darwin"), \
+                    mock.patch.object(self.c, "duck_module", return_value=module), \
+                    mock.patch.object(module, "lock_check", return_value=(watch, "")), \
+                    mock.patch.object(module, "soundsource_running", return_value=soundsource), \
+                    mock.patch.object(module, "Shortcuts", lambda a=fake: real(a)):
+                self.assertEqual(self._call(self.c.duck_command, "off", "--json"),
+                                 (0, '{"duck": false}\n'))
+            self.assertEqual(fake.sources["Safari"], expected, (watch, soundsource))
+        self.assertFalse((self.dir / module.BACKUP).exists())
+
+    def test_shortcuts(self):
+        module = self.c.duck_module()
+        # While the ducking through SoundSource rests, the command sets up nothing
+        with mock.patch.object(self.c.sys, "platform", "darwin"), \
+                mock.patch.object(self.c, "duck_module", return_value=module), \
+                mock.patch.object(module, "SOUNDSOURCE_DUCKS", False), \
+                mock.patch.object(module, "setup", side_effect=AssertionError):
+            rc, out = self._call(self.c.duck_command, "shortcuts", "--json")
+        self.assertEqual(rc, 1)
+        self.assertIn("rests in this version", json.loads(out)["message"])
+        module.SOUNDSOURCE_DUCKS = True
+        with mock.patch.object(self.c.sys, "platform", "darwin"), \
+                mock.patch.object(self.c, "duck_module", return_value=module), \
+                mock.patch.object(module, "soundsource_running", return_value=False):
+            rc, out = self._call(self.c.duck_command, "shortcuts", "--json")
+        self.assertEqual(rc, 1)
+        self.assertIn("SoundSource is not running", json.loads(out)["message"])
+        calls = []
+
+        def setup(kb, dir, report):
+            calls.append(dir)
+            return True, "set up"
+
+        with mock.patch.object(self.c.sys, "platform", "darwin"), \
+                mock.patch.object(self.c, "duck_module", return_value=module), \
+                mock.patch.object(module, "soundsource_running", return_value=True), \
+                mock.patch.object(module, "setup", setup), \
+                mock.patch.dict(os.environ, {"SPEECH_SERVICE_SOCKET": str(self.tmp / "d.sock")}):
+            self.assertEqual(self._call(self.c.duck_command, "shortcuts", "--json"),
+                             (0, '{"shortcuts": true, "message": "set up"}\n'))
+        self.assertEqual(calls, [self.tmp / "shortcuts"])
+        with mock.patch.object(self.c.sys, "platform", "linux"), \
+                self.assertLogs("claude_speak", "ERROR"):
+            self.assertEqual(self._call(self.c.duck_command, "shortcuts"), (1, ""))
+
+    def test_backup_in_check_also_without_switch(self):
+        module = self.c.duck_module()
+        with mock.patch.object(self.c.sys, "platform", "darwin"), \
+                mock.patch.object(self.c, "duck_module", return_value=module):
+            self.assertIsNone(self.c._soundsource_check())
+            self.with_backup(module)
+            self.assertIn("ducked in SoundSource", self.c._soundsource_check())
+        with mock.patch.object(self.c.sys, "platform", "linux"):
+            self.assertIsNone(self.c._soundsource_check())
+
+    def test_app_names_the_same_files(self):
+        import re
+        identity = (SCRIPT.parent.parent.parent / "app" / "Sources" / "voicemill"
+                    / "Identity.swift").read_text(encoding="utf-8")
+        values = dict(re.findall(r'static let (\w+) = "([^"]*)"', identity))
+        self.assertEqual((values.get("duckFile"), values.get("duckLevelFile")),
+                         (self.c.DUCK, self.c.DUCK_LEVEL))
+        default = re.search(r"static let duckLevelDefault = (\d+)", identity)
+        self.assertEqual(int(default.group(1)), self.c.DUCK_LEVEL_DEFAULT)
+
+
 class ProjectMute(unittest.TestCase):
     """Projects muted for a while: file, mark SPEAK_PROJECT, check in the stop branch,
     subcommands and prompt hook. A fake speak.sh records the mark and its arguments, a fake
@@ -4107,6 +4652,12 @@ class ProjectMute(unittest.TestCase):
         entry = self._history()[0]
         self.assertEqual((entry["text"], entry["silent"], entry["project"]),
                          ("Hello.", "project", "notes"))
+        # With the whole answer, so that it can be heard later
+        self.assertEqual(entry["reply"], "<!-- speak: Hello. -->")
+        # /speak full in this project would write an answer that nobody hears
+        run = self._hook("prompt", {"session_id": "abc", "cwd": "/x/notes",
+                                    "prompt": "/speak full"})
+        self.assertIn("this project is muted until", json.loads(run.stdout)["reason"])
         # Without a marker no fallback sentence plays either, and nothing goes into the history
         self.assertEqual(self._stop("notes", "Only text."), "")
         # A marker suspected of credentials stays out of the history as otherwise

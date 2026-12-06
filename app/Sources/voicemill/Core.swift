@@ -3,8 +3,8 @@
 // The app has no logic of its own for hooks, settings or models; it calls the commands of the
 // core with --json (plan, section 1). The core is the one in the bundle or a clone: if the hooks
 // in settings.json point to a clone, the app calls that one for sample, mute, stop, replay,
-// history, voice and tempo, so that only one service with one state speaks (check --json, field
-// hooks_core).
+// history, voice, tempo and the switches of the menu (microphone, speech marker), so that only
+// one service with one state speaks (check --json, field hooks_core).
 import Foundation
 
 struct Core: Equatable {

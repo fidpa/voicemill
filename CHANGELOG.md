@@ -5,6 +5,90 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-06: Whole answer on request, other sounds lowered, speech marker in apps
+
+Ported from Stimmwerk v0.38.0 to v0.41.0.
+
+### Added
+
+- **`/speak full` reads the last reply once in detail**, for when you are not looking at the
+  screen. Claude puts it into the speech marker: the whole content in the order of the reply,
+  tables as sentences, identifiers and paths named instead of read out, at most about 600 words,
+  roughly four minutes. Only one sentence is written, and the mode of the session stays. It costs
+  one turn. With the mode off, in file mode, on a muted device or in a muted project, and in
+  Codex, the prompt hook answers with one sentence instead, without a turn.
+- **`claude_speak.py replay --full [N | --id ID]`** reads the whole reply of a history entry,
+  without a turn and also for older replies. The hook script prepares it itself: without the
+  speech marker and code blocks ("There is a code block in the text."), tables up to eight rows
+  as sentences, larger ones only named, lists and headings as sentences. Of inline code, words
+  and the last part of a path stay; commands, hashes and expressions with special characters are
+  left out. A paragraph that looks like credentials becomes "A paragraph is left out." At most
+  about 600 words, then "The rest is in the text.", from 300 words on the estimated duration
+  first. If the entry has no whole reply, the command says so instead of taking an older one.
+- **Mac app: with ⌥ every entry of the menu "History" becomes "read in full"**, or grayed out
+  "short version only" where the whole reply is missing. The tooltip names the key.
+- **Speech rules for decisions, approvals and failures** in `speak.md`. For a decision in the
+  text the speech marker names the options with the difference that separates them and the
+  recommendation with a reason; for an approval, what happens and what can go wrong; for a
+  failure, what does not work, what was tried and what is needed now. If Claude is waiting for
+  you, the last sentence says so. Also: names instead of a bare count (all of them up to five),
+  never credentials or log lines, one name for one thing.
+- **Mac app: "Lower other sounds".** While voicemill speaks on this Mac, music, videos and any
+  other sound play quieter, also for answers of other computers that sound here. A slider "Other
+  sounds" below it sets how loud they stay: 0 silent, 100 unchanged, default 50 (quadratic like
+  the volume slider, about 12 dB quieter); a new value also applies while speaking. Off by
+  default. In the hook script `duck on|off` and `duck-level PERCENT`, in `check` the line
+  "Ducking". macOS only and only with the app running.
+- **How the app lowers other sounds:** a watch in Python (`tools/duck.py`) recognizes from
+  `player.lock` whether voicemill sounds here, without taking the lock. The app then puts a Core
+  Audio process tap over all other programs and plays their sound back quieter. The first time,
+  macOS asks for the permission "Screen & System Audio Recording" (system audio only). When the
+  app ends, the tap ends with it. Log in `~/Library/Logs/voicemill/duck.log`.
+- **Limit: while SoundSource runs, the app does not lower other sounds**, and the menu entry
+  reads "Lower other sounds: resting, SoundSource runs". SoundSource plays the sound of all
+  programs itself, the voice included, so a tap does not work there. Stimmwerk lowered them
+  through the sliders of SoundSource for one release; that path needs shortcuts for every
+  answer, and under macOS 27.2 every shortcut call leaks memory in a system process. The code
+  is there but rests, and `duck shortcuts` sets nothing up and says why.
+- **Show the speech marker in apps.** Apps that embed Claude Code and render Markdown, such as
+  T3 Code, hide the HTML comment `<!-- speak: … -->`. With `marker on` a line `> 🔊 …` with the
+  text that voicemill reads shows below the reply there. In the Mac app the entry "Conversation
+  mode" > "Show the speech marker in apps" switches it, off by default; `check` reports the state
+  in the line "Marker".
+- **Hook MessageDisplay (`display`), registered with `register --display`**, in the setup of
+  the app "Allow showing the speech marker in apps". It only reshapes the marker that is also
+  spoken, and only when Claude Code sends a message at once, as through the Agent SDK. Text
+  before or after it is separated by a blank line. An empty marker, one in a quote and one after
+  an unclosed comment stay as they are. On any error Claude Code shows the original. Needs Claude
+  Code 2.1.152 or later.
+
+### Changed
+
+- **The history keeps the whole reply with the speech marker** (field `reply`), as it is in the
+  transcript, also for a muted project and after a question whose marker already sounded. Not
+  for the turn of `/speak full` and not for jobs of other devices: their reply is in the history
+  of the device the session ran on. `history` marks such entries with "+", `history --json` with
+  the field `full`. "Delete history" deletes them too.
+- **An answer without a speech marker goes into the history with the fallback sentence**, so
+  that exactly this one can be read in full.
+- **A device with an older hook** reads `/speak full` as turning the conversation mode on. On
+  every device with its own clone (say a Linux computer in remote mode), update first.
+- **In the terminal the marker stays raw.** There Claude Code sends the answer line by line, and
+  the hook leaves it unchanged. It is therefore not part of the basic setup: in the terminal
+  Claude Code waits for it on every line, also with `marker off`.
+- **The service marks the first audio in `player.lock`** (fourth field `playing`). It locks
+  already before computing the first sentence; the watch therefore lowers other sounds one
+  second after the locking or at this mark, whichever comes first. All other readers of the lock
+  file still take only the first fields.
+- **The pause while the microphone is busy exempts the Mac app**, so that its tap does not
+  count as a recording.
+
+### Fixed
+
+- **Two tests of the speech service failed now and then on Linux** (3 of 9 runs in Stimmwerk):
+  they checked the lock of the microphone pause and the state file before the service had
+  written them. They now wait for it; the service itself is unchanged.
+
 ## [0.9.0] - 2026-12-04: Volume slider, microphone pause, projects muted for a while
 
 Ported from Stimmwerk v0.35.0 to v0.38.0.
@@ -533,6 +617,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.10.0]: https://github.com/fidpa/voicemill/releases/tag/v0.10.0
 [0.9.0]: https://github.com/fidpa/voicemill/releases/tag/v0.9.0
 [0.8.0]: https://github.com/fidpa/voicemill/releases/tag/v0.8.0
 [0.7.0]: https://github.com/fidpa/voicemill/releases/tag/v0.7.0

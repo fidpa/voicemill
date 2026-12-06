@@ -61,12 +61,15 @@ of the setup calls a command of the core and reads its JSON:
 | Menu "Projects" | `claude_speak.py projects --json`; a click on a project `project-mute NAME 60m` (duration from the head of the menu, 5m to 360m) or `project-unmute NAME`, "Unmute all" `project-unmute --all`; the project in the status line from the status of the service (field `project`) |
 | Slider "Volume" | `claude_speak.py volume 0` to `volume 100`, each with `--json` |
 | Menu "Pause for microphone" | `claude_speak.py microphone on --json`, `microphone off --json` |
-| Menu "History" | `claude_speak.py history --json --count 25`, a click `replay --id …`, "Delete history …" `history --delete --json` |
+| Menu "Lower other sounds" | `claude_speak.py duck on --json`, `duck off --json`; while on, `duck watch` runs from the bundle |
+| Slider "Other sounds" | `claude_speak.py duck-level 0` to `duck-level 100`, each with `--json` |
+| Menu "Conversation mode" > "Show the speech marker in apps" | `claude_speak.py marker on --json`, `marker off --json`; the hook for it is registered in the setup ("Allow showing the speech marker in apps", `register --display`) |
+| Menu "History" | `claude_speak.py history --json --count 25`, a click `replay --id …`, with ⌥ `replay --full --id …` (the whole reply; gray "short version only" where the field `full` is false; a core without the field shows no alternative), "Delete history …" `history --delete --json` |
 | Menu "Check"; at start the choice of the core, voice and tempo | `claude_speak.py check --json` |
 
 **Which core speaks:** if the hooks point to a clone (`hooks_core` from `check --json`), the app
-calls that one for sample, mute, stop, replay, history, voice, tempo, volume and the pause for
-the microphone, otherwise the core in the bundle.
+calls that one for sample, mute, stop, replay, history, voice, tempo, volume, the pause for
+the microphone and the speech marker in apps, otherwise the core in the bundle.
 Set up and remove always concern the entries of the app. It starts the core with a `PATH` without
 Homebrew (`/usr/bin:/bin:/usr/sbin:/sbin`) and only the variables it needs.
 
@@ -124,6 +127,49 @@ afterwards speaks on, starting the interrupted sentence from the beginning. The 
 reads, say, "Paused, microphone in use by zoom.us". How the pause works and where it does not
 apply is in the [README of the conversation mode](../integrations/claude-code/README.md#pause-while-the-microphone-is-busy).
 If the hooks point to a clone without the command, the app reports that.
+
+**Show the speech marker in apps:** the entry in the submenu "Conversation mode" switches the
+file `~/.cache/voicemill/marker` through `marker on` or `off`, off by default; the app reads the
+check mark when the menu opens. As long as the file lies there, apps such as T3 Code show a line
+with 🔊 and the spoken text under every answer. That needs the hook MessageDisplay, which the
+setup registers only with "Allow showing the speech marker in apps": it makes every line in the
+terminal wait briefly. If it is missing, the app says so when switching on. Where the line
+appears and where not is in the [README of the conversation mode](../integrations/claude-code/README.md#show-the-speech-marker-in-apps).
+
+**Lower other sounds:** the entry below "Pause for microphone" switches the file
+`~/.cache/voicemill/duck` through `duck on` or `off`, off by default. As long as the file lies
+there, the app makes music, videos and any other sound quieter while voicemill speaks on this
+Mac, also for answers of other computers that play here. The slider below says how loud the
+other sounds stay meanwhile: 0 silent, 100 unchanged, default 50 (quadratic like the slider of
+the volume, so about 12 dB quieter); it writes through `duck-level` to
+`~/.cache/voicemill/duck-level`, and a new value applies within 0.2 s, also while speaking.
+
+How it works: the app starts the watch `duck watch` (`tools/duck.py`) from its bundle. The watch
+recognizes from the lock `player.lock` whether voicemill sounds here, and reports that together
+with the programs of voicemill itself. The service locks before it computes the first sentence;
+for it the watch therefore ducks one second after the locking or as soon as the first audio is
+ready, whichever comes first. The app then puts a process tap of Core Audio over all other
+programs: their sound no longer goes directly to the speaker, the app plays it back quieter. One
+second after the last audio of voicemill it plays directly again. The first time, macOS asks for
+the permission "Screen & System Audio Recording" (system audio only); without it, according to
+the Apple developer forum, macOS gives the tap only silence, and the other programs would then
+be silent instead of quieter while speaking. The permission is in System Settings under Privacy
+& Security. When the app ends, the tap ends with it. Log: `~/Library/Logs/voicemill/duck.log`.
+
+**With SoundSource** by Rogue Amoeba the ducking rests, and the entry reads "Lower other sounds:
+resting, SoundSource runs". A tap does not work there: SoundSource plays the sound of all
+programs itself, the voice of voicemill too, and a tap would lower it as well. The path through
+the sliders in SoundSource, which Stimmwerk v0.40.0 brought, rests as well: it needs several
+calls of shortcuts for every answer, and under macOS 27.2 every call takes memory in a system
+process (`WidgetRenderer_Activities`) that macOS never frees (measured on Stimmwerk). After a day
+the whole Mac became sluggish. Programs ducked in SoundSource and backed up in
+`~/.cache/voicemill/duck.soundsource` the app restores once they play, and `check` names them
+together with the value before; in Stimmwerk that catches up after v0.40.0. No voicemill release
+ever ducked through SoundSource, so a voicemill installation has no such backup; the code that
+restores it stays as in Stimmwerk.
+
+Without the running app nothing ducks, even if the file lies there; `check` reports that. Linux
+and Windows do not have the ducking.
 
 From the DMG or a translocation folder of macOS (App Translocation) the app sets up nothing: the
 path disappears after ejecting, and the hooks would then end quietly. `register` rejects such

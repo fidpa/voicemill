@@ -361,9 +361,14 @@ def with_volume(base):
 # pause while the microphone is busy, even without playing itself (DeviceLock), so that no
 # other computer plays here then either. Instead of a PID the file holds LOCK_HOLDER: the stop
 # word sends SIGTERM to the PID there and would otherwise end the whole service. What the
-# service plays, the hook stops via the socket (--else-current)
+# service plays, the hook stops via the socket (--else-current). Its own PID follows as the third
+# field, for the watch of the ducking (duck.py), which exempts the service from the ducking; all
+# readers take only the first two fields. Once the first audio of a job is with the player,
+# LOCK_PLAYING follows as the fourth field: the watch then ducks at once instead of a while after
+# the locking, because the lock is taken before the first sentence is computed
 LOCK = "player.lock"
 LOCK_HOLDER = "service"
+LOCK_PLAYING = "playing"
 LOCK_AGE = 600  # seconds; an older holder with a PID counts as hung, as in LOCK_PY
 LOCK_ROUND = 0.2  # seconds between two attempts
 # Order of the queue (JobQueue): first jobs with priority together with the queued ones of
@@ -1866,6 +1871,9 @@ class Service:
                         break
                     paused = self.pause
                     if not paused:
+                        if not enqueued:
+                            # First audio: the watch of the ducking waits no longer
+                            self.device_lock.playing()
                         self.player.queue_audio(audio)
                         enqueued.append([audio, sentence, paragraph_end, False, False])
                 if paused:
@@ -2080,6 +2088,7 @@ class DeviceLock:
     def __init__(self):
         self._lock = threading.Lock()
         self._file = None
+        self._playing = False  # LOCK_PLAYING is in the file already
         self.holders: set[str] = set()
 
     def take(self, holder: str) -> tuple[bool | None, str]:
@@ -2104,14 +2113,29 @@ class DeviceLock:
                     return False, content
                 file.seek(0)
                 file.truncate()
-                file.write(f"{LOCK_HOLDER} {int(time.time())}")
+                file.write(f"{LOCK_HOLDER} {int(time.time())} {os.getpid()}")
                 file.flush()
             except OSError as e:
                 file.close()
                 return None, str(e)
             self._file = file
+            self._playing = False
             self.holders.add(holder)
             return True, ""
+
+    def playing(self) -> None:
+        """LOCK_PLAYING once after the content of the lock file, as long as the service holds it
+        (the file is open for appending). An error while writing only changes when the watch
+        ducks."""
+        with self._lock:
+            if self._file is None or self._playing:
+                return
+            try:
+                self._file.write(f" {LOCK_PLAYING}")
+                self._file.flush()
+            except OSError as e:
+                log.info("Lock file not extended: %s", e)
+            self._playing = True
 
     def release(self, holder: str) -> None:
         with self._lock:

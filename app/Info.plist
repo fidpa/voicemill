@@ -30,5 +30,7 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>voicemill makes other programs quieter while it speaks, if "Lower other sounds" is turned on. The sound is only played back quieter, not recorded.</string>
 </dict>
 </plist>

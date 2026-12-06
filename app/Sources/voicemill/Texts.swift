@@ -87,6 +87,11 @@ enum Texts {
     static let historyGap = "   "
     static let notPlayed = "(not played)"
     static let projectMuted = "(project muted)"
+    /// With ⌥ every entry becomes the whole reply (replay --full); without it only the short
+    /// version is in the history (older entry, job of another device)
+    static let readInFull = "(read in full)"
+    static let shortVersionOnly = "(short version only)"
+    static let fullTip = "With ⌥: read the whole reply aloud"
     static func historyEntry(when: String, project: String, preview: String,
                              note: String) -> String {
         [when, project, note.isEmpty ? preview : "\(note) \(preview)"]
@@ -98,7 +103,7 @@ enum Texts {
     static let historyDelete = "Delete history …"
     static let historyDeleteTitle = "Delete history?"
     static let historyDeleteText = "voicemill deletes the texts of all spoken answers "
-        + "on this Mac. This cannot be undone."
+        + "on this Mac, the whole replies too. This cannot be undone."
     static let delete = "Delete"
     static let voice = "Voice"
     static let tempo = "Tempo"
@@ -154,6 +159,45 @@ enum Texts {
     static let microphone = "Pause for microphone"
     static let microphoneCoreTooOld = "The registered installation does not know the pause while "
         + "the microphone is busy yet. Update it or switch the conversation mode to the app."
+    static let marker = "Show the speech marker in apps"
+    static let markerHelp = "Shows in apps such as T3 Code what voicemill reads aloud, as a line "
+        + "with a speaker under the answer. In the terminal the marker stays as it is."
+    static let markerWithoutHook = "The entry in Claude Code is missing for this. Open "
+        + "Conversation mode > Set up, turn on \"Allow showing the speech marker in apps\" and "
+        + "register again."
+    static let markerCoreTooOld = "The registered installation does not know the speech marker "
+        + "in apps yet. Update it or switch the conversation mode to the app."
+    static let duck = "Lower other sounds"
+    /// Next to the slider of the level and as tooltip
+    static let duckLevel = "Other sounds"
+    static let duckLevelHelp = "How loud other programs stay while voicemill speaks"
+    static let duckCoreTooOld = "The registered installation does not know lowering other "
+        + "sounds yet. Update it or switch the conversation mode to the app."
+    /// Notice at the entry when the watch ends repeatedly or Core Audio does not answer
+    static let duckDisturbed = "Lowering disturbed, see log"
+    static let duckDisturbedHelp = "The watch ended several times, Core Audio does not answer, "
+        + "or the shortcuts for SoundSource fail repeatedly. The log is in "
+        + "~/Library/Logs/voicemill/duck.log; turning it off and on again restarts it."
+    /// Notice at the entry while SoundSource runs and an older core does not know the
+    /// shortcuts (the watch does not duck then)
+    static let duckSoundSource = "Lower other sounds: resting, SoundSource runs"
+    static let duckSoundSourceHelp = "SoundSource plays the sound of all programs itself, the "
+        + "voice of voicemill too. It would be lowered as well, so lowering rests as long as "
+        + "SoundSource runs."
+    /// While SoundSource runs: without the two shortcuts lowering rests, with them the watch
+    /// turns the sliders of SoundSource down
+    static let duckShortcutsMissing = "Lower other sounds: resting, shortcuts missing"
+    static let duckShortcutsMissingHelp = "SoundSource plays the sound of all programs itself. "
+        + "Lowering then goes through SoundSource, and for that voicemill needs two shortcuts. "
+        + "The entry below sets them up."
+    static let duckViaSoundSourceHelp = "SoundSource runs: while speaking, voicemill turns the "
+        + "sliders of other programs in SoundSource down and back up afterwards."
+    static let shortcutsSetUp = "Set up shortcuts for SoundSource"
+    static let shortcutsRunning = "Setting up shortcuts for SoundSource …"
+    static let shortcutsTitle = "Shortcuts for SoundSource"
+    static let shortcutsImport = "Shortcuts is about to open two shortcuts for import. Click "
+        + "\"Add Shortcut\" for both. Then voicemill calls them once; if Shortcuts asks whether "
+        + "it may pass content to SoundSource, always allow it."
     static let checkTitle = "Check of the conversation mode"
     static let checkAllPresent = "All present."
     static func checkProblems(_ n: Int) -> String { "\(n) problem(s) found." }
@@ -213,6 +257,10 @@ enum Texts {
     static let alwaysOnNotice = "Costs about 1,000 tokens per session (measured in Stimmwerk), also in sessions that work "
         + "in the background. Without it, /speak turns the mode on per session."
     static let announceWaiting = "Announcement when Claude asks or waits for an approval"
+    static let display = "Allow showing the speech marker in apps"
+    static let displayNotice = "For apps such as T3 Code; the switch for it is under "
+        + "Conversation mode afterwards. In the terminal every line then waits briefly for "
+        + "voicemill, about 0.06 s."
     static let showChange = "Show change"
     static let register = "Register"
     static let otherInstallation = "Claude Code already speaks through another installation of "

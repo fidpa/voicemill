@@ -106,6 +106,32 @@ final class ServiceState {
             atPath: Identity.muteDir.appendingPathComponent(Identity.microphoneFile).path)
     }
 
+    /// Show the speech marker in apps on: the file is there (marker_show_on in the hook script)
+    static func markerOn() -> Bool {
+        FileManager.default.fileExists(
+            atPath: Identity.muteDir.appendingPathComponent(Identity.markerFile).path)
+    }
+
+    /// Lower other sounds on: the file is there (duck_on in the hook script)
+    static func duckOn() -> Bool {
+        FileManager.default.fileExists(
+            atPath: Identity.muteDir.appendingPathComponent(Identity.duckFile).path)
+    }
+
+    /// Level in percent as duck_level_read in the hook script: without a file or without a
+    /// number in the first line Identity.duckLevelDefault, above 100 counts as 100
+    static func duckLevelRead() -> Int {
+        let path = Identity.muteDir.appendingPathComponent(Identity.duckLevelFile).path
+        guard let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else { return Identity.duckLevelDefault }
+        let line = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+            .first.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        guard !line.isEmpty, line.allSatisfy({ $0 >= "0" && $0 <= "9" }) else {
+            return Identity.duckLevelDefault
+        }
+        return min(Int(line) ?? 100, 100)
+    }
+
     /// Read anew once at the deadline, not switch to unmuted itself: a hook before v0.8.0 may
     /// have overwritten the file in place in the meantime, and the directory does not report
     /// that. The wall clock keeps running in sleep; one second extra, so that the deadline is

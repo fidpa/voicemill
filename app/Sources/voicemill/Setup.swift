@@ -35,6 +35,8 @@ final class SetupModel: ObservableObject {
     // Conversation mode
     @Published var alwaysOn = true
     @Published var announceWaiting = false
+    /// Hook MessageDisplay (register --display): off, because it slows the terminal down
+    @Published var display = false
     @Published var plan: [String] = []
     @Published var planSwitch: [String] = []
     @Published var conflict = false
@@ -104,6 +106,7 @@ final class SetupModel: ObservableObject {
 
     private var options: [String] {
         (alwaysOn ? ["--always-on"] : []) + (announceWaiting ? ["--announce-waiting"] : [])
+            + (display ? ["--display"] : [])
     }
 
     /// Fetch the plan without writing; with another installation also the plan with --switch,
@@ -295,6 +298,10 @@ struct SetupView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Toggle(Texts.announceWaiting, isOn: $model.announceWaiting)
                 .onChange(of: model.announceWaiting) { model.planFetch() }
+            Toggle(Texts.display, isOn: $model.display)
+                .onChange(of: model.display) { model.planFetch() }
+            Text(Texts.displayNotice).font(.footnote).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             DisclosureGroup(Texts.showChange) {
                 VStack(alignment: .leading) {
                     ForEach(model.conflict ? model.planSwitch : model.plan, id: \.self) {

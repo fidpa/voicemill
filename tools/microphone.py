@@ -37,8 +37,10 @@ from typing import NamedTuple
 
 # Processes that hold the microphone permanently without anyone speaking. arkaudiod (Audio
 # Routing Kit by Rogue Amoeba, comes with Audio Hijack, Loopback, SoundSource) reports input all
-# the time without a device
-IGNORE_DEFAULT = frozenset({"com.rogueamoeba.arkaudiod"})
+# the time without a device. The Mac app reports input while it ducks other sounds (it then reads
+# a process tap, duck.py); without the exception the pause would stop, the ducking would end, the
+# service would speak on, and everything would start over (measured on Stimmwerk, 2026-12-05)
+IGNORE_DEFAULT = frozenset({"com.rogueamoeba.arkaudiod", "io.github.fidpa.voicemill"})
 
 _COREAUDIO = "/System/Library/Frameworks/CoreAudio.framework/CoreAudio"
 _COREFOUNDATION = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
