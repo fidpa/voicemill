@@ -1622,7 +1622,11 @@ class MicrophonePause(unittest.TestCase):
             self.service._pause_clean_up()
         self.assertEqual(self._order(), [question_new, fresh])
         self.assertTrue(reply.done.is_set() and question_old.done.is_set())
-        self.assertEqual(sum("expired" in line for line in log.output), 2)
+        self.assertEqual(sum("expired after" in line for line in log.output), 2)
+        # Exactly one end line per expired job, not stopped on top
+        ends = [json.loads(line.split("Job: ", 1)[1]) for line in log.output
+                if "Job: {" in line]
+        self.assertEqual(sorted(e["reason"] for e in ends), ["expired", "expired"])
         question_new.waiting_since = time.monotonic() - self.s.MICROPHONE_MAX_PRIORITY - 1
         with self.assertLogs("speech_service", "INFO"):
             self.service._pause_clean_up()
@@ -2432,6 +2436,269 @@ class Bundle(unittest.TestCase):
             self.assertTrue(self.service._core_replaced())
         with unittest.mock.patch.object(self.s, "core_version", return_value="v1.0.0"):
             self.assertFalse(self.service._core_replaced())  # the same state
+
+
+class _End(Exception):
+    """Like CallbackStop of the AudioPlayer: the last block."""
+
+
+def _time_info(dac: float, now: float):
+    """Time information of the callback as a real cffi object, as with sounddevice. cffi comes
+    with soundfile, also in the CI without PortAudio."""
+    import cffi
+    ffi = cffi.FFI()
+    ffi.cdef("typedef struct { double inputBufferAdcTime; double currentTime; "
+             "double outputBufferDacTime; } PaStreamCallbackTimeInfo;")
+    return ffi.new("PaStreamCallbackTimeInfo *",
+                   {"inputBufferAdcTime": 0.0, "currentTime": now, "outputBufferDacTime": dac})
+
+
+@unittest.skipUnless(DEPENDENCIES, "numpy and soundfile are missing")
+class ChainInTheService(unittest.TestCase):
+    """Timing points of the chain in the service: line Received per job, exactly one end line
+    Job with reason and points in time up to the first sound at the DAC. The measurement in the
+    callback and at start_stream may never disturb the playback (sounddevice aborts with
+    paAbort on an exception)."""
+
+    def setUp(self):
+        import numpy as np
+        import speech_service
+        self.s = speech_service
+        self.np = np
+        self.dir = Path(tempfile.mkdtemp(prefix="chain"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.service = speech_service.Service(self.dir / "unused.sock", 60)
+        self.service.state = "ready"
+        for patch in (unittest.mock.patch.object(speech_service, "LAST_PCM",
+                                                 self.dir / "last.pcm"),):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _base(self, time_info=None, start_error=None):
+        np = self.np
+        test = self
+
+        class Base:
+            """Like the AudioPlayer of mlx-audio, without a device: start_stream calls the
+            callback once, like a device that requests the first block."""
+
+            def __init__(self, sample_rate=24000):
+                self.sample_rate = sample_rate
+                self.arrival_rate = 2 * sample_rate
+                self.min_buffer_seconds = 1.5
+                self.playing = False
+                self.stream = None
+                self.buffer = []
+                self.last = False
+
+            def queue_audio(self, audio):
+                self.buffer.append(audio)
+                if not self.playing and (self.buffered_samples()
+                                         >= self.arrival_rate * self.min_buffer_seconds):
+                    self.start_stream()
+
+            def buffered_samples(self):
+                return sum(map(len, self.buffer))
+
+            def start_stream(self):
+                if start_error is not None:
+                    raise start_error
+                self.playing = True
+                self.stream = unittest.mock.Mock(latency=0.012, device=0)
+                self.callback(np.zeros((8, 1), np.float32), 8, test.time_info, None)
+
+            def callback(self, outdata, frames, time_info, status):
+                outdata.fill(1.0)
+                if self.last:
+                    raise _End()
+
+            def wait_for_drain(self):
+                if not self.playing and self.buffer:
+                    self.start_stream()
+
+            def stop_stream(self, *, abort=False):
+                self.playing = False
+                self.stream = None
+
+            def flush(self):
+                self.buffer.clear()
+
+        self.time_info = time_info
+        return self.s.with_volume(Base)(sample_rate=24000)
+
+    def _job(self, **extra):
+        return self.s.Job(text="A sentence that is long enough for a chunk of its own.",
+                          voice="narrator", tempo=1.0, keep_breath=True,
+                          round=self.service.round, source="session-a", **extra)
+
+    def _lines(self, log, kind: str) -> list[dict]:
+        return [json.loads(line.split(f"{kind}: ", 1)[1]) for line in log.output
+                if f"{kind}: {{" in line]
+
+    def _speak(self, job, time_info=None) -> dict:
+        np = self.np
+        self.service.player = self._base(time_info)
+        # 10 ms of silence, then voice: silence_ms is 10
+        sound = np.concatenate([np.zeros(240, np.float32), np.full(24000, 0.5, np.float32)])
+        with unittest.mock.patch.object(self.s.qwen, "synthesize_chunk", return_value=sound), \
+                self.assertLogs("speech_service", "INFO") as log:
+            self.service._speak(None, job, None, "", None)
+        lines = self._lines(log, "Job")
+        self.assertEqual(len(lines), 1)
+        return lines[0]
+
+    def test_callback_notes_the_first_block_and_never_raises(self):
+        np = self.np
+        player = self._base()
+        block = np.zeros((8, 1), np.float32)
+        player.callback(block, 8, None, None)
+        dac, now, mono = player.first_block
+        self.assertEqual((dac, now), (None, None))
+        self.assertIsInstance(mono, float)
+        # Only the first block counts
+        player.callback(block, 8, _time_info(5.0, 4.9), None)
+        self.assertEqual(player.first_block[2], mono)
+        # A real cffi object, as with sounddevice
+        player.first_block = None
+        player.callback(block, 8, _time_info(5.0, 4.9), None)
+        self.assertEqual(player.first_block[:2], (5.0, 4.9))
+
+        class Broken:
+            @property
+            def outputBufferDacTime(self):
+                raise ValueError("broken")
+
+        player.first_block = None
+        player.factor = 0.25
+        player.callback(block, 8, Broken(), None)  # no error, the volume keeps acting
+        self.assertTrue(np.allclose(block[-1], 0.25))
+        # The last block with CallbackStop of the player also comes through as before
+        player.last = True
+        with self.assertRaises(_End):
+            player.callback(block, 8, None, None)
+
+    def test_start_stream_notes_the_first_start_and_the_reason(self):
+        player = self._base()
+        player.buffer.append(self.np.zeros(12000, self.np.float32))
+        player.start_reason = "stock"
+        player.start_stream()
+        info = player.start_info
+        self.assertEqual((info["reason"], info["buffer_ms"], info["needed_ms"],
+                          info["latency_ms"]),
+                         ("stock", 500, 3000, 12))
+        self.assertIsNone(player.start_reason)
+        player.start_stream()  # underrun: a second start does not change the values
+        self.assertEqual((player.starts, player.start_info), (2, info))
+
+    def test_errors_of_the_measurement_do_not_prevent_the_start(self):
+        player = self._base()
+        player.buffered_samples = unittest.mock.Mock(side_effect=RuntimeError("broken"))
+        player.start_stream()
+        self.assertTrue(player.playing)
+
+    def test_error_at_the_start_reaches_the_caller(self):
+        self.service.player = self._base(start_error=OSError("no output device"))
+        with self.assertRaises(OSError):
+            self.service.player.start_stream()
+
+    def test_end_line_with_times_up_to_the_sound(self):
+        job = self._job(chain="0a1b2c3d")
+        line = self._speak(job)
+        self.assertEqual((line["reason"], line["chain"], line["start_reason"],
+                          line["silence_ms"], line["sound_source"], line["first_stock"]),
+                         ("done", "0a1b2c3d", "short", 10, "callback", False))
+        order = [line[f"{n}_ms"] for n in ("lock", "computed", "enqueued", "start",
+                                           "callback")]
+        self.assertEqual(order, sorted(order))
+        self.assertGreaterEqual(line["sound_ms"], line["callback_ms"])
+        # The interface (result, status) stays without the timing points
+        self.assertNotIn("reason", job.result)
+        self.assertNotIn("sound_ms", self.service.last)
+
+    def test_sound_at_the_dac_when_the_clock_fits(self):
+        now = time.monotonic()
+        line = self._speak(self._job(), _time_info(now + 0.05, now))
+        self.assertEqual((line["sound_source"], line["dac_ms"]), ("dac", 50))
+        # DAC plus 10 ms of silence, against the call of the callback: about 60 ms later
+        self.assertAlmostEqual(line["sound_ms"] - line["callback_ms"], 60, delta=15)
+        # Another clock: fallback to the callback
+        line = self._speak(self._job(), _time_info(1000.05, 1000.0))
+        self.assertEqual(line["sound_source"], "callback")
+        self.assertNotIn("dac_ms", line)
+
+    def test_silence_empty_when_nothing_is_audible(self):
+        self.assertIsNone(self.s._silence_ms(self.np.zeros(100, self.np.float32)))
+        self.assertEqual(self.s._silence_ms(self.np.r_[self.np.zeros(48), 0.5]), 2)
+
+    def test_received_with_id_and_without(self):
+        now = self.s._ms_epoch()
+        request = {"cmd": "speak", "text": "Hello world.", "source": "session-a",
+                   "chain": f"0a1b2c3d {now - 300}", "chain_send_ms": now - 20,
+                   "chain_service_started": True}
+        with self.assertLogs("speech_service", "INFO") as log:
+            self.assertTrue(self.service._handle(request)["ok"])
+            # An ID that does not fit does not reject the job
+            self.assertTrue(self.service._handle({**request, "chain": "x; rm"})["ok"])
+            self.assertTrue(self.service._handle({**request, "chain": 5})["ok"])
+        with_id, without, number = self._lines(log, "Received")
+        self.assertEqual((with_id["nr"], with_id["chain"], with_id["service_started"],
+                          with_id["ahead"], with_id["in_progress"], with_id["source_k"]),
+                         (1, "0a1b2c3d", True, 0, False,
+                          self.s._source_ident("session-a")))
+        self.assertGreaterEqual(with_id["client_ms"], 300)
+        self.assertGreaterEqual(with_id["send_ms"], 20)
+        self.assertEqual((without["nr"], without["ahead"]), (2, 1))
+        self.assertNotIn("chain", without)
+        self.assertNotIn("chain", number)
+        self.assertNotIn("x; rm", "".join(log.output))
+
+    def test_continuation_inherits_nr_and_id(self):
+        job = self._job(chain="0a1b2c3d", nr=7)
+        job.times["fetched"] = time.monotonic()
+        self.assertTrue(self.service._pause(job, [("One more sentence.", True)], [],
+                                            self.s.MICROPHONE))
+        continuation = self.service.jobs.get_nowait()
+        self.assertEqual((continuation.nr, continuation.chain, continuation.times),
+                         (7, "0a1b2c3d", {}))
+
+    def test_one_end_line_per_job(self):
+        job = self._job()
+        with self.assertLogs("speech_service", "INFO") as log:
+            self.service._end(job, "expired")
+            self.service._end(job, "stopped")
+        self.assertEqual([line["reason"] for line in self._lines(log, "Job")], ["expired"])
+
+    def test_client_passes_the_id_on(self):
+        sent = []
+
+        def start(wait=True, started=None):
+            if started is not None:
+                started.append(True)
+            return True
+
+        def send(request, timeout=10.0):
+            sent.append(request)
+            return {"ok": True}
+
+        for environment in ({self.s.CHAIN_VARIABLE: "0a1b2c3d 1796676022944"}, {}):
+            with unittest.mock.patch.object(sys, "argv", ["speech_service.py", "Hello."]), \
+                    unittest.mock.patch.dict(os.environ, environment), \
+                    unittest.mock.patch.object(self.s, "service_start", side_effect=start), \
+                    unittest.mock.patch.object(self.s, "send", side_effect=send):
+                if not environment:
+                    os.environ.pop(self.s.CHAIN_VARIABLE, None)
+                self.assertEqual(self.s.main(), 0)
+        with_id, without = sent
+        self.assertEqual((with_id["chain"], with_id["chain_service_started"]),
+                         ("0a1b2c3d 1796676022944", True))
+        self.assertIsInstance(with_id["chain_send_ms"], int)
+        self.assertFalse({"chain", "chain_send_ms", "chain_service_started"} & set(without))
+
+    def test_service_does_not_inherit_the_id(self):
+        with unittest.mock.patch.dict(os.environ, {self.s.CHAIN_VARIABLE: "0a1b2c3d 1"}), \
+                unittest.mock.patch.object(self.s.subprocess, "Popen") as popen:
+            self.s._service_process(None)
+        self.assertNotIn(self.s.CHAIN_VARIABLE, popen.call_args.kwargs["env"])
 
 
 if __name__ == "__main__":

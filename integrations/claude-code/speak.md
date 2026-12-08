@@ -137,6 +137,8 @@ next desk would say it.
   one is dropped by the hook script, which speaks only a fallback sentence.
 - **One name for one thing.** What is called "the service" once is not called "the server"
   later. To a listener two names sound like two things.
+- **Name the words you talk about.** Quotation marks cannot be heard. Instead of "after however
+  a comma is missing" say "after the word however a comma is missing".
 - **Write out everything the voice would otherwise misread:** numbers and dates as spoken
   ("two point six seconds", "on November twenty-sixth"), abbreviations resolved ("for
   example" instead of "e.g."), no characters like %, €, →, / or &. Technical terms may

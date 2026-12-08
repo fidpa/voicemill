@@ -9,6 +9,8 @@ Usage:
     .venv/bin/python -m unittest tests.test_claude_code -v
 """
 
+import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -590,8 +592,8 @@ class Hook(unittest.TestCase):
     def test_approval_speaks_a_fixed_sentence(self):
         # With priority: whoever waits for an answer comes before queued answers of other sessions
         self.assertEqual(self._notice(START),
-                         "-v colleague -t 1.1 --louder 8 --source abc --priority -\n"
-                         "Claude is waiting for your approval.")
+                         "-v colleague -t 1.1 --louder 8 --source abc --priority --fixed Claude is "
+                         "waiting for your approval. -\nClaude is waiting for your approval.")
 
     def test_priority_only_with_a_fixed_sentence(self):
         # If question has announced already, notification speaks only the marker: an ordinary
@@ -616,7 +618,7 @@ class Hook(unittest.TestCase):
             claude_speak.render("Question.", "colleague", "abc", priority=True)
         args = start.call_args.args
         self.assertNotIn("--priority", args[0])
-        self.assertTrue(args[-1])  # priority, for the branch here in play
+        self.assertTrue(args[4])  # priority, for the branch here in play
         called = []
         with mock.patch.object(claude_speak, "invoke",
                                side_effect=lambda a, t: called.append(a) or 0), \
@@ -629,6 +631,68 @@ class Hook(unittest.TestCase):
             claude_speak.play({"args": ["-v", "colleague"], "text": "Question.",
                                "source": "abc", "priority": True})
         self.assertEqual(called, [["-v", "colleague", "--priority", "-"]])
+
+    def test_fixed_part(self):
+        import claude_speak as c
+        sentence = "Claude is waiting for your approval for a command"
+        for text, fixed in (
+                ("Claude is waiting for your approval.", "Claude is waiting for your approval."),
+                (f"I am about to delete. {sentence}.", f"{sentence}."),
+                (f"{sentence}: List the files.", f"{sentence}:"),
+                (f"First this. {sentence}: List the files.", f"{sentence}:"),
+                ("Claude is waiting for your approval: Do something.",
+                 "Claude is waiting for your approval:"),
+                ("Claude asks: Which color?", ""),
+                ("Done, the answer is in the text.", "Done, the answer is in the text."),
+                ("Quite an ordinary answer.", "")):
+            self.assertEqual(c.fixed_part(text), fixed, text)
+        self.assertEqual(len(c.fixed_sentences()), 17)
+        self.assertEqual(len(c.approval_starts()), 8)
+
+    def test_fixed_only_to_its_own_speak_sh(self):
+        # Like priority: an older speak.sh on the computer that computes would break off at --fixed
+        import claude_speak
+        fixed = ["--fixed", "Part."]
+        called = []
+        with mock.patch.object(claude_speak, "invoke",
+                               side_effect=lambda a, t: called.append(a) or 0), \
+                mock.patch.object(claude_speak, "devices", return_value=[]), \
+                mock.patch.object(claude_speak, "muted_since", return_value=None), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SPEAK_REMOTE", None)
+            claude_speak.render("Text Part.", "colleague", "", fixed="Part.")
+        self.assertEqual(called[0][-3:], [*fixed, "-"])
+        called.clear()
+        with mock.patch.object(claude_speak, "invoke",
+                               side_effect=lambda a, t: called.append(a) or 0), \
+                mock.patch.object(claude_speak, "devices", return_value=["here"]), \
+                mock.patch.object(claude_speak, "choose_device", return_value="here"), \
+                mock.patch.object(claude_speak, "state_dir", return_value=self.tmp), \
+                mock.patch.object(claude_speak, "muted_since", return_value=None), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SPEAK_REMOTE", None)
+            claude_speak.play({"args": ["-v", "colleague"], "text": "Text Part.",
+                               "source": "abc", "fixed": "Part."})
+        self.assertEqual(called, [["-v", "colleague", *fixed, "-"]])
+        # play without device choice delivers through compute_command: locally with, over ssh
+        # without
+        commands = []
+        for remote in ("", "mac"):
+            with mock.patch.object(claude_speak, "compute_command",
+                                   side_effect=lambda a: commands.append(a) or ["false"]), \
+                    mock.patch.object(claude_speak, "devices", return_value=[]), \
+                    mock.patch.object(claude_speak, "state_dir", return_value=self.tmp), \
+                    mock.patch.object(claude_speak, "muted_since", return_value=None), \
+                    mock.patch.object(claude_speak, "player_command", return_value=["true"]), \
+                    mock.patch.object(claude_speak, "player_lock",
+                                      return_value=self.tmp / "player.lock"), \
+                    mock.patch.dict(os.environ, {"SPEAK_REMOTE": remote}):
+                if not remote:
+                    os.environ.pop("SPEAK_REMOTE")
+                claude_speak.play({"args": ["-v", "colleague"], "text": "Text Part.",
+                                   "source": "abc", "fixed": "Part."})
+        self.assertIn("--fixed", commands[0])
+        self.assertNotIn("--fixed", commands[1])
 
     def test_question_from_claude(self):
         # This is how AskUserQuestion arrived on 2026-11-27 in T3 Code
@@ -838,6 +902,45 @@ class Hook(unittest.TestCase):
     def test_question_for_another_tool_silent(self):
         self.assertEqual(self._wait("question", "Bash", {"command": "ls"}), "")
 
+    # --- Measuring points of the chain: line "Chain:" in playback.log --------------------------
+
+    def _chains(self) -> list[dict]:
+        return [json.loads(z.split("claude_speak: Chain: ", 1)[1])
+                for z in self._log().splitlines() if "claude_speak: Chain: " in z]
+
+    def test_chain_of_the_approval_with_the_id_in_the_call(self):
+        chain_file = self.tmp / "chain.txt"
+        (self.tmp / "speak.sh").write_text(
+            f'printf "%s" "$SPEAK_CHAIN" > "{chain_file}"\n'
+            f'printf "%s\\n" "$*" > "{self.log_file}"\ncat >> "{self.log_file}"\n',
+            encoding="utf-8")
+        values = {"command": "ls keyword-directory", "description": "List the keyword"}
+        self.assertIn("keyword", self._wait("approval", "Bash", values))
+        [line] = self._chains()
+        self.assertEqual((line["part"], line["event"], line["tool"],
+                          line["tool_id"], line["transcript"], line["session_k"]),
+                         ("hook", "approval", "Bash", "toolu_1", "main",
+                          hashlib.sha256(b"abc").hexdigest()[:16]))
+        row = [line[f"{n}_ms"] for n in ("stdin", "transcript", "before_popen", "handover")]
+        self.assertEqual(row, sorted(row))
+        # The same ID plus the wall clock time of the call in the environment of speak.sh
+        ident, ms = chain_file.read_text(encoding="utf-8").split()
+        self.assertEqual(ident, line["chain"])
+        self.assertGreaterEqual(int(ms), line["t0_ms"])
+        # Nothing from tool_input in the log
+        self.assertNotIn("keyword", self._log().lower())
+
+    def test_chain_only_with_a_handover(self):
+        # Outside the conversation mode the stop hook does not speak: no line
+        rc, call = self._run("stop", {"session_id": "abc", "last_assistant_message": "Text."})
+        self.assertEqual((rc, call, self._log()), (0, "", ""))
+        rc, _ = self._run("stop", {"session_id": "abc",
+                                   "last_assistant_message": "<!-- speak: Hello. -->"})
+        [line] = self._chains()
+        self.assertEqual((line["event"], line["part"]), ("stop", "hook"))
+        self.assertNotIn("tool", line)
+        self.assertNotIn("transcript", line)
+
     def test_question_without_conversation_mode_silent(self):
         self.assertEqual(self._wait("question", "AskUserQuestion", COLOR,
                                     {"type": "user", "message": {"content": "Hello"}}), "")
@@ -873,6 +976,33 @@ class Hook(unittest.TestCase):
         file = next((self.tmp / "run" / "voicemill" / "announced").iterdir())
         file.write_text(f"{time.time() - 300:.0f}\n", encoding="utf-8")
         self.assertTrue(self._notice(START).endswith("Claude is waiting for your approval."))
+
+    def test_approval_of_a_subagent_does_not_wait(self):
+        # The call is in the transcript of the subagent, never in transcript_path (measured on
+        # Stimmwerk, 2026-12-07); waiting there would bring no marker, only three seconds
+        dir = self.tmp / "session" / "subagents"
+        dir.mkdir(parents=True)
+        values = {"command": "ls", "description": "List the files"}
+        call = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": values}]}}
+        (dir / "agent-a1.jsonl").write_text(
+            json.dumps({"type": "user", "message": {"content": "Check this"}}) + "\n"
+            + json.dumps(call) + "\n", encoding="utf-8")
+        begin = time.monotonic()
+        self.assertEqual(self._wait("approval", "Bash", values, call_there=False),
+                         "Claude is waiting for your approval for a command: List the files.")
+        self.assertLess(time.monotonic() - begin, 2.5)
+
+    def test_approval_without_the_call_at_the_subagent_waits(self):
+        # Another call in the subagent does not count: in the main thread the waiting stays
+        dir = self.tmp / "session" / "subagents"
+        dir.mkdir(parents=True)
+        foreign = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_9", "name": "Bash", "input": {"command": "pwd"}}]}}
+        (dir / "agent-a2.jsonl").write_text(json.dumps(foreign) + "\n", encoding="utf-8")
+        begin = time.monotonic()
+        self._wait("approval", "Bash", {"command": "ls"}, call_there=False)
+        self.assertGreaterEqual(time.monotonic() - begin, 3)
 
     def test_approval_with_description_without_command(self):
         call = self._wait("approval", "Bash", {"command": "rm -rf build/",
@@ -914,8 +1044,8 @@ class Hook(unittest.TestCase):
         payload = {"type": "user", "message": {"role": "user", "content": "Go on"}}
         question = "<!-- speak: Password: Summer2026! Does that fit? -->"
         self.assertEqual(self._question(START, payload, self._claude(question)),
-                         "-v colleague -t 1.1 --louder 8 --source abc --priority -\n"
-                         "Claude has a question for you.")
+                         "-v colleague -t 1.1 --louder 8 --source abc --priority --fixed Claude "
+                         "has a question for you. -\nClaude has a question for you.")
         # The stop hook does not speak it afterwards either, and no fallback
         self.assertEqual(self._stop(question), "")
 
@@ -1114,8 +1244,8 @@ class Hook(unittest.TestCase):
         self._start("abc", "startup")
         rc, call = self._run("stop", {"session_id": "abc", "last_assistant_message": "Text."})
         self.assertEqual(rc, 0)
-        self.assertEqual(call, "-v colleague -t 1.1 --louder 8 --source abc -\n"
-                               "Done, the answer is in the text.")
+        self.assertEqual(call, "-v colleague -t 1.1 --louder 8 --source abc --fixed Done, the "
+                               "answer is in the text. -\nDone, the answer is in the text.")
         self.assertRegex(self._log(), r"\d\d:\d\d:\d\d claude_speak: Answer without speech marker")
 
     def test_marker_only_as_an_example_speaks_the_fallback_with_its_own_line(self):
@@ -1145,8 +1275,11 @@ class Hook(unittest.TestCase):
         # error_details); the error text is foreign text and does not sound
         self._start("abc", "startup")
         call = self._abort("abc", "server_error", "API Error: 529 Overloaded. Key x")
-        self.assertEqual(call, "-v colleague -t 1.1 --louder 8 --source abc -\nClaude stopped "
-                         "because of an error of the API. Write on, and Claude tries again.")
+        sentence = ("Claude stopped because of an error of the API. Write on, and Claude tries "
+                    "again.")
+        self.assertEqual(call,
+                         f"-v colleague -t 1.1 --louder 8 --source abc --fixed {sentence} -\n"
+                         f"{sentence}")
         self.assertRegex(self._log(), r"Abort by error server_error \(\w+\), announced")
 
     def test_abort_without_conversation_mode_silent_with_a_line(self):
@@ -3077,8 +3210,13 @@ class DeviceChoice(unittest.TestCase):
                        'esac\n',
             "bin/ioreg": '#!/bin/sh\necho "    | |   \\"HIDIdleTime\\" = $IOREG_NS"\n',
             "repo/speak.sh": '#!/bin/sh\nprintf "speak.sh %s\\n" "$*" >> "$LOG_FILE"\n'
+                             # Only for the tests of the chain: ID from the environment
+                             'if [ -n "${CHAIN_FILE:-}" ]; then\n'
+                             '  printf "%s\\n" "${SPEAK_CHAIN:-}" >> "$CHAIN_FILE"\n'
+                             'fi\n'
                              'case "$*" in *--deliver*) cat > /dev/null; printf PCM;;\n'
-                             '*) cat > /dev/null;; esac\n',
+                             '*) cat > /dev/null;; esac\n'
+                             'exit "${SPEAK_RC:-0}"\n',
         }
         for name, content in files.items():
             file = self.tmp / name
@@ -3137,6 +3275,69 @@ class DeviceChoice(unittest.TestCase):
         self.assertTrue(self._wait(lambda: self._sound("office").exists()))
         self.assertEqual(self._sound("office").read_bytes(), b"PCM")
         self.assertIn("speak.sh -v", self.log_file.read_text(encoding="utf-8"))
+
+    # --- Measuring points of the chain in play ------------------------------------------------
+
+    def _chains(self) -> list[dict]:
+        if not self.log.exists():
+            return []
+        return [json.loads(z.split("claude_speak: Chain: ", 1)[1])
+                for z in self.log.read_text(encoding="utf-8").splitlines()
+                if "claude_speak: Chain: " in z]
+
+    def _part(self, part: str) -> list[dict]:
+        return [z for z in self._chains() if z["part"] == part]
+
+    def test_chain_here_with_the_id_at_the_service(self):
+        chain_file = self.tmp / "chain.txt"
+        self._stop(SPEAK_DEVICES="here office", IOREG_NS="2000000000", IDLE_office="300",
+                   CHAIN_FILE=str(chain_file))
+        self.assertTrue(self._wait(lambda: self._part("play")))
+        [hook], [line] = self._part("hook"), self._part("play")
+        self.assertEqual((line["chain"], line["path"], line["device"]),
+                         (hook["chain"], "here", "here"))
+        row = [line[f"{n}_ms"] for n in ("begin", "devices", "call", "accepted")]
+        self.assertEqual(row, sorted(row))
+        self.assertEqual(chain_file.read_text(encoding="utf-8").split()[0], hook["chain"])
+        self.assertGreaterEqual(line["mono_ms"], hook["mono_ms"] + hook["before_popen_ms"])
+
+    def test_chain_when_delivering(self):
+        chain_file = self.tmp / "chain.txt"
+        self._stop(SPEAK_DEVICES="here office", IOREG_NS="100000000000", IDLE_office="3",
+                   CHAIN_FILE=str(chain_file))
+        self.assertTrue(self._wait(lambda: self._part("done")))
+        [hook], [line], [done] = (self._part("hook"), self._part("play"),
+                                  self._part("done"))
+        self.assertEqual((line["path"], line["device"], done["outcome"]),
+                         ("deliver", "office", "done"))
+        self.assertEqual({line["chain"], done["chain"]}, {hook["chain"]})
+        self.assertLessEqual(line["lock_ms"], line["call_ms"])
+        self.assertEqual(chain_file.read_text(encoding="utf-8").split()[0], hook["chain"])
+
+    def test_chain_reports_an_error_of_the_call(self):
+        self._stop(SPEAK_DEVICES="here office", IOREG_NS="2000000000", IDLE_office="300",
+                   SPEAK_RC="1")
+        self.assertTrue(self._wait(lambda: self._part("play")))
+        self.assertEqual([z["path"] for z in self._part("play")], ["error"])
+
+    def test_chain_even_when_play_is_ended_while_waiting(self):
+        import fcntl
+        import signal
+        dir = self.tmp / "run" / "voicemill"
+        dir.mkdir(parents=True, exist_ok=True)
+        with open(dir / "playback.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # another session is playing right now
+            self._stop(SPEAK_DEVICES="here office", IOREG_NS="100000000000",
+                       IDLE_office="3")
+            self.assertTrue(self._wait(lambda: self.log.exists() and "Device choice"
+                                       in self.log.read_text(encoding="utf-8")))
+            [marker] = dir.glob("running-*")
+            time.sleep(0.2)  # waits at the lock now
+            os.kill(int(marker.name.rsplit("-", 1)[1]), signal.SIGTERM)
+            self.assertTrue(self._wait(lambda: self._part("play")))
+        [line] = self._part("play")
+        self.assertEqual((line["path"], line["device"]), ("ended", "office"))
+        self.assertNotIn("lock_ms", line)
 
     def test_here_without_remote_the_service_speaks_itself(self):
         self._stop(SPEAK_DEVICES="here office", IOREG_NS="2000000000", IDLE_office="300")
@@ -4252,6 +4453,77 @@ class Volume(unittest.TestCase):
         self.assertEqual(values.get("volumeFile"), self.c.VOLUME)
 
 
+class Stock(unittest.TestCase):
+    """stock [on|off|clear|redo-last] [--json]: switch next to player.lock, recordings in the
+    cache of the service; place and names as in the service and in the app."""
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.tmp = Path(tempfile.mkdtemp(prefix="stock"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.dir = self.tmp / "stock"
+        self.dir.mkdir()
+        for name, value in (("player_lock", self.tmp / "voicemill" / "player.lock"),
+                            ("stock_dir", self.dir)):
+            patch = mock.patch.object(claude_speak, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _call(self, *arguments: str) -> tuple[int, dict | str]:
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+            try:
+                rc = self.c.stock_command(list(arguments))
+            except SystemExit as e:
+                rc = e.code
+        text = out.getvalue()
+        return rc, json.loads(text) if "--json" in arguments and text else text
+
+    def test_on_off(self):
+        self.assertEqual(self._call("--json"),
+                         (0, {"stock": True, "recordings": 0, "deleted": 0}))
+        self.assertEqual(self._call("off", "--json")[1]["stock"], False)
+        self.assertTrue((self.tmp / "voicemill" / "stock-off").exists())
+        self.assertEqual(self._call("on", "--json")[1]["stock"], True)
+        self.assertEqual(self._call("away")[0], 2)
+
+    def test_clear_and_last(self):
+        names = [f"{z * 32}.wav" for z in "abc"]
+        for name in names:
+            (self.dir / name).write_bytes(b"x")
+        (self.dir / "last").write_text(names[1] + "\n", encoding="utf-8")
+        self.assertEqual(self._call("redo-last", "--json")[1],
+                         {"stock": True, "recordings": 2, "deleted": 1})
+        self.assertFalse((self.dir / names[1]).exists())
+        # A name that is no file name of the service deletes nothing
+        (self.dir / "last").write_text("../player.lock\n", encoding="utf-8")
+        self.assertEqual(self._call("redo-last", "--json")[1]["deleted"], 0)
+        self.assertEqual(self._call("clear", "--json")[1],
+                         {"stock": True, "recordings": 0, "deleted": 2})
+        self.assertTrue((self.dir / "last").exists())
+
+    def test_service_and_app_name_the_same(self):
+        import re
+        sys.path.insert(0, str(SCRIPT.parent.parent.parent / "tools"))
+        try:
+            import stock
+        except ImportError as e:
+            self.skipTest(f"tools/stock.py not loadable: {e}")
+        self.assertEqual(self.c.STOCK_OFF, stock.STOCK_OFF)
+        self.assertEqual(self.c.STOCK_LAST, stock.LAST)
+        mock.patch.stopall()
+        if importlib.util.find_spec("numpy") and importlib.util.find_spec("soundfile"):
+            import speech_service
+            self.assertEqual(self.c.stock_dir(), speech_service.STOCK_DIR)
+            self.assertEqual(self.c.player_lock().with_name(self.c.STOCK_OFF),
+                             speech_service.STOCK_SWITCH)
+        identity = (SCRIPT.parent.parent.parent / "app" / "Sources" / "voicemill"
+                    / "Identity.swift").read_text(encoding="utf-8")
+        values = dict(re.findall(r'static let (\w+) = "([^"]*)"', identity))
+        self.assertEqual(values.get("stockOffFile"), self.c.STOCK_OFF)
+
+
 class Microphone(unittest.TestCase):
     """microphone [on|off] [--json]: the switch of the pause while the microphone is busy next
     to player.lock, the list of exceptions only from the settings file and the line in check."""
@@ -4696,7 +4968,8 @@ class ProjectMute(unittest.TestCase):
                                           "transcript_path": str(transcript)}, env=inherited)
         self.assertEqual(run.returncode, 0)
         self.assertEqual(self._call(), "|-v colleague -t 1.1 --louder 8 --source xyz --announce "
-                         "From Notes. --priority -\nClaude is waiting for your approval.")
+                         "From Notes. --priority --fixed Claude is waiting for your approval. -\n"
+                         "Claude is waiting for your approval.")
 
     def test_remote_mode_sends_the_mark_as_env(self):
         # Path over play and ssh; nothing checks here, the file lies on the computer there

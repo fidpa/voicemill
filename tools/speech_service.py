@@ -8,7 +8,8 @@ an abort).
 
 Usage:
     .venv/bin/python tools/speech_service.py [-v VOICE] [-t TEMPO] [--louder DB] [--keep-breath]
-        [--wait | --deliver | --file] [--source ID [--announce TEXT]] [--priority] [TEXT | -]
+        [--wait | --deliver | --file] [--source ID [--announce TEXT]] [--priority]
+        [--fixed PART] [TEXT | -]
     .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]] | --status
     .venv/bin/python tools/speech_service.py --quit | --prestart
     .venv/bin/python tools/speech_service.py --projects | --project-mute NAME DEADLINE
@@ -37,6 +38,10 @@ Design:
       sentence and while draining (_drain). Accesses audio_buffer, buffer_lock and
       drain_event of the AudioPlayer of mlx-audio 0.6.1; if they are missing, it pauses only
       before the next sentence.
+    - --fixed names a fixed part of the text, such as "Claude is waiting for your approval for
+      a command:". The service computes it once, checks the recording and stores it in the
+      stock under STOCK_DIR; after that it plays it without computing (stock.py,
+      _plan_with_stock).
     - The text is split into sentences and produced sentence by sentence while the
       previous one is already playing. Short sentences are merged with the next one,
       otherwise the output sounds choppy. Synthesis, check per chunk and voice clone
@@ -77,6 +82,12 @@ Design:
       meanwhile ends when it is taken (_project_silent); what is sounding already plays to the
       end. --projects, --project-mute, --project-unmute and --projects-unmute read and switch
       the file for another device whose hook script lets this one compute.
+      Timing points of the chain from the hook to the first sound: the hook script gives each
+      job an ID (environment CHAIN_VARIABLE, "<8 hex> <epoch ms>"), the call passes it on as
+      the field chain. The service writes one line "Received: {...}" per job and exactly one
+      end line "Job: {...}" with reason (done, aborted, paused, silent, stopped, expired,
+      error) and points in time in ms from receipt, up to the first audible sound at the DAC
+      (field sound_ms); also without an ID. Evaluated by chain.py.
       The volume of this device (file VOLUME next to it, 0 to 100 percent) it applies when
       playing (with_volume) and reads again while it plays; audio for --deliver, --file and
       LAST_PCM stays unchanged.
@@ -106,8 +117,11 @@ Design:
 Protocol: one JSON line per connection, one JSON line as the reply.
     {"cmd": "speak", "text": "...", "voice": "narrator", "tempo": 1.2, "louder": 0,
      "source": "", "announce": "", "keep_breath": false, "wait": false, "priority": false,
-     "project": ""}
+     "project": "", "fixed": "", "chain": "", "chain_send_ms": 0,
+     "chain_service_started": false}
     {"cmd": "stop", "source": "", "else_current": false} | {"cmd": "status"} | {"cmd": "quit"}
+    chain and the two fields after it only serve the log; a chain that does not follow the
+    pattern "<8 hex> <13 digits>" the service skips without rejecting the job.
     The reply to status names state, error, load_time_s, speaking, queue, last_job, plus
     version (VERSION in the bundle, empty in a clone), core (path of this file) and breath
     ("loading", "on", "missing", "error"; "unchecked" if the model did not load at all),
@@ -131,6 +145,11 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     the service is playing itself right now. The reply names in "hit" what it hit: own,
     current, none, all.
     The announce text is put in front when another source spoke audibly last.
+    fixed names a fixed part at the end or in the middle of the text (approval, question,
+    abort). It becomes chunks of its own whose audio the service stores in the stock after the
+    first computing and plays without computing after that (stock.py). If fixed is empty or
+    not in the text, the stock is off (file stock-off next to last.pcm) or only one chunk under
+    SHORT_ALONE characters follows, the job runs as without fixed.
     With "deliver": true (not together with wait) the service replies with the header
     line {"ok": true, "format": "s16le", "rate": 24000, "channels": 1}, then raw audio
     follows until the end of the connection.
@@ -139,6 +158,7 @@ Protocol: one JSON line per connection, one JSON line as the reply.
 """
 
 import argparse
+import hashlib
 import hmac
 import importlib.util
 import io
@@ -151,6 +171,7 @@ import queue
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -164,6 +185,7 @@ from pathlib import Path
 import file_lock
 import numpy as np
 import qwen
+import stock
 
 SCRIPT = Path(__file__).resolve()
 # Windows: TCP on 127.0.0.1 with a token instead of a Unix socket, playback only via deliver
@@ -213,6 +235,21 @@ FILE_AGE = 7 * 24 * 3600  # seconds; the next call deletes older files
 # Audio of the last own output, for "Replay" (claude_speak.py replay). The same place where a
 # player under the lock of the hook script records, therefore ~/.cache
 LAST_PCM = Path.home() / ".cache" / "voicemill" / "last.pcm"
+# Stock of fixed announcements (stock.py). The switch lies next to LAST_PCM like the other
+# switches of the hook script, the recordings in the cache of the service; claude_speak.py stock
+# names both
+STOCK_DIR = CACHE_DIR / "stock"
+STOCK_SWITCH = LAST_PCM.with_name(stock.STOCK_OFF)
+# If a description under this many characters follows the fixed part, the job stays a text as
+# before: alone, such a short chunk gave no sound several times under MLX (in the log up to
+# 2026-12-07 only with 1 to 19 characters, measured on Stimmwerk), with the fixed part before
+# it it merges (chunks)
+SHORT_ALONE = 20
+# Switch of the ducking (duck in the hook script). The watch ducks at the third hit in the beat
+# of 0.2 s (duck.py HITS, ROUND); a sound from the stock otherwise plays before that.
+# Computed sounds have this lead-in by themselves
+DUCK = "duck"
+DUCK_LEAD_IN = 0.6  # seconds of silence before a sound from the stock at the start of a job
 # History (note_foreign_job): written with history_note from the hook script, so that format
 # and place stand only there. In the bundle it lies at the same place (app/build.sh)
 HISTORY_SCRIPT = SCRIPT.parents[1] / "integrations" / "claude-code" / "claude_speak.py"
@@ -235,6 +272,18 @@ PROJECT_VARIABLE = "SPEAK_PROJECT"  # as in the hook script
 MUTED_PROJECT_RC = 76  # as in the hook script: job not accepted, the project is muted
 SILENT_PROJECT = "project"  # note in the history, as in the hook script
 _projects_state: tuple = (None, {})  # (identity of the file, key to deadline), _muted_projects
+# Timing points of the chain from the hook to the first sound: ID per job from the hook script,
+# "<8 hex> <epoch ms of the call>", as in the hook script. The service writes one line Received
+# and one end line Job per job into the log; a value that does not fit stays empty
+CHAIN_VARIABLE = "SPEAK_CHAIN"
+CHAIN_PATTERN = re.compile(r"[0-9a-f]{8} \d{13}")
+# The first sample above this amount counts as audible (-40 dBFS). Measured on Stimmwerk on
+# 2026-12-07: the silence before the voice lies at most at 0.0002, the onset rises above 0.01
+# within 15 ms
+SOUND_THRESHOLD = 0.01
+# PortAudio reports times on macOS on the clock of time.monotonic (mach_absolute_time). If
+# currentTime differs from it by more, the time at the DAC counts as not comparable
+DAC_CLOCK_TOLERANCE = 0.2
 
 
 def _project_key(name: str) -> str:
@@ -338,8 +387,54 @@ def with_volume(base):
             # because _volume_watch writes factor anew every VOLUME_ROUND
             self.fade = 1.0
             self._applied = 1.0
+            # Timing points of the chain, reset per job by Service._output: reason of the next
+            # start (set by the service, else the threshold of queue_audio), values of the first
+            # start, times of the first block, number of starts (more than one: underrun)
+            self.start_reason = None
+            self.start_info = None
+            self.first_block = None
+            self.starts = 0
+
+        def start_stream(self):
+            # The measurement in try blocks of its own before and after the start: it may never
+            # prevent it. The start itself stands outside, an error there (no output device)
+            # shall let the job fail as before
+            reason, self.start_reason = self.start_reason, None
+            first = False
+            try:
+                self.starts += 1
+                if self.start_info is None:
+                    first = True
+                    rate = self.sample_rate
+                    self.start_info = {
+                        "time": time.monotonic(), "reason": reason or "threshold",
+                        "buffer_ms": round(self.buffered_samples() * 1000 / rate),
+                        "needed_ms": round(self.arrival_rate * self.min_buffer_seconds
+                                           * 1000 / rate),
+                        "factor": round(self.factor * self.fade, 3)}
+            except Exception:  # every error of the measurement, the start comes first
+                pass
+            super().start_stream()
+            if first:
+                try:
+                    stream = self.stream
+                    self.start_info["latency_ms"] = round(stream.latency * 1000)
+                    sd = sys.modules.get("sounddevice")
+                    if sd is not None:
+                        self.start_info["output"] = str(sd.query_devices(stream.device)["name"])
+                except Exception:  # device name and latency are only extras
+                    pass
 
         def callback(self, outdata, frames, time_info, status):
+            if self.first_block is None:
+                # Only note times, nothing else, and never an exception: sounddevice creates the
+                # callback with error=paAbort, the stream would break off for all sessions
+                try:
+                    self.first_block = (getattr(time_info, "outputBufferDacTime", None),
+                                        getattr(time_info, "currentTime", None),
+                                        time.monotonic())
+                except Exception:
+                    pass
             # finally: with the last block the callback of the AudioPlayer ends with
             # CallbackStop, this block too should sound quieter
             try:
@@ -609,16 +704,22 @@ def text_with_announcement(job: "Job", last_source: str) -> str:
     return job.text
 
 
-def plan_with_announcement(job: "Job", last_source: str) -> list[tuple]:
+def plan_with_announcement(job: "Job", last_source: str, fixed_chunk=None) -> list[tuple]:
     """Like text_with_announcement for a continuation: the announcement before the first
     sentence as long as the chunk stays below qwen.MAX_CHARS and has no audio yet, otherwise as
     a chunk of its own. An entry is (sentence, paragraph_end) or (sentence, paragraph_end,
-    audio) for one computed already."""
+    audio) for one computed already.
+    If the first sentence is fixed (job.fixed), "Announcement Sentence" becomes a fixed chunk
+    that fixed_chunk(sentence, paragraph_end) delivers with audio from the stock: so the
+    melody of the sentence stays as without the stock, and a short "From X." never plays
+    alone."""
     plan = list(job.plan or [])
     if not plan or not _announcement_due(job, last_source):
         return plan
     sentence, paragraph_end = plan[0][0], plan[0][1]
-    if len(plan[0]) == 2 and len(job.announce) + 1 + len(sentence) <= qwen.MAX_CHARS:
+    if fixed_chunk is not None and sentence in job.fixed:
+        plan[0] = fixed_chunk(f"{job.announce} {sentence}", paragraph_end)
+    elif len(plan[0]) == 2 and len(job.announce) + 1 + len(sentence) <= qwen.MAX_CHARS:
         plan[0] = (f"{job.announce} {sentence}", paragraph_end)
     else:
         plan.insert(0, (job.announce, False))
@@ -701,12 +802,22 @@ def wsola(audio: np.ndarray, tempo: float) -> np.ndarray:
     return y[:length]
 
 
-def postprocess(audio: np.ndarray, tempo: float, db: float) -> np.ndarray:
+def tempo_path(tempo: float) -> str:
+    """How postprocess will probably compute the tempo: none, ffmpeg or wsola. For the key in
+    the stock; stored only if postprocess took this path too."""
+    if not filter_chain(tempo):
+        return "none"
+    return "ffmpeg" if shutil.which("ffmpeg") else "wsola"
+
+
+def postprocess(audio: np.ndarray, tempo: float, db: float,
+                path: list | None = None) -> np.ndarray:
     """Tempo via ffmpeg atempo (as narrate.sh), then gain by DB with a limiter (amplify).
     Without ffmpeg wsola computes the tempo; that goes into the log once per service, not
-    with every sentence."""
+    with every sentence. path receives the path taken, as with tempo_path."""
     global _tempo_reported
     chain = filter_chain(tempo)
+    taken = "none"
     if chain:
         try:
             out = subprocess.run(
@@ -714,11 +825,15 @@ def postprocess(audio: np.ndarray, tempo: float, db: float) -> np.ndarray:
                  "-i", "pipe:0", "-af", chain, "-f", "f32le", "pipe:1"],
                 input=audio.astype(np.float32).tobytes(), capture_output=True, check=True)
             audio = np.frombuffer(out.stdout, dtype=np.float32)
+            taken = "ffmpeg"
         except (OSError, subprocess.CalledProcessError) as e:
             if not _tempo_reported:
                 log.warning("Tempo without ffmpeg (%s), via WSOLA", e)
                 _tempo_reported = True
             audio = wsola(audio, tempo)
+            taken = "wsola"
+    if path is not None:
+        path.append(taken)
     return amplify(audio, db)
 
 
@@ -746,6 +861,35 @@ def _field(request: dict, name: str, expected_type: type, default):
     elif isinstance(value, expected_type):
         return value
     raise TypeError(f"{name} must be {_TYPE_NAME[expected_type]}")
+
+
+def _ms_epoch() -> int:
+    """Wall-clock time in ms, to match the lines of the hook script in another process."""
+    return time.time_ns() // 1_000_000
+
+
+def _source_ident(source: str) -> str:
+    """ID of a source (session) for the log, like _ident in the hook script."""
+    return hashlib.sha256(source.encode()).hexdigest()[:16] if source else "none"
+
+
+def _silence_ms(audio) -> int | None:
+    """Distance of the first sample above SOUND_THRESHOLD from the start in ms, before the
+    volume; None if none lies above it."""
+    hits = np.flatnonzero(np.abs(np.asarray(audio, dtype=np.float32)) > SOUND_THRESHOLD)
+    if not len(hits):
+        return None
+    return round(int(hits[0]) * 1000 / qwen.SAMPLE_RATE)
+
+
+def _chain_read(request: dict) -> tuple[str, int]:
+    """ID and epoch ms of the call from the field chain; empty if it is missing or does not
+    fit. Never a reason to reject the job."""
+    value = request.get("chain")
+    if not isinstance(value, str) or not CHAIN_PATTERN.fullmatch(value):
+        return "", 0
+    ident, ms = value.split()
+    return ident, int(ms)
 
 
 @dataclass
@@ -788,6 +932,22 @@ class Job:
     waiting_since: float = field(default_factory=time.monotonic)
     level: int = NORMAL  # set by the queue
     number: int = 0  # arrival number, set by the queue; a continuation inherits it
+    # Fixed part of the text (field fixed), such as the start of an approval. The speaker makes
+    # chunks of its own from it with audio from the stock (Service._plan_with_stock); fixed
+    # then holds the key of its recording per fixed chunk, the continuation inherits it
+    fixed_text: str = ""
+    fixed: dict = field(default_factory=dict)
+    # Timing points of the chain (lines Received and Job in the log, never in result): nr is
+    # counted by the service per arrival, a continuation inherits nr and chain; times are
+    # points in time from time.monotonic, measurement further values; end_reported prevents a
+    # second end line
+    nr: int = 0
+    chain: str = ""
+    chain_call_ms: int = 0
+    received_ms: int = field(default_factory=_ms_epoch)
+    times: dict = field(default_factory=dict)
+    measurement: dict = field(default_factory=dict)
+    end_reported: bool = False
 
     def over(self, round: int) -> bool:
         return self.round != round or self.abort.is_set()
@@ -834,6 +994,10 @@ class Service:
         self.end = threading.Event()
         self.player = None
         self.current: Job | None = None
+        # For the line Received: counter per job, and the job the speaker has in hand right
+        # now, from fetching on (current is still empty during the microphone query)
+        self._nr = itertools.count(1)
+        self.in_progress: Job | None = None
         self.last_source = ""  # source of the job spoken audibly last
         self._stopped: dict[str, float] = {}  # source -> time of its last stop
         # Stop comes from a connection thread, playback runs in the speaker thread;
@@ -844,6 +1008,9 @@ class Service:
         self.version = core_version()
         self.breath = "loading"  # "on", "missing", after an error "error", without model "unchecked"
         self.attenuate = None  # from breath.py, set after the model is loaded
+        self.stock = stock.Stock(STOCK_DIR, STOCK_SWITCH)
+        # State of the breath detection for the key in the stock, set with attenuate
+        self.breath_ident = ""
         self.model = None  # set by the speaker thread after loading
         # Windows: every request must carry it (address file); otherwise unused
         self.token = secrets.token_hex(16)
@@ -1064,6 +1231,8 @@ class Service:
             deliver = _field(request, "deliver", bool, False)
             priority = _field(request, "priority", bool, False)
             project = _field(request, "project", str, "").strip()
+            # Empty or not in the text: the job runs as without, it is not rejected
+            fixed = _field(request, "fixed", str, "").strip()
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": str(e)}
         if deliver and (wait or conn is None):
@@ -1088,7 +1257,8 @@ class Service:
         job = Job(text=text, voice=voice, tempo=tempo, keep_breath=keep_breath,
                   round=self.round, louder=louder, source=source, announce=announce,
                   target=conn if deliver else None, priority=priority and not deliver,
-                  project=project)
+                  project=project, fixed_text=fixed)
+        self._received_report(job, request)
         if deliver:
             return self._deliver(job, conn)
         self.jobs.put(job)
@@ -1107,6 +1277,7 @@ class Service:
         try:
             conn.sendall((json.dumps(header) + "\n").encode())
         except OSError:
+            self._end(job, "error")
             return None
         # A chunk of audio can take longer than the 10 s for requests, and sendall
         # waits as long as the caller does not read
@@ -1116,6 +1287,88 @@ class Service:
             if self.end.is_set():
                 break
         return None
+
+    # Timing points of the chain: per job one line at receipt and exactly one at the end, also
+    # without an ID, so that the evaluation sees who waited behind whom; without an end line it
+    # counts as open
+    def _received_report(self, job: Job, request: dict) -> None:
+        job.nr = next(self._nr)
+        job.chain, job.chain_call_ms = _chain_read(request)
+        values = {"nr": job.nr, "source_k": _source_ident(job.source),
+                  "delivered": job.target is not None, "priority": job.priority,
+                  "ahead": self.jobs.qsize(), "in_progress": self.in_progress is not None,
+                  "cold": self.state == "loading", "received_ms": job.received_ms,
+                  "mono_ms": round(job.received * 1000)}
+        if job.chain:
+            values["chain"] = job.chain
+            values["client_ms"] = job.received_ms - job.chain_call_ms
+            send_ms = request.get("chain_send_ms")
+            if isinstance(send_ms, int) and not isinstance(send_ms, bool):
+                values["send_ms"] = job.received_ms - send_ms
+            values["service_started"] = request.get("chain_service_started") is True
+        log.info("Received: %s", json.dumps(values))
+
+    def _end(self, job: Job, reason: str, values: dict | None = None) -> None:
+        """End line Job with reason (done, aborted, paused, silent, stopped, expired, error), at
+        most once per job; values come first (a finished job has its times as before)."""
+        if job.end_reported:
+            return
+        job.end_reported = True
+        job.times.setdefault("end", time.monotonic())
+        line = dict(values or {})
+        line.update({"nr": job.nr, "reason": reason, "received_ms": job.received_ms})
+        if job.chain:
+            line["chain"] = job.chain
+        if job.continuation:
+            line["continuation"] = True
+        for name, moment in job.times.items():
+            line[f"{name}_ms"] = round((moment - job.received) * 1000)
+        line.update(job.measurement)
+        log.info("Job: %s", json.dumps(line, ensure_ascii=False))
+
+    def _player_measurement_reset(self) -> None:
+        player = self.player
+        if player is not None and hasattr(player, "start_info"):
+            player.start_reason = None
+            player.start_info = None
+            player.first_block = None
+            player.starts = 0
+
+    def _start_reason(self, reason: str) -> None:
+        """Reason for the next start_stream that the service triggers itself."""
+        if hasattr(self.player, "start_info"):
+            self.player.start_reason = reason
+
+    def _player_measurement(self, job: Job) -> None:
+        """After stop_stream: start and first block of the player into the measurement of the
+        job. The first sound is the time at the DAC of the first block plus the silence at the
+        start of the first chunk; if the clock of PortAudio is not shown to be that of
+        time.monotonic, the time of the callback (sound_source)."""
+        player = self.player
+        info = getattr(player, "start_info", None)
+        if not isinstance(info, dict) or "enqueued" not in job.times:
+            return
+        m = job.measurement
+        if "time" in info:
+            job.times["start"] = info["time"]
+        for name in ("reason", "buffer_ms", "needed_ms", "factor", "latency_ms", "output"):
+            if name in info:
+                m["start_reason" if name == "reason" else name] = info[name]
+        m["starts"] = getattr(player, "starts", 0)
+        block = getattr(player, "first_block", None)
+        if not block:
+            return
+        dac, now, mono = block
+        job.times["callback"] = mono
+        if (isinstance(dac, float) and isinstance(now, float) and dac > 0
+                and abs(now - mono) < DAC_CLOCK_TOLERANCE):
+            base, m["sound_source"] = dac, "dac"
+            m["dac_ms"] = round((dac - now) * 1000)
+        else:
+            base, m["sound_source"] = mono, "callback"
+        silence = m.get("silence_ms")
+        if silence is not None:
+            job.times["sound"] = base + silence / 1000
 
     def _stop(self, source: str = "", else_current: bool = False) -> str:
         """Abort the output. With source only the jobs of this caller, otherwise all:
@@ -1171,6 +1424,8 @@ class Service:
                         # It shares the result with the original, which did not say aborted
                         # yet; --wait would otherwise report a finished answer
                         queued.result["aborted"] = True
+                    # After a load error this stop empties the queue
+                    self._end(queued, "error" if self.state == "error" else "stopped")
                     queued.done.set()
                 current = self.current
                 if current is not None:
@@ -1208,6 +1463,7 @@ class Service:
         if not job.project or not _project_muted(job.project):
             return False
         log.info("Project %s is muted, job dropped", job.project)
+        self._end(job, "silent")
         # In place: a continuation shares the result with the original
         job.result["aborted"] = True
         job.done.set()
@@ -1226,6 +1482,7 @@ class Service:
                 # It shares the result with the original, which did not say aborted yet
                 job.result["aborted"] = True
                 log.info("Continuation dropped (stopped)")
+            self._end(job, "stopped")
             job.done.set()
             return False
         return True
@@ -1250,6 +1507,7 @@ class Service:
             self._stop()
             return
         self.attenuate = self._breath_load()
+        self.breath_ident = getattr(sys.modules.get("breath"), "MODEL_REVISION", "")
         self.load_time = time.monotonic() - start
         if not WINDOWS:
             choose_output()
@@ -1273,21 +1531,39 @@ class Service:
                 job = self.jobs.get(timeout=1.0)
             except queue.Empty:
                 continue
+            # Timing points: fetched at the first fetching, microphone after the putting back
+            # that lets it through (back counts the rounds before), takeover after that
+            job.times.setdefault("fetched", time.monotonic())
+            self.in_progress = job
             # A muted project before putting back: otherwise it would wait out the pause while
             # the microphone is busy and then expire
-            if (self._project_silent(job) or self._put_back(job)
-                    or not self._take(job)):
+            if self._project_silent(job):
+                self.in_progress = None
                 continue
+            if self._put_back(job):
+                job.measurement["back"] = job.measurement.get("back", 0) + 1
+                self.in_progress = None
+                continue
+            job.times["microphone"] = time.monotonic()
+            if not self._take(job):
+                self.in_progress = None
+                continue
+            job.times["takeover"] = time.monotonic()
             self.speaking = True
             self._state_report()
             try:
                 if job.voice not in refs:
                     refs[job.voice] = qwen.load_reference(model, job.voice)
                 job.begin = time.monotonic()
+                job.times["begin"] = job.begin
+                if job.fixed_text and job.plan is None:
+                    job.plan = self._plan_with_stock(job)
                 if job.plan is not None:
-                    job.plan = plan_with_announcement(job, self.last_source)
+                    job.plan = plan_with_announcement(job, self.last_source,
+                                                      self._stock_for(job))
                 else:
                     job.text = text_with_announcement(job, self.last_source)
+                job.times["plan"] = time.monotonic()
                 self._speak(model, job, *refs[job.voice],
                             None if job.keep_breath else self.attenuate)
                 if job.result.get("audio_s"):
@@ -1296,6 +1572,7 @@ class Service:
                 # Without this the speaker thread ended, say when there is no output device,
                 # and the service would keep accepting jobs without ever speaking
                 log.exception("Job failed")
+                self._end(job, "error")
                 # In place: a continuation shares the result with the original
                 job.result.clear()
                 job.result.update({"aborted": True, "error": str(e)})
@@ -1309,6 +1586,7 @@ class Service:
                         log.exception("Player not reset")
             finally:
                 self.current = None
+                self.in_progress = None
                 self._enqueued = None
                 self.speaking = False
                 self.active = time.monotonic()
@@ -1333,6 +1611,82 @@ class Service:
             self._stop()
             self.end.set()
             return True
+
+    # Stock of fixed announcements (stock.py)
+    def _plan_with_stock(self, job: Job) -> list | None:
+        """Plan with the fixed part as chunks of their own, with audio from the stock where
+        available. None if the job stays a text as without the stock: stock off, fixed part not
+        in the text, or only one chunk under SHORT_ALONE characters follows it. It is split at
+        the last occurrence, because the fixed part stands behind a marker. Around the fixed
+        part lies the pause between sentences, not that of a paragraph, as without splitting."""
+        if not self.stock.on():
+            return None
+        fixed = job.fixed_text
+        position = job.text.rfind(fixed)
+        if position < 0:
+            log.info("Stock: fixed part not in the text")
+            return None
+        before = job.text[:position].strip()
+        after = chunks(job.text[position + len(fixed):].strip())
+        if after and len(after[0][0]) < SHORT_ALONE:
+            return None
+        front = chunks(before) if before else []
+        if front:
+            front[-1] = (front[-1][0], False)
+        parts = chunks(fixed)
+        if after:
+            parts[-1] = (parts[-1][0], False)
+        lead_in = not front
+        return [*front, *(self._fixed_chunk(job, sentence, paragraph_end, lead_in and not i)
+                          for i, (sentence, paragraph_end) in enumerate(parts)), *after]
+
+    def _stock_for(self, job: Job):
+        """For plan_with_announcement: the joined chunk "Announcement Sentence" always stands in
+        front."""
+        if not job.fixed:
+            return None
+        return lambda sentence, paragraph_end: self._fixed_chunk(job, sentence, paragraph_end,
+                                                                 True)
+
+    def _fixed_chunk(self, job: Job, sentence: str, paragraph_end: bool,
+                     front: bool) -> tuple:
+        """Plan entry of a fixed chunk: with audio from the stock including the pause, else
+        without audio; records the key in job.fixed. In front, a sound from the stock gets
+        DUCK_LEAD_IN of silence before it while ducking is on."""
+        try:
+            key = stock.key(sentence, job.voice, job.tempo, job.louder, job.keep_breath,
+                            tempo_path(job.tempo), self.breath_ident)
+        except OSError as e:
+            log.warning("Stock: voice %s not readable: %s", job.voice, e)
+            return (sentence, paragraph_end)
+        job.fixed[sentence] = key
+        sound = self.stock.sound(key)
+        if sound is None:
+            return (sentence, paragraph_end)
+        parts = [sound, np.zeros(int(qwen.SAMPLE_RATE * (PAUSE_PARAGRAPH if paragraph_end
+                                                         else PAUSE_SENTENCE)), np.float32)]
+        if front and LAST_PCM.with_name(DUCK).exists():
+            parts.insert(0, np.zeros(int(qwen.SAMPLE_RATE * DUCK_LEAD_IN), np.float32))
+        # An array of its own per job: _pause recognizes chunks in the buffer by their identity
+        return (sentence, paragraph_end, np.ascontiguousarray(np.concatenate(parts), np.float32))
+
+    def _stock_store(self, job: Job, sentence: str, audio: np.ndarray, path: list,
+                     lowered: bool) -> None:
+        """Check and store a computed fixed chunk (postprocessed, without pause). Only if the
+        tempo took the path the key assumes and the breath was lowered as asked: otherwise a
+        different sound would land under this key."""
+        key = job.fixed.get(sentence)
+        if key is None or job.over(self.round):
+            return
+        if path != [tempo_path(job.tempo)] or not (job.keep_breath or lowered):
+            log.info("Stock: %.40s not stored, computed differently", sentence)
+            return
+        reason = stock.check(audio, sentence, job.tempo)
+        if reason:
+            log.info("Stock: %.40s not stored: %s", sentence, reason)
+            return
+        if self.stock.store(key, audio):
+            log.info("Stock: %.40s stored", sentence)
 
     def _breath_load(self):
         """attenuate from breath.py with its weights loaded, or None if the detection is missing.
@@ -1361,6 +1715,8 @@ class Service:
         # The lock is taken before the first chunk: if the job waits, the computing after it
         # costs only the time until the first sound, and the mute switch still acts before it
         locked = self._lock_take(job) if job.target is None else False
+        if job.target is None:
+            job.times["lock"] = time.monotonic()
         try:
             self._output(model, job, ref_audio, ref_text, attenuate)
         finally:
@@ -1467,7 +1823,8 @@ class Service:
             source=job.source, announce=job.announce, received=job.received,
             done=job.done, abort=job.abort, result=job.result,
             continuation=True, plan=plan, number=job.number, priority=job.priority,
-            project=job.project)
+            project=job.project, fixed=job.fixed, nr=job.nr, chain=job.chain,
+            chain_call_ms=job.chain_call_ms, received_ms=job.received_ms)
         # Queue first, then mark as paused: otherwise nobody would set done if something went
         # wrong in between
         self.jobs.put(continuation)
@@ -1757,6 +2114,8 @@ class Service:
                 self.jobs.queue.remove(a)
         for a in expired:
             log.info("Job expired after %.0f s of pause: %.60s", now - a.waiting_since, a.text)
+            # Before _take, which would report stopped otherwise; one end line per job
+            self._end(a, "expired")
         for a in gone:
             self._take(a)
 
@@ -1784,6 +2143,9 @@ class Service:
     def _output(self, model, job: Job, ref_audio, ref_text: str, attenuate) -> None:
         if job.target is None:
             self._volume_set()
+            # The previous job stopped the stream, the buffer is empty: the first block after
+            # it belongs to this job
+            self._player_measurement_reset()
         plan = job.plan if job.plan is not None else chunks(job.text)
         # Per sentence in the buffer: [audio, sentence, paragraph_end, taken_back, marked for
         # the pause], for _pause and LAST_PCM (what the speaker gets). On the service, so that
@@ -1815,6 +2177,7 @@ class Service:
             if (i and may_pause and self._priority_waiting(job)
                     and self._pause(job, plan[i:], enqueued)):
                 break
+            raw = None  # computed fixed chunk without pause, for the stock
             if precomputed is not None:
                 audio = precomputed
             else:
@@ -1851,18 +2214,29 @@ class Service:
                         self.attenuate = attenuate = None
                         breaths = None
                     breath += time.monotonic() - t
-                audio = postprocess(audio, job.tempo, job.louder)
+                path: list = []
+                audio = postprocess(audio, job.tempo, job.louder, path)
+                if sentence in job.fixed:
+                    raw = audio
                 pause = PAUSE_PARAGRAPH if paragraph_end else PAUSE_SENTENCE
                 # float32 and contiguous: then queue_audio queues exactly this object, and
                 # _pause recognizes it in the buffer
                 audio = np.ascontiguousarray(np.concatenate(
                     [audio, np.zeros(int(qwen.SAMPLE_RATE * pause), np.float32)]), np.float32)
+            if "computed" not in job.times:
+                job.times["computed"] = time.monotonic()
+                job.measurement["first_chars"] = len(sentence)
+                job.measurement["first_stock"] = precomputed is not None
+                silence = _silence_ms(audio)
+                if silence is not None:
+                    job.measurement["silence_ms"] = silence
             if job.target is not None:
                 # Audio to the caller instead of the speaker. If its connection breaks
                 # (player ended, network gone), the job ends here
                 if job.over(self.round) or not _pcm_send(job.target, audio):
                     job.abort.set()
                     break
+                job.times.setdefault("enqueued", time.monotonic())
             else:
                 # Check and queue under the lock, otherwise a chunk still lands in the
                 # buffer after a stop, or after the begin of the pause
@@ -1874,13 +2248,27 @@ class Service:
                         if not enqueued:
                             # First audio: the watch of the ducking waits no longer
                             self.device_lock.playing()
+                            # Before queue_audio, which can start the stream itself
+                            job.times["enqueued"] = time.monotonic()
                         self.player.queue_audio(audio)
                         enqueued.append([audio, sentence, paragraph_end, False, False])
+                        if (precomputed is not None and sentence in job.fixed
+                                and not self.player.playing):
+                            # The player otherwise starts only from 1.5 s in the buffer
+                            # (mlx-audio AudioPlayer.min_buffer_seconds), after computing the
+                            # next chunk; a finished sound should play at once
+                            self._start_reason("stock")
+                            self.player.start_stream()
                 if paused:
                     # The continuation takes the finished audio of this sentence along
                     self._pause(job, [(sentence, paragraph_end, audio), *plan[i + 1:]],
                                 enqueued, MICROPHONE)
                     break
+            # Only after queueing: checking and writing should not hold up the sound
+            if raw is not None:
+                self._stock_store(job, sentence, raw, path, attenuate is not None)
+            elif precomputed is not None and sentence in job.fixed:
+                self.stock.last_record(job.fixed[sentence])
             audio_s += len(audio) / qwen.SAMPLE_RATE
             if first_audio is None:
                 # A continuation from its takeover: from the arrival of the original it would
@@ -1894,6 +2282,7 @@ class Service:
             with self._player_lock:
                 if (not job.over(self.round) and not self.pause
                         and not self.player.playing and self.player.buffered_samples() > 0):
+                    self._start_reason("short")
                     self.player.start_stream()
             if not job.over(self.round):
                 self._drain(job, enqueued, may_pause)
@@ -1911,6 +2300,8 @@ class Service:
                     self.player.stop_stream()
                     self._enqueued = None
                     break
+            # After stop_stream: no callback runs after that
+            self._player_measurement(job)
             last_write(b"".join(pcm(e[0]) for e in enqueued if not e[3]))
             audio_s -= sum(len(e[0]) for e in enqueued if e[3]) / qwen.SAMPLE_RATE
         values = {
@@ -1929,7 +2320,10 @@ class Service:
         job.result.clear()
         job.result.update(values)
         self.last = job.result
-        log.info("Job: %s", json.dumps(values, ensure_ascii=False))
+        # The line in the log carries the timing points too; result and status stay without
+        reason = ("paused" if job.paused
+                  else "aborted" if values["aborted"] else "done")
+        self._end(job, reason, values)
 
 
 def pcm(audio: np.ndarray) -> bytes:
@@ -2306,8 +2700,9 @@ def _service_process(log_file) -> None:
     object of the caller, which would otherwise end the service together with the hook; if the
     job does not allow that, without this breakaway."""
     command = [sys.executable, str(SCRIPT), "--serve"]
-    # Without the mark of the job that starts the service: it applies per job (field project)
-    env = {k: v for k, v in os.environ.items() if k != PROJECT_VARIABLE}
+    # Without the mark and the ID of the job that starts the service: both apply per job
+    # (fields project and chain)
+    env = {k: v for k, v in os.environ.items() if k not in (PROJECT_VARIABLE, CHAIN_VARIABLE)}
     env["HF_HUB_VERBOSITY"] = "error"
     if not WINDOWS:
         subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
@@ -2323,12 +2718,15 @@ def _service_process(log_file) -> None:
                          creationflags=flags, env=env)
 
 
-def service_start(wait: bool = True) -> bool:
+def service_start(wait: bool = True, started: list | None = None) -> bool:
     """Start the service in the background if it is not running; True as soon as it is
-    reachable. Without wait the call returns right after the start (--prestart)."""
+    reachable. Without wait the call returns right after the start (--prestart). started gets
+    True appended if this call had to start it (timing point of the chain)."""
     path = socket_path()
     if _reachable(path):
         return True
+    if started is not None:
+        started.append(True)
     DEFAULT_LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(DEFAULT_LOG, "a", encoding="utf-8") as log_file:
         _service_process(log_file)
@@ -2394,6 +2792,9 @@ def main() -> int:
                              "another source that the service is playing itself right now "
                              "pauses after the running sentence and follows afterwards (for "
                              "questions and approvals)")
+    parser.add_argument("--fixed", default="", metavar="PART",
+                        help="fixed part of the text, such as the start of an approval: the "
+                             "service plays it from the stock once it is computed")
     parser.add_argument("--idle", type=float, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -2468,8 +2869,9 @@ def main() -> int:
             note_foreign_job(text, args.voice, args.source, args.announce, project,
                              SILENT_PROJECT)
         return MUTED_PROJECT_RC
+    newly_started: list = []
     try:
-        started = service_start()
+        started = service_start(started=newly_started)
     except OSError as e:
         log.error("Service cannot be started: %s", e)
         return 1
@@ -2479,8 +2881,16 @@ def main() -> int:
     request = {"cmd": "speak", "text": text, "voice": args.voice, "tempo": args.tempo,
                "louder": args.louder, "source": args.source, "announce": args.announce,
                "keep_breath": args.keep_breath}
+    # ID of the hook script for the timing points of the chain; the service checks it itself
+    chain = os.environ.get(CHAIN_VARIABLE, "").strip()
+    if chain:
+        request["chain"] = chain
+        request["chain_service_started"] = bool(newly_started)
+        request["chain_send_ms"] = _ms_epoch()
     if args.priority:
         request["priority"] = True
+    if args.fixed.strip():
+        request["fixed"] = args.fixed
     if project and not args.file:
         request["project"] = project
     if args.deliver:

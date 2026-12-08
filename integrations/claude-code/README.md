@@ -214,7 +214,12 @@ at `permission_prompt` if `question` or `approval` announced within the two minu
 before the call Claude Code writes into the transcript with a delay; when PreToolUse was called,
 it was not there yet. `question` and `approval` therefore wait up to three seconds until the call
 is in the transcript; if it is still not there then, they speak without the marker, and
-`notification` speaks the marker alone afterwards. PermissionRequest comes only when a dialog
+`notification` speaks the marker alone afterwards.
+An approval from a subagent is never there but in the subagent's own transcript
+(`<session>/subagents/agent-*.jsonl`); `approval` also searches the five latest of them and
+stops waiting as soon as the call is there. On 2026-12-07 156 of 163 spoken approvals came from
+subagents (measured on Stimmwerk), and until then each waited the full three seconds.
+PermissionRequest comes only when a dialog
 really appears: in the mode `auto` six commands that ran without a dialog stayed without a call.
 An unanswered question did not go on by itself after more than two minutes. Claude Code fires
 Notification when an approval has been waiting for about six seconds; in the terminal every key
@@ -827,6 +832,33 @@ ducked programs there, `duck off` restores them if no watch runs, otherwise the 
 `duck shortcuts` sets up nothing in this version and says why. Without the running app, on
 Linux and on Windows nothing ducks.
 
+## Stock of fixed announcements
+
+On by default. Questions, approvals, aborts and the fallback sentence without a marker consist
+of a few fixed sentences, such as "Claude is waiting for your approval for a command:". The hook
+passes the fixed part along (`speak.sh --fixed`), the service computes it once, checks the
+recording and stores it; after that it sounds without computing. For an approval with a
+description the start comes from the stock, and the service computes the description while the
+start sounds.
+
+- **Check before storing:** Qwen3-TTS speaks every sentence a little differently, and about every
+  fourth recording ended in the middle of the last sound on 2026-12-07 (11 of 50, measured on
+  Stimmwerk with German sentences). Such recordings, and ones whose duration does not fit the
+  text, do not go into the stock; the sentence is computed anew the next time. A wrong stress the
+  check does not catch.
+- **Recorded anew** by itself after 30 days, and after a change of voice, tempo, loudness
+  (`SPEAK_LOUDER`) or the version of mlx-audio. By hand: `claude_speak.py stock redo-last`
+  deletes the recording played last, `stock clear` all of them; in the Mac app "Conversation
+  mode" > "Fixed announcements".
+- **Turning it off:** `claude_speak.py stock off` or the switch "Keep in stock" in the app; that
+  is the file `~/.cache/voicemill/stock-off`. Off, everything sounds as without the stock.
+- **Place:** `~/Library/Caches/voicemill/stock/` on the Mac, `~/.cache/voicemill/stock/` on
+  Linux, on the device that computes. One WAV file of about 300 KB per recording.
+- **When it brings nothing:** in remote mode (`SPEAK_REMOTE`), because an older `speak.sh` on the
+  computer that computes would not know `--fixed`; on Windows; with a description under 20
+  characters, which stays one chunk with the start as before. If a marker stands before the
+  fixed part, it is computed first; the fixed part then only saves its own compute time.
+
 ## Pause while the microphone is busy
 
 Only on macOS from 14.2, off by default. Turned on with
@@ -1023,10 +1055,40 @@ exit 1. With `--json`, `effective` names the value the stop hook runs with after
 above it `env`, above that the prefix before the stop hook; `null` if none sets it); the Mac app
 sets its check mark from it. For `SPEAK_MUTE_DURATION` only the file applies.
 
+## Measuring the wait
+
+How long it takes from the event in Claude Code to the first sound, every job cuts into links
+itself. The hook gives it an ID (environment `SPEAK_CHAIN`, to the service as the field `chain`)
+and writes moments in milliseconds:
+
+- **`playback.log`:** a line `Chain:` of the hook (stdin read, waiting for the transcript with
+  its outcome, handover), with device choice one of the background process (device choice,
+  waiting for `playback.lock`, call of `speak.sh`, path), on the way over another device one
+  more at the end. Text and values from `tool_input` do not go into it, only name and ID of the
+  tool call.
+- **`speech_service.log`:** per job a line `Received:` and exactly one end line `Job:` with
+  `reason` (done, aborted, paused, silent, stopped, expired, error) and the moments from the
+  receipt: queue, microphone query, lock of the player, first chunk computed, start of the player
+  with its reason and buffer level, first audible sound at the DAC (`sound_ms`) and the silence
+  at the start of the sound. Jobs without an ID, such as from other devices, get both lines too;
+  so the evaluation shows behind whom a job waited.
+
+`tools/chain.py` joins both and prints median and p90 per link and event, plus the share of the
+links in the slowest 10 % and what does not go into the numbers:
+
+```bash
+.venv/bin/python tools/chain.py --since 2026-12-08     # table
+.venv/bin/python tools/chain.py --json                 # machine-readable
+```
+
+Where the sound plays on another device, the measurement ends when the first chunk is sent; a
+service on another device writes its own log without the ID of this hook.
+
 ## Symptoms
 
 | Symptom | Cause | Remedy |
 |---|---|---|
+| Nothing to hear, although `speech_service.log` reports every job with `audio_s` above 0 and `"aborted": false` | The sound output of the Mac hangs below voicemill. On 2026-12-07 (on Stimmwerk) it was SoundSource: Music and the browser sounded, Python, `afplay` and Telegram stayed silent, also over the built-in speaker | Quit SoundSource and start it again; after that the running service sounded again without a restart of its own. Cross-check: `afplay /System/Library/Sounds/Ping.aiff` |
 | No notice when Claude asks or waits for an approval | Hooks PreToolUse and PermissionRequest missing and the approval came before about six seconds were over, or the session is not in conversation mode | `check`; the reason is in the lines `Announcement … without sound` and `Notice … without sound` on stderr of the hooks. In remote mode they need the same variables as the stop hook |
 | Question only as "Claude has a question for you." | PreToolUse hook missing, the announcement would be longer than 400 characters, or the text looked like credentials (then a line in `playback.log`) | `check`, `register --announce-waiting` |
 | No sound when Claude stops at the usage limit or at an error of the API | StopFailure hook missing (older setup), the same abort sounded within the ten minutes before, or Claude runs with `claude -p` | `check` (notice), `register`; the lines `Abort by error …` in `playback.log` name the reason |

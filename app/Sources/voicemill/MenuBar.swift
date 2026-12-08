@@ -39,6 +39,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
                                              Identity.symbolMicrophone)
     private lazy var markerEntry = entry(Texts.marker, #selector(markerToggle),
                                          Identity.symbolMarker)
+    private lazy var stockEntry = entry(Texts.stockOn, #selector(stockToggle),
+                                        Identity.symbolStock)
     /// Lower other sounds: switch, slider of the level (visible only when on) and the ducker,
     /// which starts the watch and holds the tap (Ducker.swift)
     private let ducker = Ducker()
@@ -123,7 +125,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Three groups: playback, sound, setup and app. In the main menu and in the submenu
+    /// Groups from top to bottom: volume and mute, playback, sound, switches and setup that one
+    /// sets once, app. In the main menu and in the submenu
     /// Conversation mode every entry carries a symbol; mixed it looked restless. The lists in
     /// Mute for, Voice, Tempo and History stay without
     private func menuBuild() -> NSMenu {
@@ -145,12 +148,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
                              muteForMenu, Identity.symbolMuteFor))
         menu.addItem(submenu(projectsEntry, projectsMenu, Identity.symbolProjects))
         projectsFill()
-        menu.addItem(microphoneEntry)
-        menu.addItem(duckEntry)
-        let row = duckLevelEntry()
-        duckLevelRow = row
-        menu.addItem(row)
-        menu.addItem(shortcutsEntry)
+        menu.addItem(.separator())
         menu.addItem(entry(Texts.stop, #selector(stop), Identity.symbolStop))
         menu.addItem(entry(Texts.replay, #selector(replay), Identity.symbolReplay))
         menu.addItem(submenu(NSMenuItem(title: Texts.history, action: nil, keyEquivalent: ""),
@@ -161,9 +159,25 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(submenu(tempoEntry, tempoMenu, Identity.symbolTempo))
         menu.addItem(entry(Texts.speakSample, #selector(sample), Identity.symbolSample, "p"))
         menu.addItem(.separator())
+        menu.addItem(microphoneEntry)
+        menu.addItem(duckEntry)
+        let row = duckLevelEntry()
+        duckLevelRow = row
+        menu.addItem(row)
+        menu.addItem(shortcutsEntry)
         let modeMenu = NSMenu()
         markerEntry.toolTip = Texts.markerHelp
         modeMenu.addItem(markerEntry)
+        let stockMenu = NSMenu()
+        stockEntry.toolTip = Texts.stockHelp
+        stockMenu.addItem(stockEntry)
+        stockMenu.addItem(entry(Texts.stockLast, #selector(stockRedoLast),
+                                Identity.symbolStockLast))
+        stockMenu.addItem(entry(Texts.stockAll, #selector(stockRedoAll),
+                                Identity.symbolStockAll))
+        modeMenu.addItem(submenu(NSMenuItem(title: Texts.stock, action: nil,
+                                            keyEquivalent: ""),
+                                 stockMenu, Identity.symbolStock))
         modeMenu.addItem(entry(Texts.setUp, #selector(setUp), Identity.symbolSetUp))
         modeMenu.addItem(entry(Texts.check, #selector(check), Identity.symbolCheck))
         modeMenu.addItem(entry(Texts.remove, #selector(remove), Identity.symbolRemove))
@@ -291,6 +305,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         muteEntry.title = state.muteUntil.map(Texts.muteUntil) ?? Texts.mute
         microphoneEntry.state = ServiceState.microphoneOn() ? .on : .off
         markerEntry.state = ServiceState.markerOn() ? .on : .off
+        stockEntry.state = ServiceState.stockOn() ? .on : .off
         // The switch may also have changed in the terminal
         ducker.reconcile()
         duckShow()
@@ -781,6 +796,29 @@ final class MenuBar: NSObject, NSMenuDelegate {
             if run.json["microphone"] is Bool { return }
             self.report(Texts.errorTitle,
                         run.rc != 0 ? run.message : Texts.microphoneCoreTooOld)
+        }
+    }
+
+    /// Stock of fixed announcements on or off; menuWillOpen reads the check mark from the file
+    @objc private func stockToggle() {
+        hook(["stock", ServiceState.stockOn() ? "off" : "on", "--json"]) { run in
+            if run.json["stock"] is Bool { return }
+            self.report(Texts.errorTitle, run.rc != 0 ? run.message : Texts.stockCoreTooOld)
+        }
+    }
+
+    @objc private func stockRedoLast() { stockDelete("redo-last") }
+
+    @objc private func stockRedoAll() { stockDelete("clear") }
+
+    /// Delete recordings; the service records them anew the next time they occur
+    private func stockDelete(_ action: String) {
+        hook(["stock", action, "--json"]) { run in
+            guard let count = run.json["deleted"] as? Int else {
+                return self.report(Texts.errorTitle,
+                                   run.rc != 0 ? run.message : Texts.stockCoreTooOld)
+            }
+            self.report(Texts.stockRedoTitle, Texts.stockDeleted(count))
         }
     }
 

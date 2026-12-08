@@ -64,12 +64,14 @@ of the setup calls a command of the core and reads its JSON:
 | Menu "Lower other sounds" | `claude_speak.py duck on --json`, `duck off --json`; while on, `duck watch` runs from the bundle |
 | Slider "Other sounds" | `claude_speak.py duck-level 0` to `duck-level 100`, each with `--json` |
 | Menu "Conversation mode" > "Show the speech marker in apps" | `claude_speak.py marker on --json`, `marker off --json`; the hook for it is registered in the setup ("Allow showing the speech marker in apps", `register --display`) |
+| Menu "Conversation mode" > "Fixed announcements" | "Keep in stock" `claude_speak.py stock on --json`, `stock off --json`; "Re-record last" `stock redo-last --json`; "Re-record all" `stock clear --json` |
 | Menu "History" | `claude_speak.py history --json --count 25`, a click `replay --id …`, with ⌥ `replay --full --id …` (the whole reply; gray "short version only" where the field `full` is false; a core without the field shows no alternative), "Delete history …" `history --delete --json` |
 | Menu "Check"; at start the choice of the core, voice and tempo | `claude_speak.py check --json` |
 
 **Which core speaks:** if the hooks point to a clone (`hooks_core` from `check --json`), the app
 calls that one for sample, mute, stop, replay, history, voice, tempo, volume, the pause for
-the microphone and the speech marker in apps, otherwise the core in the bundle.
+the microphone, the speech marker in apps and the fixed announcements, otherwise the core in the
+bundle.
 Set up and remove always concern the entries of the app. It starts the core with a `PATH` without
 Homebrew (`/usr/bin:/bin:/usr/sbin:/sbin`) and only the variables it needs.
 
@@ -119,9 +121,10 @@ Not affected are audio files (`--file`) and the boost `SPEAK_LOUDER`, which the 
 lowers. If the hooks point to a clone without the command, the app reports that and resets the
 slider.
 
-**Pause for microphone:** the entry below "Mute for" switches the file
-`~/.cache/voicemill/microphone` through `microphone on` or `off`; the app reads the check mark
-from it when the menu opens. The default is off. As long as the file lies there, the service on
+**Pause for microphone:** the entry in the lower part of the menu, among the switches, toggles
+the file `~/.cache/voicemill/microphone` through `microphone on` or `off`; the app reads the
+check mark from it when the menu opens.
+The default is off. As long as the file lies there, the service on
 this Mac pauses when another program uses the microphone (a call, a meeting, dictation), and
 afterwards speaks on, starting the interrupted sentence from the beginning. The status line then
 reads, say, "Paused, microphone in use by zoom.us". How the pause works and where it does not
@@ -135,6 +138,15 @@ with 🔊 and the spoken text under every answer. That needs the hook MessageDis
 setup registers only with "Allow showing the speech marker in apps": it makes every line in the
 terminal wait briefly. If it is missing, the app says so when switching on. Where the line
 appears and where not is in the [README of the conversation mode](../integrations/claude-code/README.md#show-the-speech-marker-in-apps).
+
+**Fixed announcements:** the submenu in Conversation mode controls the stock from which the
+service plays questions, approvals and aborts without computing. "Keep in stock" switches the file
+`~/.cache/voicemill/stock-off` through `stock on` or `off`, on by default; the app reads the check
+mark when the menu opens. "Re-record last" deletes the recording played last, say when it sounds
+slurred, "Re-record all" deletes all of them; a message names the count. The service computes
+what was deleted anew the next time it occurs. What goes into the stock and when it brings
+nothing is in the [README of the conversation mode](../integrations/claude-code/README.md#stock-of-fixed-announcements).
+If the hooks point to a clone without the command, the app reports that.
 
 **Lower other sounds:** the entry below "Pause for microphone" switches the file
 `~/.cache/voicemill/duck` through `duck on` or `off`, off by default. As long as the file lies

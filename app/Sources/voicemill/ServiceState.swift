@@ -113,6 +113,11 @@ final class ServiceState {
     }
 
     /// Lower other sounds on: the file is there (duck_on in the hook script)
+    static func stockOn() -> Bool {
+        !FileManager.default.fileExists(
+            atPath: Identity.muteDir.appendingPathComponent(Identity.stockOffFile).path)
+    }
+
     static func duckOn() -> Bool {
         FileManager.default.fileExists(
             atPath: Identity.muteDir.appendingPathComponent(Identity.duckFile).path)

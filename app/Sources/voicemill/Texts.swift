@@ -167,6 +167,23 @@ enum Texts {
         + "register again."
     static let markerCoreTooOld = "The registered installation does not know the speech marker "
         + "in apps yet. Update it or switch the conversation mode to the app."
+    /// Stock of fixed announcements, submenu in Conversation mode
+    static let stock = "Fixed announcements"
+    static let stockOn = "Keep in stock"
+    static let stockHelp = "Approvals, questions and aborts sound at once as soon as their "
+        + "fixed part has been recorded once, instead of being computed anew every time."
+    static let stockLast = "Re-record last"
+    static let stockAll = "Re-record all"
+    static let stockRedoTitle = "Re-record fixed announcements"
+    static func stockDeleted(_ count: Int) -> String {
+        switch count {
+        case 0: return "There was no recording to delete."
+        case 1: return "1 recording deleted. It will be recorded anew next time."
+        default: return "\(count) recordings deleted. They will be recorded anew next time."
+        }
+    }
+    static let stockCoreTooOld = "The registered installation does not know the stock of fixed "
+        + "announcements yet. Update it or switch the conversation mode to the app."
     static let duck = "Lower other sounds"
     /// Next to the slider of the level and as tooltip
     static let duckLevel = "Other sounds"

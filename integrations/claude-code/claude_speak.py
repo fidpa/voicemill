@@ -48,6 +48,9 @@ Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this
     python3 integrations/claude-code/claude_speak.py microphone [on|off] [--json]
         pause while another program uses the microphone, macOS only; exit 1 if that does not
         work here
+    python3 integrations/claude-code/claude_speak.py stock [on|off|clear|redo-last]
+        [--json]   stock of fixed announcements in the service here: switch it, delete all or
+        the last recording; the service computes deleted ones anew the next time
     python3 integrations/claude-code/claude_speak.py duck [on|off|watch|shortcuts]
         [--json]   other sounds quieter while voicemill sounds here, macOS only and only with
         the Mac app; shortcuts sets up the shortcuts for SoundSource if that path does not rest
@@ -237,6 +240,10 @@ if WINDOWS:
 else:
     import fcntl
 
+# Start of this process for the measuring points of the chain (Stopwatch), as early as possible:
+# wall clock and time.monotonic in ms
+_STARTED = (time.time_ns() // 1_000_000, time.monotonic_ns() // 1_000_000)
+
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve()
 # Socket of the speech service, as DEFAULT_SOCKET in speech_service.py (for the prestart); on
@@ -359,6 +366,13 @@ ABORT_WINDOW = 600  # seconds
 # Seconds question and approval wait until the tool call is in the transcript: on 2026-12-02 the
 # marker before it was not yet on disk when PreToolUse was called
 TRANSCRIPT_WAIT = 3.0
+# An approval from a subagent is never in transcript_path but in its own transcript under
+# <session>/subagents/agent-*.jsonl: on 2026-12-07 156 of 163 spoken approvals were like that
+# (measured on Stimmwerk), and each waited the full TRANSCRIPT_WAIT seconds. approval therefore
+# also searches the latest transcripts of subagents and stops waiting as soon as the call is
+# there; a marker of the main thread then no longer gets added by waiting
+SUBAGENTS_CHECK = 5  # latest transcripts of subagents, set, not measured
+SUBAGENT_WINDOW = 256 * 1024  # bytes from the end; the call is the latest entry there
 # Credentials in a speech marker or in tool_input: a marker with a hit the hook drops entirely
 # and speaks the fallback sentence; blacking out would sound like an error. Keywords count only
 # with a value that contains a digit, so that "Token: expired" passes
@@ -608,6 +622,11 @@ MARKER_SHOW = "marker"
 DUCK = "duck"
 DUCK_LEVEL = "duck-level"
 DUCK_LEVEL_DEFAULT = 50  # percent, as LEVEL_DEFAULT in duck.py
+# Stock of fixed announcements in the service of this device (stock_command, tools/stock.py):
+# switch as STOCK_OFF there, on without a file; the recordings lie in the cache of the service
+# (stock_dir)
+STOCK_OFF = "stock-off"
+STOCK_LAST = "last"  # as LAST in stock.py
 MUTE_RC = 75  # no error of the player, play reports it as muted
 LOCK_AGE = 600  # seconds; a spoken answer rarely lasts a minute
 LOCK_PY = (
@@ -1161,6 +1180,42 @@ def log_line(message: str) -> None:
         log.error("playback.log not writable: %s", e)
 
 
+# Measuring points of the chain from the event in Claude Code to the first sound: ID per hook
+# call, which play and speak.sh carry on; named the same in the service
+CHAIN_VARIABLE = "SPEAK_CHAIN"
+CHAIN_ID = re.compile(r"[0-9a-f]{8}")
+CHAIN_EVENTS = ("stop", "notification", "question", "approval", "abort")
+
+
+class Stopwatch:
+    """Moments in ms from the start of this process (_STARTED) and a line "Chain:" in
+    playback.log, never on stderr. Neither text nor values from tool_input go into it."""
+
+    def __init__(self, chain: str = ""):
+        self.chain = chain if CHAIN_ID.fullmatch(chain) else os.urandom(4).hex()
+        self.t0_ms, self.mono_ms = _STARTED
+        self.marks: dict = {}
+        self.written = False
+
+    def mark(self, name: str) -> None:
+        self.marks[name] = time.monotonic_ns() // 1_000_000 - self.mono_ms
+
+    def environment(self) -> dict:
+        """Environment for speak.sh: its own plus the ID and the wall clock time of the call."""
+        return {**os.environ, CHAIN_VARIABLE: f"{self.chain} {time.time_ns() // 1_000_000}"}
+
+    def line(self, part: str, **fields) -> None:
+        values = {"chain": self.chain, "part": part, "t0_ms": self.t0_ms, "mono_ms": self.mono_ms}
+        values.update((f"{name}_ms", value) for name, value in self.marks.items())
+        values.update((name, value) for name, value in fields.items() if value not in (None, ""))
+        log_line("Chain: " + json.dumps(values, ensure_ascii=False))
+
+
+# The stopwatch of this process: set in main for the hooks of the chain and in play with the ID
+# of the hook; otherwise None, then nobody measures (replay, history, commands)
+_CLOCK: Stopwatch | None = None
+
+
 def project(payload: dict) -> str:
     """Directory name of the project: the last part of CLAUDE_PROJECT_DIR, which Claude Code
     sets for the hooks; the cwd of the input can be a subdirectory after a cd."""
@@ -1284,9 +1339,12 @@ def invoke(args: list[str], text: str | None = None) -> int:
     if not script.is_file():
         log.error("speak.sh missing: %s", script)
         return 1
+    # With a stopwatch its own environment plus the ID of the chain, else inherited as before
+    environment = _CLOCK.environment() if _CLOCK is not None else None
     try:
         run = subprocess.run(core_command(args), input=text or "", text=True, encoding="utf-8",
-                             capture_output=True, timeout=TIMEOUT, **_no_window())
+                             capture_output=True, timeout=TIMEOUT, env=environment,
+                             **_no_window())
     except (OSError, subprocess.TimeoutExpired) as e:
         log.error("speak.sh failed: %s", e)
         return 1
@@ -1539,25 +1597,32 @@ def _ident(source: str) -> str:
 
 
 def playback_start(args: list[str], text: str, source: str, entry_id: str = "",
-                   priority: bool = False) -> None:
+                   priority: bool = False, fixed: str = "") -> None:
     """Hand the playback to a process of its own in a session of its own and return: a hook
     that ran until the end of the output would run into the time limit of Claude Code.
-    entry_id names the entry in the history in which the process notes a silent answer."""
+    entry_id names the entry in the history in which the process notes a silent answer.
+    play appends priority and fixed only where it calls the speak.sh of this device."""
     dir = state_dir()
     dir.mkdir(parents=True, exist_ok=True)
+    if _CLOCK is not None:
+        _CLOCK.mark("before_popen")
     with open(dir / "playback.log", "a", encoding="utf-8") as log_file:
         child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "play"],
                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                  stderr=log_file, **_background())
     child.stdin.write(json.dumps({"args": args, "text": text, "source": source,
-                                  "entry_id": entry_id, "priority": priority}).encode())
+                                  "entry_id": entry_id, "priority": priority, "fixed": fixed,
+                                  "chain": _CLOCK.chain if _CLOCK is not None else ""}).encode())
     child.stdin.close()
+    if _CLOCK is not None:
+        _CLOCK.mark("handover")
 
 
 def play(job: dict) -> int:
     """In the background process: choose the device, wait in line, then lead the delivered
     sound into the player. The marker with the own PID lets the prompt hook end this process
     together with ssh and player; they fall into the same process group."""
+    global _CLOCK
     target = os.environ.get("SPEAK_REMOTE", "")
     dir = state_dir()
     dir.mkdir(parents=True, exist_ok=True)
@@ -1568,35 +1633,74 @@ def play(job: dict) -> int:
         marker.touch()
     begin = time.monotonic()
     log.info("Job: %d characters", len(job.get("text", "")))
+    # Measuring points only with the ID of a hook; replay and history do not measure
+    chain = job.get("chain")
+    clock = _CLOCK = (Stopwatch(chain) if isinstance(chain, str) and CHAIN_ID.fullmatch(chain)
+                      else None)
+    if clock is not None:
+        clock.mark("begin")  # after the start of Python, import and stdin of this process
+    status: dict = {}
+
+    def report(path: str) -> None:
+        """The line of this process, once: right after the handover or at the exit."""
+        if clock is not None and not clock.written:
+            clock.written = True
+            clock.line("play", path=path, device=status.get("device"))
+
+    if clock is not None and not WINDOWS:
+        def ended(signum, frame):
+            # playback_stop ends this process also while waiting for the device choice or for
+            # playback.lock; then there would be no line otherwise. Ends right after that as
+            # without the handler, without further finally blocks
+            report("ended")
+            os._exit(128 + signal.SIGTERM)
+        signal.signal(signal.SIGTERM, ended)
+    # Fixed part for the stock, only to the speak.sh of this device (render)
+    fixed = str(job.get("fixed") or "")
+    fixed = ["--fixed", fixed] if fixed and not WINDOWS else []
     try:
         device = None
         if devices():
             device = choose_device(devices())
+            status["device"] = device or "none"
+            if clock is not None:
+                clock.mark("devices")
             if device is None:
                 log.info("no device in use, the answer stays silent")
                 history_silent(str(job.get("entry_id") or ""), SILENT_NO_DEVICE)
+                report("no_device")
                 return 0
         if device in (None, HERE) and muted_since() is not None:
             # If another device plays, its holder (LOCK_PY) checks its own file
             log.info("muted, the answer stays silent")
             history_silent(str(job.get("entry_id") or ""), SILENT_MUTE)
+            report("silent")
             return 0
         if device == HERE and not target and not WINDOWS:
             # If this device computes and plays, the service plays itself as without device choice.
             # On Windows the service never plays itself; there it delivers to the player below
             priority = ["--priority"] if job.get("priority") is True else []
-            rc = invoke([*job["args"], *priority, "-"], job["text"])
+            if clock is not None:
+                clock.mark("call")
+            rc = invoke([*job["args"], *priority, *fixed, "-"], job["text"])
+            if clock is not None:
+                clock.mark("accepted")
             if rc == 0:
                 log.info("handed to the service here")
+                report("here")
             elif rc == MUTED_PROJECT_RC:
+                report("silent")
                 _project_silent_note(str(job.get("entry_id") or ""))
                 return 0
+            else:
+                report("error")
             return rc
         player = player_command() if device in (None, HERE) else ["ssh", *SSH_OPTIONS, device,
                                                                    REMOTE_PLAYER]
         if not player:
             log.error("no player (paplay, pw-play, aplay, ffmpeg, ffplay, sounddevice, "
                       "SPEAK_PLAYER)")
+            report("error")
             return 1
         name = player[0]
         if device in (None, HERE) and not WINDOWS:
@@ -1608,11 +1712,23 @@ def play(job: dict) -> int:
             # Two sessions on this device: the Mac delivers faster than the player plays,
             # and both answers would otherwise sound over each other
             _lock(lock)
+            if clock is not None:
+                clock.mark("lock")
             if WINDOWS:
                 _playing_path().write_text(_me(), encoding="utf-8")
             log.info("Playback on %s, computed on %s", device or HERE, target or HERE)
-            ssh = _popen(compute_command([*job["args"], "--deliver", "-"]),
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # Without SPEAK_REMOTE compute_command calls the speak.sh of this device; only there
+            # the ID of the chain goes, a service on another device logs there
+            if clock is not None:
+                clock.mark("call")
+            ssh = _popen(compute_command([*job["args"], *([] if target else fixed),
+                                          "--deliver", "-"]),
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=clock.environment() if clock is not None and not target else None)
+            if clock is not None:
+                clock.mark("accepted")
+            report("deliver")
+            outcome = "error"
             workers = []
             if WINDOWS and player[0] == "ssh":
                 # The ssh to the device needs a named pipe itself on Windows (_popen); the
@@ -1636,6 +1752,7 @@ def play(job: dict) -> int:
                 if not _wait(player_proc, deadline, grace=2):
                     log.error("Playback on %s aborted after %d s (upper limit)",
                               device or HERE, deadline)
+                    outcome = "upper_limit"
                     _wait(ssh, 0)
                     return 0
                 if not _wait(ssh, RUN_ON):
@@ -1646,8 +1763,10 @@ def play(job: dict) -> int:
                 # project first: then no sound came, and a player that fails on empty input is
                 # no error
                 if ssh.returncode == MUTED_PROJECT_RC:
+                    outcome = "silent"
                     _project_silent_note(str(job.get("entry_id") or ""))
                 elif player_proc.returncode == MUTE_RC:
+                    outcome = "muted"
                     log.info("%s is muted, the answer stays silent", device or HERE)
                     history_silent(str(job.get("entry_id") or ""), SILENT_MUTE)
                 elif player_proc.returncode == 0 and ssh.returncode != 0:
@@ -1655,12 +1774,18 @@ def play(job: dict) -> int:
                 elif player_proc.returncode != 0:
                     log.error("Player %s ended with %s", name, player_proc.returncode)
                 else:
+                    outcome = "done"
                     log.info("Playback on %s done after %.1f s", device or HERE,
                              time.monotonic() - begin)
             finally:
                 for worker in workers:
                     worker.join(timeout=2)
+                if clock is not None:
+                    clock.mark("done")
+                    clock.line("done", outcome=outcome, device=status.get("device"))
     finally:
+        # An exit without its own line, such as an exception before the handover
+        report("error")
         marker.unlink(missing_ok=True)
         if WINDOWS:
             try:
@@ -2717,6 +2842,60 @@ def microphone_command(arguments: list[str]) -> int:
     return 0
 
 
+def stock_dir() -> Path:
+    """STOCK_DIR of the service: in its cache, on Linux without XDG_CACHE_HOME as there."""
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "voicemill" / "stock"
+    return Path.home() / ".cache" / "voicemill" / "stock"
+
+
+def stock_on() -> bool:
+    return not player_lock().with_name(STOCK_OFF).exists()
+
+
+def stock_command(arguments: list[str]) -> int:
+    """stock [on|off|clear|redo-last] [--json]: turn the stock of fixed announcements in the
+    service of this device on or off, delete all recordings or only the one played last. The
+    service computes deleted recordings anew the next time. Prints the state, with --json as
+    {"stock": true|false, "recordings": N, "deleted": N}; exit 2 on a wrong call."""
+    parser = argparse.ArgumentParser(prog="claude_speak.py stock",
+                                     description="Stock of fixed announcements")
+    parser.add_argument("action", nargs="?", choices=("on", "off", "clear", "redo-last"),
+                        help="without an argument only read")
+    parser.add_argument("--json", action="store_true", help="result as JSON")
+    args = parser.parse_args(arguments)
+    switch = player_lock().with_name(STOCK_OFF)
+    dir = stock_dir()
+    deleted = 0
+    try:
+        if args.action == "on":
+            switch.unlink(missing_ok=True)
+        elif args.action == "off":
+            _replace(switch, b"")
+        elif args.action == "clear":
+            for path in [*dir.glob("*.wav"), *dir.glob("*.wav.tmp")]:
+                path.unlink(missing_ok=True)
+                deleted += path.suffix == ".wav"
+        elif args.action == "redo-last":
+            last = dir / STOCK_LAST
+            name = last.read_text(encoding="utf-8").strip() if last.is_file() else ""
+            # Only a name as written by the service, no path
+            if re.fullmatch(r"[0-9a-f]{32}\.wav", name) and (dir / name).is_file():
+                (dir / name).unlink()
+                deleted = 1
+    except OSError as e:
+        log.error("Stock not changeable: %s", e)
+        return 1
+    on = stock_on()
+    recordings = len(list(dir.glob("*.wav")))
+    if args.json:
+        print(json.dumps({"stock": on, "recordings": recordings, "deleted": deleted}))
+    else:
+        print(f"Stock of fixed announcements {'on' if on else 'off'}, {recordings} recordings"
+              + (f", {deleted} deleted" if args.action in ("clear", "redo-last") else ""))
+    return 0
+
+
 def duck_on() -> bool:
     return player_lock().with_name(DUCK).exists()
 
@@ -2866,6 +3045,32 @@ def duck_level_command(arguments: list[str]) -> int:
     return 0
 
 
+def fixed_sentences() -> set[str]:
+    """The fixed sentences with which the hook announces questions, approvals, aborts and an
+    answer without a marker. Not among them: sentences with a time, a question or a description."""
+    purposes = {*APPROVAL_PURPOSE.values(), APPROVAL_MCP}
+    return {*NOTICES.values(), QUESTION, PLAN, FALLBACK, *ABORT_SENTENCES.values(),
+            ABORT_ACCOUNT_SENTENCE, ABORT_OTHER, f"{APPROVAL}.",
+            *(f"{APPROVAL} {purpose}." for purpose in purposes)}
+
+
+def approval_starts() -> set[str]:
+    """The fixed start of an approval that stands before a description (approval_sentence)."""
+    purposes = {*APPROVAL_PURPOSE.values(), APPROVAL_MCP}
+    return {f"{APPROVAL}:", *(f"{APPROVAL} {purpose}:" for purpose in purposes)}
+
+
+def fixed_part(text: str) -> str:
+    """The fixed part of a job for the stock of the service (speech_service.py --fixed): a fixed
+    sentence at the end or the fixed start of an approval before its description; empty without.
+    The service splits at the last occurrence, so a quoted announcement in the marker before it
+    does no harm."""
+    hits = [s for s in fixed_sentences() if text == s or text.endswith(f" {s}")]
+    hits += [a for a in approval_starts()
+             if text.startswith(f"{a} ") or f" {a} " in text]
+    return max(hits, key=len, default="")
+
+
 def speak_out(payload: dict, text: str, marker: str = "", priority: bool = False,
               reply: str = "") -> None:
     """Text with voice, session and announcement to the service. marker is the part of the text
@@ -2876,16 +3081,20 @@ def speak_out(payload: dict, text: str, marker: str = "", priority: bool = False
     name = announcement(payload) if session and os.environ.get("SPEAK_ANNOUNCE") != "0" else ""
     voice = project_voice(payload)
     entry_id = history_note(payload, marker, voice, reply=reply) if marker else ""
-    render(text, voice, session, name, entry_id, priority)
+    render(text, voice, session, name, entry_id, priority, fixed_part(text))
 
 
 def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "",
-           priority: bool = False) -> int:
+           priority: bool = False, fixed: str = "") -> int:
     """Text to the service, via device choice or remote mode in a background process, otherwise
     directly. entry_id names the entry in the history that a silent answer notes. priority
     applies only where this device lets its own service play: on the way over --deliver the
     locks at the player order the sequence, and an older speak.sh on the computer that computes
-    would break off at the option. Exit code: 0 handed over or silent, otherwise 1."""
+    would break off at the option. fixed (the fixed part for the stock) goes only to the
+    speak.sh of this device, for the same reason never over ssh. Exit code: 0 handed over or
+    silent, otherwise 1."""
+    if WINDOWS:
+        fixed = ""  # the service there only delivers, it has no stock
     speak = ["-v", voice,
              "-t", os.environ.get("SPEAK_TEMPO", TEMPO),
              "--louder", os.environ.get("SPEAK_LOUDER", LOUDER),
@@ -2898,7 +3107,7 @@ def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "
         # On Windows also without remote mode: the service there only delivers, playback is in
         # the background process with ffplay as in remote mode
         try:
-            playback_start(speak, text, source, entry_id, priority)
+            playback_start(speak, text, source, entry_id, priority, fixed)
         except OSError as e:
             log.error("Playback cannot be started: %s", e)
             return 1
@@ -2907,7 +3116,12 @@ def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "
         log.info("muted, the answer stays silent")
         history_silent(entry_id, SILENT_MUTE)
         return 0
-    rc = invoke([*speak, *(["--priority"] if priority else []), "-"], text)
+    if _CLOCK is not None:
+        _CLOCK.mark("before_popen")
+    rc = invoke([*speak, *(["--priority"] if priority else []),
+                 *(["--fixed", fixed] if fixed else []), "-"], text)
+    if _CLOCK is not None:
+        _CLOCK.mark("handover")
     if rc == MUTED_PROJECT_RC:
         _project_silent_note(entry_id)
         return 0
@@ -3765,13 +3979,13 @@ def abort_announcement(payload: dict) -> str:
     return abort_sentence(payload)
 
 
-def _turn_backwards(transcript: str):
+def _turn_backwards(transcript: str, window: int = TURN_WINDOW):
     """The blocks of Claude's entries since the last input, from the end, per entry as a list.
-    Only the end of the transcript is read (TURN_WINDOW). An input is an entry of the user that
+    Only the end of the transcript is read (window bytes). An input is an entry of the user that
     is not a tool result; the answer to AskUserQuestion comes as a tool result."""
     with open(transcript, "rb") as file:
         file.seek(0, os.SEEK_END)
-        file.seek(max(0, file.tell() - TURN_WINDOW))
+        file.seek(max(0, file.tell() - window))
         # Split only at \n: JSON leaves U+2028 and U+0085 unescaped, and splitlines would split
         # an entry there into two unreadable halves
         lines = file.read().split(b"\n")
@@ -3806,11 +4020,11 @@ def marker_in_turn(transcript: str) -> str:
     return ""
 
 
-def tool_in_turn(transcript: str, payload: dict) -> bool:
+def tool_in_turn(transcript: str, payload: dict, window: int = TURN_WINDOW) -> bool:
     """Whether the call that question or approval runs for is in the transcript already: by
     tool_use_id, without it by tool and input. If it is there, the text before it is too."""
     tool_id = payload.get("tool_use_id")
-    for blocks in _turn_backwards(transcript):
+    for blocks in _turn_backwards(transcript, window):
         for b in blocks:
             if b.get("type") != "tool_use":
                 continue
@@ -3823,24 +4037,66 @@ def tool_in_turn(transcript: str, payload: dict) -> bool:
     return False
 
 
-def transcript_await(payload: dict) -> None:
+def subagent_transcripts(transcript: str) -> list[Path]:
+    """The latest transcripts of the subagents of this session, the latest first, at most
+    SUBAGENTS_CHECK. Claude Code puts them under <session>/subagents/agent-*.jsonl, next to
+    transcript_path (<session>.jsonl)."""
+    dir = Path(transcript).with_suffix("") / "subagents"
+    files = []
+    try:
+        for path in dir.glob("agent-*.jsonl"):
+            try:
+                files.append((path.stat().st_mtime, path))
+            except OSError:
+                continue  # cleared away between glob and stat
+    except OSError:
+        return []
+    return [path for _, path in sorted(files, reverse=True)[:SUBAGENTS_CHECK]]
+
+
+def call_of_a_subagent(transcript: str, payload: dict) -> bool:
+    """Whether the call that approval runs for is in the transcript of a subagent."""
+    for path in subagent_transcripts(transcript):
+        try:
+            if tool_in_turn(str(path), payload, SUBAGENT_WINDOW):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def transcript_await(payload: dict) -> str:
     """For question and approval: Claude Code writes the transcript with a delay, the text with
     the marker before the call may still be missing there (measured on 2026-12-02). Waits at
-    most TRANSCRIPT_WAIT seconds; the hooks run asynchronously, the window does not wait along."""
+    most TRANSCRIPT_WAIT seconds; the hooks run asynchronously, the window does not wait along. An
+    approval from a subagent waits only until its call is in that subagent's transcript.
+    Returns the outcome for the measuring points of the chain: main, subagent, timeout,
+    no_transcript or error."""
     transcript = str(payload.get("transcript_path") or "")
     if not transcript:
-        return
-    deadline = time.monotonic() + TRANSCRIPT_WAIT
+        return "no_transcript"
+    # Question and plan exist only in the main thread
+    subagents = payload.get("tool_name") not in QUESTION_TOOLS
+    begin = time.monotonic()
+    deadline = begin + TRANSCRIPT_WAIT
     while True:
         try:
             if tool_in_turn(transcript, payload):
-                return
+                return "main"
         except (OSError, ValueError):
-            return  # open_marker reports the error
+            return "error"  # open_marker reports the error
+        if subagents and call_of_a_subagent(transcript, payload):
+            # Field agent_id only written along: whether it reliably marks the subagent is not
+            # measured
+            log.info("Call in the transcript of a subagent after %.1f s, announcement without "
+                     "waiting (agent_id %s)", time.monotonic() - begin,
+                     "present" if payload.get("agent_id") else "missing")
+            return "subagent"
         if time.monotonic() >= deadline:
-            log.info("Call not in the transcript after %.0f s, announcement without waiting",
-                     TRANSCRIPT_WAIT)
-            return
+            log.info("Call not in the transcript after %.0f s, announcement without waiting "
+                     "(agent_id %s)", TRANSCRIPT_WAIT,
+                     "present" if payload.get("agent_id") else "missing")
+            return "timeout"
         time.sleep(0.1)
 
 
@@ -5261,6 +5517,9 @@ def main() -> int:
     if sys.argv[1:2] == ["microphone"]:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         return microphone_command(sys.argv[2:])
+    if sys.argv[1:2] == ["stock"]:
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        return stock_command(sys.argv[2:])
     if sys.argv[1:2] == ["marker"]:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         return marker_command(sys.argv[2:])
@@ -5323,6 +5582,9 @@ def main() -> int:
         return key_stop()
     if args.event == "key-mute":
         return key_mute()
+    global _CLOCK
+    if args.event in CHAIN_EVENTS:
+        _CLOCK = Stopwatch()
 
     try:
         payload = json.load(sys.stdin)
@@ -5330,6 +5592,8 @@ def main() -> int:
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
+    if _CLOCK is not None:
+        _CLOCK.mark("stdin")
 
     # A service without a user that loads the user's settings: no mode, no sound, and a "Shh"
     # in its input goes to Claude. stdin is read, so that Claude Code does not hit a closed
@@ -5457,6 +5721,8 @@ def main() -> int:
     priority = False
     # Whole answer for the history (replay --full), only from the stop branch
     for_history = ""
+    # Outcome of transcript_await, for the line of the chain
+    transcript = ""
     if args.event == "notification":
         text = notice(payload)
         # First the answer, then the sentence why Claude is waiting; notice checks the mode
@@ -5476,7 +5742,9 @@ def main() -> int:
         priority = bool(text)
         if text:
             announced_record(session)
-            transcript_await(payload)
+            transcript = transcript_await(payload)
+            if _CLOCK is not None:
+                _CLOCK.mark("transcript")
             marker = open_marker(payload)
             if marker:
                 text = f"{marker} {text}"
@@ -5543,7 +5811,22 @@ def main() -> int:
             marker = FALLBACK if for_history else ""
     if text:
         speak_out(payload, text, marker, priority, reply=for_history)
+        if _CLOCK is not None and "handover" in _CLOCK.marks:
+            chain_report(_CLOCK, args.event, session, payload, transcript)
     return 0
+
+
+def chain_report(clock: Stopwatch, event: str, session: str, payload: dict,
+                 transcript: str) -> None:
+    """Line of the chain for this hook. Tool and tool_use_id only with question and approval:
+    name and ID of the call, nothing from tool_input."""
+    tool = tool_id = None
+    if event in ("question", "approval"):
+        name, ident = payload.get("tool_name"), payload.get("tool_use_id")
+        tool = name[:100] if isinstance(name, str) else None
+        tool_id = ident[:100] if isinstance(ident, str) else None
+    clock.line("hook", event=event, session_k=_ident(session), tool=tool,
+               tool_id=tool_id, transcript=transcript)
 
 
 if __name__ == "__main__":

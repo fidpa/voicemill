@@ -50,6 +50,9 @@ enum Identity {
     static let symbolMicrophone = "mic.slash"
     static let symbolMarker = "quote.bubble"
     static let symbolDuck = "music.note"
+    static let symbolStock = "tray.full"
+    static let symbolStockLast = "arrow.uturn.backward"
+    static let symbolStockAll = "arrow.triangle.2.circlepath"
     static let symbolStop = "stop"
     static let symbolReplay = "arrow.counterclockwise"
     static let symbolHistory = "clock.arrow.circlepath"
@@ -86,6 +89,9 @@ enum Identity {
     /// Switch and level of the lowering of other sounds, in the same directory (DUCK, DUCK_LEVEL
     /// and DUCK_LEVEL_DEFAULT in claude_speak.py, SWITCH and LEVEL in tools/duck.py)
     static let duckFile = "duck"
+    /// Switch of the stock of fixed announcements, in the same directory; while the file lies,
+    /// it is off (STOCK_OFF in claude_speak.py and tools/stock.py)
+    static let stockOffFile = "stock-off"
     static let duckLevelFile = "duck-level"
     static let duckLevelDefault = 50
     /// Log of the watch (stderr) and of the ducker, next to the one of the service

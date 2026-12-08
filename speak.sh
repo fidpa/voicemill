@@ -12,6 +12,7 @@
 #   ./speak.sh --file "Text"                       # store as MP3, print the path
 #   ./speak.sh --source ID --announce "From X." -  # pass an ID of the caller
 #   ./speak.sh --source ID --priority "Question"   # ahead of queued answers of other sources
+#   ./speak.sh --fixed "Part." "Text Part."        # fixed part from the stock
 #   ./speak.sh --stop [--source ID [--else-current]] | --status | --quit
 #   ./speak.sh --prestart                          # start the service, return at once
 #

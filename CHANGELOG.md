@@ -5,6 +5,60 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-08: Fixed announcements sound at once, wait until the first sound measurable
+
+Ported from Stimmwerk v0.41.0 to v0.43.0.
+
+### Added
+
+- **Stock of fixed announcements.** Questions, approvals, aborts and the fallback sentence
+  without a marker consist of a few fixed sentences. The hook script passes the fixed part along
+  (`speak.sh --fixed`), the service computes it once and plays it without computing after that.
+  For an approval with a description the start ("Claude is waiting for your approval for a
+  command:") comes from the stock, and the service computes the description while it sounds.
+  The stock trims the silence before the first sound to 0.15 seconds. Recordings are computed
+  anew after 30 days and after a change of voice, tempo, loudness or the version of mlx-audio.
+- **Check before storing.** A recording that ends in the middle of a sound, or whose duration
+  does not fit its text, does not go into the stock; the sentence is computed anew next time.
+- **Subcommand `stock [on|off|clear|redo-last] [--json]`** and in the Mac app the submenu
+  "Conversation mode" > "Fixed announcements": "Keep in stock" (file
+  `~/.cache/voicemill/stock-off`, on by default), "Re-record last", "Re-record all".
+- **Timing points of the whole chain.** From the event in Claude Code to the first audible sound,
+  every job splits its wait into links, in milliseconds. The hook script passes an ID along
+  (environment `SPEAK_CHAIN`, to the service as the field `chain`) and writes `Chain:` lines to
+  `playback.log`: stdin read, waiting for the transcript and its outcome, handover, device
+  choice, waiting for `playback.lock`, the call of `speak.sh`. No text and no values from
+  `tool_input` go in.
+- **`Received:` lines and exactly one end line per job in the service log.** The end line names
+  the reason (done, aborted, paused, silent, stopped, expired, error) and the moments from
+  receipt: queue, microphone query, player lock, first chunk computed, player start with reason
+  and buffer level, the silence at the start of the sound and the first sound at the DAC. Jobs
+  without an ID, such as from other devices, get both lines too, so you can see whom a job
+  waited behind.
+- **`tools/chain.py`** joins both logs and prints median and p90 per link and event, the share
+  of the links in the slowest 10 %, and what does not go into the figures (no partner, no end,
+  negative gaps). Standard library only; `--since`, `--json`.
+
+### Changed
+
+- **The menu of the Mac app is reordered.** Stop, Replay and History form their own group below
+  volume and mute. "Pause for microphone" and "Lower other sounds" now sit at the bottom next to
+  "Conversation mode" and "Start at login", with the switches you set once.
+- **New speech rule: name the words you talk about.** Quotation marks are not audible; the
+  marker says "after the word however a comma is missing" instead of "after however a comma is
+  missing".
+- **The `Job:` line in the service log carries the timing points.** The reply to `--wait` and
+  `last_job` in the status stay as before, and so does `first_audio_s`. The measurement in the
+  player catches every error of its own, so playback never breaks off because of it.
+
+### Fixed
+
+- **Approvals from subagents waited three seconds.** `approval` waits until the call is in the
+  transcript, so that a marker before it is spoken too. The call of a subagent is never in
+  `transcript_path` but in the subagent's own transcript, so every such approval ran into the
+  full deadline. `approval` now also looks in the five latest transcripts of subagents. In the
+  main thread the waiting stays.
+
 ## [0.10.0] - 2026-12-06: Whole answer on request, other sounds lowered, speech marker in apps
 
 Ported from Stimmwerk v0.38.0 to v0.41.0.
@@ -617,6 +671,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.11.0]: https://github.com/fidpa/voicemill/releases/tag/v0.11.0
 [0.10.0]: https://github.com/fidpa/voicemill/releases/tag/v0.10.0
 [0.9.0]: https://github.com/fidpa/voicemill/releases/tag/v0.9.0
 [0.8.0]: https://github.com/fidpa/voicemill/releases/tag/v0.8.0
