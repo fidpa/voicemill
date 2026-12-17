@@ -147,9 +147,10 @@ together is in README.md next to this file; here only what is needed to read the
   duck-level (slider of the app) the level next to it. The app starts duck watch
   (tools/duck.py), which watches player.lock without taking the lock. While something sounds
   here, the app takes the sound of all other programs with a process tap of Core Audio. While
-  SoundSource runs, the ducking rests (SOUNDSOURCE_DUCKS in duck.py); what an earlier version
-  ducked there and backed up in duck.soundsource, the watch or duck off restores. Without the
-  app, on Linux and on Windows nothing ducks.
+  SoundSource runs, the watch ducks through two shortcuts for SoundSource, but only with live
+  activities for Shortcuts switched off (soundsource_ducks() in duck.py), otherwise the ducking
+  rests; what is ducked there and backed up in duck.soundsource, the watch or duck off restores.
+  Without the app, on Linux and on Windows nothing ducks.
 - marker on (menu of the app) creates the file MARKER_SHOW next to player.lock, on the device
   where Claude Code runs. The hook MessageDisplay (display, register --display) then turns the
   last marker into the line "> 🔊 …", but only when a message comes at once (index 0 and
@@ -348,13 +349,18 @@ ABORT_ACCOUNT = ("authentication_failed", "oauth_org_not_allowed", "account_on_h
 ABORT_ACCOUNT_SENTENCE = ("Claude stopped, there is a problem with the login or the account. "
                           "The details are in the window.")
 ABORT_OTHER = "Claude stopped with an error. The details are in the window."
-# Subscription limit as it stands in last_assistant_message and in the transcript (read in
-# transcripts of November 2026): "You've hit your 5-hour limit · resets 11:40pm (Europe/Berlin)".
-# With a date ("resets Nov 27 at 3am") it does not match, then the sentence from ABORT_SENTENCES
-# applies
-LIMIT_TEXT = re.compile(r"hit your (5-hour|weekly) limit\s*\W\s*resets (\d{1,2})(?::(\d{2}))?"
-                        r"\s*([ap]m)\b", re.IGNORECASE)
+# Subscription limit as it stands in last_assistant_message and in the transcript (125 real
+# limits at the StopFailure hook, 2026-12-02 to 2026-12-15, measured on Stimmwerk): "You've hit
+# your 5-hour limit · resets 11:40pm (Europe/Berlin)", the weekly limit with a date: "You've hit
+# your weekly limit · resets Dec 18 at 2pm (Europe/Berlin)". If it does not match, the sentence
+# from ABORT_SENTENCES applies
+LIMIT_TEXT = re.compile(r"hit your (5-hour|weekly) limit\s*\W\s*resets "
+                        r"(?:([a-z]{3})[a-z]*\.? (\d{1,2}),? at )?"
+                        r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b", re.IGNORECASE)
 LIMIT_NAME = {"5-hour": "The five-hour limit", "weekly": "The weekly limit"}
+MONTHS = {"jan": "January", "feb": "February", "mar": "March", "apr": "April", "may": "May",
+          "jun": "June", "jul": "July", "aug": "August", "sep": "September", "oct": "October",
+          "nov": "November", "dec": "December"}
 NUMBER_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
                 "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
                 "seventeen", "eighteen", "nineteen")
@@ -2977,13 +2983,32 @@ def duck_command(arguments: list[str]) -> int:
     return 0
 
 
+def _soundsource_rests(module) -> str:
+    """Why the ducking through SoundSource rests, as a sentence; empty if it may duck. A duck.py
+    without live_activities() only knows SOUNDSOURCE_DUCKS."""
+    memory = ("every call of a shortcut takes memory in a system process that macOS does not "
+              "free")
+    path = "The path through the shortcuts of SoundSource rests"
+    if not getattr(module, "SOUNDSOURCE_DUCKS", True):
+        return f"{path} in this version, because {memory}"
+    live = getattr(module, "live_activities", None)
+    state = live() if live is not None else False
+    if state is None:
+        return (f"{path}, because there is no switch for live activities of Shortcuts on this "
+                "Mac. On macOS 27 every call of a shortcut can take memory in a system process "
+                "that macOS does not free; it can only be switched off from macOS 27.3")
+    if state:
+        return (f"{path} as long as live activities for Shortcuts are on, because then {memory}. "
+                f"Remedy: {module.LIVE_HINT}")
+    return ""
+
+
 def _shortcuts_setup(module, as_json: bool) -> int:
     """duck shortcuts: setup() from duck.py, only with SoundSource running. The signed files
     stay under the cache of the service only until the import."""
-    if not getattr(module, "SOUNDSOURCE_DUCKS", True):
-        ok, message = False, ("Ducking through SoundSource rests in this version: on macOS 27.2 "
-                              "every call of a shortcut takes memory in a system process that "
-                              "macOS does not free. The shortcuts are therefore not needed")
+    rests = _soundsource_rests(module)
+    if rests:
+        ok, message = False, f"{rests}. Until then voicemill does not set up the shortcuts"
     elif not module.soundsource_running():
         ok, message = False, ("SoundSource is not running. The shortcuts operate SoundSource; "
                               "without SoundSource the app ducks without them")
@@ -3886,20 +3911,36 @@ def _number_word(number: int) -> str:
     return TENS[tens] + "-" + NUMBER_WORDS[ones]
 
 
+def _ordinal(number: int) -> str:
+    """1 to 31 as an ordinal after the month, for the day of the month ("December eighteenth")."""
+    if number >= 20:
+        tens, ones = divmod(number, 10)
+        return TENS[tens][:-1] + "ieth" if not ones else f"{TENS[tens]}-{_ordinal(ones)}"
+    return {1: "first", 2: "second", 3: "third", 5: "fifth", 8: "eighth", 9: "ninth",
+            12: "twelfth"}.get(number, NUMBER_WORDS[number] + "th")
+
+
 def _limit_sentence(text: str) -> str:
-    """At a subscription limit with a time: which limit and when it continues; else empty."""
+    """At a subscription limit with a time: which limit and when it continues, for the weekly
+    limit with the day; else empty."""
     hit = LIMIT_TEXT.search(text)
     if not hit:
         return ""
-    kind, hour, minute, meridiem = hit.groups()
+    kind, month, day, hour, minute, meridiem = hit.groups()
     hour, minute = int(hour), int(minute or 0)
     if not (1 <= hour <= 12 and minute < 60):
         return ""
+    date = ""
+    if month:
+        name = MONTHS.get(month.lower())
+        if not name or not 1 <= int(day) <= 31:
+            return ""
+        date = f"on {name} {_ordinal(int(day))} "
     # 12-hour clock as in the message; minutes below ten as "oh five"
     clock = _number_word(hour)
     moment = (f"{clock} {'oh ' if minute < 10 else ''}{_number_word(minute)} {meridiem.upper()}"
               if minute else f"{clock} {meridiem.upper()}")
-    return f"{LIMIT_NAME[kind.lower()]} is reached. It continues at {moment}."
+    return f"{LIMIT_NAME[kind.lower()]} is reached. It continues {date}at {moment}."
 
 
 def abort_error(payload: dict) -> str:
@@ -4403,16 +4444,14 @@ def _duck_check() -> str:
         module = duck_module()
         running, _ = module.lock_check(player_lock().with_name(module.WATCH_LOCK))
         soundsource = module.soundsource_running()
-        rests = soundsource and not getattr(module, "SOUNDSOURCE_DUCKS", True)
+        rests = _soundsource_rests(module) if soundsource else ""
         shortcuts = soundsource and not rests and module.Shortcuts().present()
     # Broad: a missing or broken duck.py should only change the line
     except Exception as e:
         return f"{level}, but duck.py is not loadable ({e})"
     if rests:
         return (f"{level}, but SoundSource runs: it plays out the voice itself too, so "
-                "voicemill does not duck while SoundSource runs. The path through the shortcuts "
-                "of SoundSource rests, because on macOS 27.2 every call of a shortcut takes "
-                "memory in a system process that macOS does not free")
+                f"voicemill does not duck while SoundSource runs. {rests}")
     if soundsource and not shortcuts:
         return (f"{level}, but SoundSource runs, and the shortcuts for it are missing: without "
                 "them voicemill does not duck while SoundSource runs. duck shortcuts sets them "

@@ -195,12 +195,16 @@ enum Texts {
     static let duckDisturbedHelp = "The watch ended several times, Core Audio does not answer, "
         + "or the shortcuts for SoundSource fail repeatedly. The log is in "
         + "~/Library/Logs/voicemill/duck.log; turning it off and on again restarts it."
-    /// Notice at the entry while SoundSource runs and an older core does not know the
-    /// shortcuts (the watch does not duck then)
+    /// Notice at the entry while SoundSource runs and the watch does not duck through
+    /// SoundSource: an older core that does not know the shortcuts, or live activities for
+    /// Shortcuts are on (duck.py, soundsource_ducks)
     static let duckSoundSource = "Lower other sounds: resting, SoundSource runs"
     static let duckSoundSourceHelp = "SoundSource plays the sound of all programs itself, the "
-        + "voice of voicemill too. It would be lowered as well, so lowering rests as long as "
-        + "SoundSource runs."
+        + "voice of voicemill too. Lowering then works through two shortcuts for "
+        + "SoundSource, but only from macOS 27.3 and only if the switch for Shortcuts in "
+        + "System Settings under Menu Bar > "
+        + "Live Activities is off. Otherwise every call takes "
+        + "memory that macOS does not free."
     /// While SoundSource runs: without the two shortcuts lowering rests, with them the watch
     /// turns the sliders of SoundSource down
     static let duckShortcutsMissing = "Lower other sounds: resting, shortcuts missing"

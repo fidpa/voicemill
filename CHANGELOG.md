@@ -5,6 +5,35 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-17: Other sounds lowered with SoundSource too, weekly limit with its date
+
+Ported from Stimmwerk v0.43.0 to v0.44.0.
+
+### Added
+
+- **With SoundSource the Mac app lowers other sounds**, from macOS 27.3 and only if the switch
+  for Shortcuts in System Settings under Menu Bar > Live Activities is off. Until now this path
+  rested in every voicemill release, because under macOS 27 every call of a shortcut takes memory
+  in the system process `WidgetRenderer_Activities` that macOS does not free. The switch is on by
+  default; then the ducking keeps resting, as it does before macOS 27.3, where the switch does not
+  exist. The watch reads the switch continuously from the preferences file of macOS, no restart
+  is needed. `duck shortcuts` and the menu entry "Set up shortcuts for SoundSource" now set up
+  the two shortcuts `voicemill read` and `voicemill set`.
+
+### Changed
+
+- **`check` and `duck shortcuts` name the reason** when the ducking rests: the switch together
+  with the way to it in System Settings, or that this Mac does not have it. The watch reports
+  `shortcuts: null` to the app while the path rests (protocol `version` 4), and the menu then
+  shows "resting, SoundSource runs" with a help text that names the switch.
+
+### Fixed
+
+- **The weekly limit says when it continues.** Claude Code writes it with a date ("resets
+  Dec 18 at 2pm"), the pattern only knew the time, and the hook spoke the general sentence. Now
+  it says, for example, "The weekly limit is reached. It continues on December eighteenth at two
+  PM."
+
 ## [0.11.0] - 2026-12-08: Fixed announcements sound at once, wait until the first sound measurable
 
 Ported from Stimmwerk v0.41.0 to v0.43.0.
@@ -671,6 +700,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.12.0]: https://github.com/fidpa/voicemill/releases/tag/v0.12.0
 [0.11.0]: https://github.com/fidpa/voicemill/releases/tag/v0.11.0
 [0.10.0]: https://github.com/fidpa/voicemill/releases/tag/v0.10.0
 [0.9.0]: https://github.com/fidpa/voicemill/releases/tag/v0.9.0

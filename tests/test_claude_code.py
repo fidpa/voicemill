@@ -283,7 +283,21 @@ class Abort(unittest.TestCase):
                 ("You've hit your 5-hour limit · resets 12am", "at twelve AM."),
                 ("You've hit your 5-hour limit · resets 12:30pm", "twelve thirty PM"),
                 ("You've hit your 5-hour limit · resets 9:21pm",
-                 "nine twenty-one PM")):
+                 "nine twenty-one PM"),
+                ("You've hit your weekly limit · resets Dec 18 at 2pm (Europe/Berlin)",
+                 "The weekly limit is reached. It continues on December eighteenth at two PM."),
+                ("You've hit your weekly limit · resets Dec 11 at 10pm (Europe/Berlin)",
+                 "on December eleventh at ten PM"),
+                ("You've hit your weekly limit · resets Nov 27 at 3am", "on November "
+                 "twenty-seventh at three AM"),
+                ("You've hit your weekly limit · resets Jan 1 at 12:30am", "on January first at "
+                 "twelve thirty AM"),
+                ("You've hit your weekly limit · resets Mar 3 at 7am", "on March third"),
+                ("You've hit your weekly limit · resets Aug 8 at 7am", "on August eighth"),
+                ("You've hit your weekly limit · resets Jul 7 at 7am", "on July seventh"),
+                ("You've hit your weekly limit · resets Oct 30 at 7am", "on October thirtieth"),
+                ("You've hit your weekly limit · resets Sept 31 at 7am", "on September "
+                 "thirty-first")):
             with self.subTest(text=text):
                 self.assertIn(expected, self._sentence("rate_limit", text))
 
@@ -291,9 +305,12 @@ class Abort(unittest.TestCase):
         from claude_speak import ABORT_ACCOUNT_SENTENCE, ABORT_OTHER, ABORT_SENTENCES
         limit = ABORT_SENTENCES["rate_limit"]
         for error, text, expected in (
-                ("rate_limit", "You've hit your weekly limit · resets Nov 27 at 3am "
-                 "(Europe/Berlin)", limit),
+                ("rate_limit", "You've hit your weekly limit · resets Foo 27 at 3am", limit),
+                ("rate_limit", "You've hit your weekly limit · resets Dec 32 at 3am", limit),
+                ("rate_limit", "You've hit your weekly limit · resets Dec 0 at 3am", limit),
                 ("rate_limit", "Usage credits are required for this model", limit),
+                ("rate_limit", "Fable 5.2 requires usage credits. Switch to another model, or "
+                 "manage usage credits at https://claude.ai/settings/usage, to continue.", limit),
                 ("rate_limit", "API Error: Request rejected (429) · Mock 429", limit),
                 ("rate_limit", "You've hit your 5-hour limit · resets 13:70pm", limit),
                 ("server_error", "", ABORT_SENTENCES["server_error"]),
@@ -4725,19 +4742,27 @@ class Duck(unittest.TestCase):
             self.assertIn("only on macOS", self.c._duck_check())
         module = self.c.duck_module()
         real = module.Shortcuts
-        for watch, soundsource, present, on, expected in (
-                (False, False, False, True, "no watch runs"),
-                (True, False, False, True, "at 50 %; the Mac app ducks"),
-                (True, True, False, True, "the shortcuts for it are missing"),
-                (True, True, True, True, "the Mac app ducks through SoundSource"),
-                (True, True, True, False, "The path through the shortcuts of SoundSource rests"),
-                (True, False, False, False, "at 50 %; the Mac app ducks")):
+        # live: switch for live activities of Shortcuts, False off, True on, None missing
+        for watch, soundsource, present, on, live, expected in (
+                (False, False, False, True, False, "no watch runs"),
+                (True, False, False, True, False, "at 50 %; the Mac app ducks"),
+                (True, True, False, True, False, "the shortcuts for it are missing"),
+                (True, True, True, True, False, "the Mac app ducks through SoundSource"),
+                (True, True, True, False, False, "SoundSource rests in this version"),
+                (True, True, True, True, True, "as long as live activities for Shortcuts are "
+                 "on, because then every call of a shortcut takes memory in a system process "
+                 "that macOS does not free. Remedy: in System Settings under Menu Bar > Live "
+                 "Activities turn off the switch for Shortcuts"),
+                (True, True, True, True, None, "because there is no switch for live activities "
+                 "of Shortcuts on this Mac"),
+                (True, False, False, False, True, "at 50 %; the Mac app ducks")):
             fake = Shortcuts(module, present=present)
             with mock.patch.object(self.c.sys, "platform", "darwin"), \
                     mock.patch.object(self.c, "duck_module", return_value=module), \
                     mock.patch.object(module, "lock_check", return_value=(watch, "")), \
                     mock.patch.object(module, "soundsource_running", return_value=soundsource), \
                     mock.patch.object(module, "SOUNDSOURCE_DUCKS", on), \
+                    mock.patch.object(module, "live_activities", return_value=live), \
                     mock.patch.object(module, "Shortcuts", lambda a=fake: real(a)):
                 self.assertIn(expected, self.c._duck_check())
 
@@ -4773,7 +4798,15 @@ class Duck(unittest.TestCase):
             rc, out = self._call(self.c.duck_command, "shortcuts", "--json")
         self.assertEqual(rc, 1)
         self.assertIn("rests in this version", json.loads(out)["message"])
-        module.SOUNDSOURCE_DUCKS = True
+        # Live activities for Shortcuts on (the default): nothing either, with the way to the switch
+        with mock.patch.object(self.c.sys, "platform", "darwin"), \
+                mock.patch.object(self.c, "duck_module", return_value=module), \
+                mock.patch.object(module, "live_activities", return_value=True), \
+                mock.patch.object(module, "setup", side_effect=AssertionError):
+            rc, out = self._call(self.c.duck_command, "shortcuts", "--json")
+        self.assertEqual(rc, 1)
+        self.assertIn("Menu Bar > Live Activities", json.loads(out)["message"])
+        module.live_activities = lambda: False
         with mock.patch.object(self.c.sys, "platform", "darwin"), \
                 mock.patch.object(self.c, "duck_module", return_value=module), \
                 mock.patch.object(module, "soundsource_running", return_value=False):

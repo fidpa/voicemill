@@ -45,7 +45,8 @@ final class Ducker {
         didSet { if soundsource != oldValue { changed?() } }
     }
     /// Whether the two shortcuts for SoundSource are present; nil as long as the watch has not
-    /// reported it (also with an older core that does not know them)
+    /// reported it, with an older core that does not know them, and as long as the ducking
+    /// through SoundSource rests (line with null)
     private(set) var shortcuts: Bool? {
         didSet { if shortcuts != oldValue { changed?() } }
     }
@@ -226,6 +227,7 @@ final class Ducker {
     private func line(_ object: [String: Any]) {
         lastAlive = Date()
         if let running = object["soundsource"] as? Bool { soundsource = running }
+        if object["shortcuts"] is NSNull { shortcuts = nil }
         if let present = object["shortcuts"] as? Bool { shortcuts = present }
         if let error = object["shortcuts_error"] as? Bool {
             log(error ? "shortcuts for SoundSource fail repeatedly"

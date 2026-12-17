@@ -168,17 +168,46 @@ the Apple developer forum, macOS gives the tap only silence, and the other progr
 be silent instead of quieter while speaking. The permission is in System Settings under Privacy
 & Security. When the app ends, the tap ends with it. Log: `~/Library/Logs/voicemill/duck.log`.
 
-**With SoundSource** by Rogue Amoeba the ducking rests, and the entry reads "Lower other sounds:
-resting, SoundSource runs". A tap does not work there: SoundSource plays the sound of all
-programs itself, the voice of voicemill too, and a tap would lower it as well. The path through
-the sliders in SoundSource, which Stimmwerk v0.40.0 brought, rests as well: it needs several
-calls of shortcuts for every answer, and under macOS 27.2 every call takes memory in a system
-process (`WidgetRenderer_Activities`) that macOS never frees (measured on Stimmwerk). After a day
-the whole Mac became sluggish. Programs ducked in SoundSource and backed up in
-`~/.cache/voicemill/duck.soundsource` the app restores once they play, and `check` names them
-together with the value before; in Stimmwerk that catches up after v0.40.0. No voicemill release
-ever ducked through SoundSource, so a voicemill installation has no such backup; the code that
-restores it stays as in Stimmwerk.
+**With SoundSource** by Rogue Amoeba a tap does not work: SoundSource plays the sound of all
+programs itself, the voice of voicemill too, and a tap would lower it as well. While it runs,
+the watch therefore turns the sliders of other programs in SoundSource down while speaking and
+back up afterwards. For that it calls shortcuts, several times per answer. Under macOS 27 every
+call creates a live activity, and the system process `WidgetRenderer_Activities` never frees its
+memory, about 1.8 MB per call. After a day the whole Mac became sluggish (measured on
+Stimmwerk). It can only be switched off from macOS 27.3: in System Settings under Menu Bar >
+Live Activities turn off the switch for Shortcuts. It is on by default. As long as it is on or
+missing, the ducking rests, and the entry reads "Lower other sounds: resting, SoundSource runs";
+`check` names the reason. With the switch off the memory stayed the same over 20 calls (measured
+on Stimmwerk on 2026-12-16 under macOS 27.3). The watch reads the switch continuously from the
+preferences file, no restart is needed; the preferences file showed the change within two
+minutes (measured on Stimmwerk).
+
+The watch needs two shortcuts, "voicemill read" and "voicemill set". If they are missing, the
+entry reads "Lower other sounds: resting, shortcuts missing", and below it is "Set up shortcuts
+for SoundSource" (`duck shortcuts`). The entry creates the shortcuts on this Mac, the Shortcuts
+app shows them for import, and after two clicks voicemill calls them once.
+
+What is different from the tap:
+
+- voicemill changes the sliders in SoundSource and backs up the previous values in
+  `~/.cache/voicemill/duck.soundsource`. Every orderly exit restores them, including quitting
+  the app.
+  Only after a crash of the Mac do the programs stay quiet until the app runs again; `check`
+  names them together with the value before. That also applies while the ducking rests.
+- What SoundSource lists as active is ducked, that is, what had sound in the last 60 seconds.
+  A program that starts only while voicemill speaks stays loud; one that pauses while it speaks
+  comes back as soon as it plays again.
+- voicemill recognizes the voice by its name in SoundSource. If the service runs from the
+  terminal or from the app, it is called "python3.12" there, for the sound of other computers
+  "ffmpeg" or "sshd-session". Other programs with the same name stay loud while speaking.
+- Until the music is quieter, about 0.6 s pass instead of 0.3 s, and without a transition
+  (measured on Stimmwerk). The slider acts on the value in SoundSource; programs above 100 %
+  (boost) stay untouched, and 0 means 1 %, because 0 mutes there.
+- If the music stays loud anyway, look into the window of SoundSource first: if the level next
+  to the program does not move although it audibly plays, SoundSource does not see the sound
+  itself and reports no active source to the shortcuts. That is how it was after the update to
+  macOS 27.3 with SoundSource 6.3.1, without a warning in the window (on Stimmwerk); a restart of
+  SoundSource fixed it.
 
 Without the running app nothing ducks, even if the file lies there; `check` reports that. Linux
 and Windows do not have the ducking.

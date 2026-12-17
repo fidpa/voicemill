@@ -826,11 +826,12 @@ or with `claude_speak.py duck on`; the slider "Other sounds" or `duck-level 0` t
 `duck-level 100` says how loud other programs stay while voicemill speaks (default 50, about
 12 dB quieter). Both apply only to the device on which the files lie, and there to everything
 that sounds under the lock of the player: own answers, answers of other computers and replay.
-How the app ducks is in [app/README.md](../../app/README.md). While SoundSource runs, the
-ducking rests; the path through its sliders rests too, the reason is there. If an earlier version
-ducked programs there, `duck off` restores them if no watch runs, otherwise the watch does.
-`duck shortcuts` sets up nothing in this version and says why. Without the running app, on
-Linux and on Windows nothing ducks.
+How the app ducks is in [app/README.md](../../app/README.md). While SoundSource runs, the watch
+ducks through its sliders, but only with live activities for Shortcuts switched off (from macOS
+27.3, the reason is there); otherwise the ducking rests. `duck shortcuts` sets up the two
+shortcuts for it; while the ducking rests, it sets up nothing and says why. If the watch ducked
+programs there, `duck off` restores them if no watch runs, otherwise the watch does. Without the
+running app, on Linux and on Windows nothing ducks.
 
 ## Stock of fixed announcements
 

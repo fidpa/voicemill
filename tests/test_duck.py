@@ -34,6 +34,19 @@ sys.path.insert(0, str(REPO / "tools"))
 
 import duck  # noqa: E402
 
+LIVE_ACTIVITIES_OFF = duck.live_activities_off
+_live_default = mock.patch.object(duck, "live_activities_off", lambda: False)
+
+
+def setUpModule():
+    """The switch for live activities counts as on in all tests, as by default, independent of
+    the Mac they run on; path_on switches it off per test."""
+    _live_default.start()
+
+
+def tearDownModule():
+    _live_default.stop()
+
 
 class Clock:
     def __init__(self, t: float = 1000.0):
@@ -44,11 +57,12 @@ class Clock:
 
 
 def path_on(test: unittest.TestCase) -> None:
-    """Turn the ducking over SoundSource on for this test. It rests as long as
-    SOUNDSOURCE_DUCKS is off; the tests keep the path working until it can come on again."""
-    switch = mock.patch.object(duck, "SOUNDSOURCE_DUCKS", True)
-    switch.start()
-    test.addCleanup(switch.stop)
+    """Turn the ducking over SoundSource on for this test: SOUNDSOURCE_DUCKS on and live
+    activities for Shortcuts off."""
+    for switch in (mock.patch.object(duck, "SOUNDSOURCE_DUCKS", True),
+                   mock.patch.object(duck, "live_activities_off", lambda: True)):
+        switch.start()
+        test.addCleanup(switch.stop)
 
 
 class PathLog:
@@ -326,13 +340,15 @@ class Watch(unittest.TestCase):
 
 class Resting(unittest.TestCase):
     """SOUNDSOURCE_DUCKS off: with SoundSource nothing ducks, no line about the shortcuts, a
-    backup lying there is restored rarely. Under macOS 27.2 every `shortcuts run` takes memory in
-    WidgetRenderer_Activities that macOS does not release (measured on Stimmwerk, 2026-12-06)."""
+    backup lying there is restored rarely. Under macOS 27 every `shortcuts run` takes memory in
+    WidgetRenderer_Activities that macOS does not release (measured on Stimmwerk, 2026-12-06).
+    Also with live activities switched off, which RestingLive checks."""
 
     def setUp(self):
-        switch = mock.patch.object(duck, "SOUNDSOURCE_DUCKS", False)
-        switch.start()
-        self.addCleanup(switch.stop)
+        for switch in (mock.patch.object(duck, "SOUNDSOURCE_DUCKS", False),
+                       mock.patch.object(duck, "live_activities_off", lambda: True)):
+            switch.start()
+            self.addCleanup(switch.stop)
         self.dir = Path(tempfile.mkdtemp(prefix="duck"))
         self.addCleanup(shutil.rmtree, self.dir)
         self.fake = SoundSourceFake({"Safari": 25, "Music": 50})
@@ -374,6 +390,83 @@ class Resting(unittest.TestCase):
         self.clock.t += duck.CATCH_UP_RESTING
         self.path.step()
         self.assertGreater(len(self.fake.runs()), runs)
+
+
+class RestingLive(Resting):
+    """SOUNDSOURCE_DUCKS on, but live activities for Shortcuts on (the default): the same applies
+    as with Resting. Measured on Stimmwerk on 2026-12-16 under macOS 27.3: with the switch on
+    1.8 MB per call, with it off no growth."""
+
+    def setUp(self):
+        super().setUp()
+        for switch in (mock.patch.object(duck, "SOUNDSOURCE_DUCKS", True),
+                       mock.patch.object(duck, "live_activities_off", lambda: False)):
+            switch.start()
+            self.addCleanup(switch.stop)
+
+
+class LiveActivities(unittest.TestCase):
+    """live_activities_off() reads AppAuthorizationRecords from the plist of liveactivitiesd."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="duck"))
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.path = self.dir / "com.apple.liveactivitiesd.plist"
+        duck._live_state = (None, None)
+        self.addCleanup(setattr, duck, "_live_state", (None, None))
+
+    def write(self, content, mtime_ns: int) -> None:
+        with open(self.path, "wb") as file:
+            plistlib.dump(content, file, fmt=plistlib.FMT_BINARY)
+        os.utime(self.path, ns=(mtime_ns, mtime_ns))
+
+    def test_values(self):
+        for nr, (content, expected) in enumerate((
+                ({"AppAuthorizationRecords": {"com.apple.shortcuts": 0}}, True),
+                ({"AppAuthorizationRecords": {"com.apple.shortcuts": False}}, True),
+                ({"AppAuthorizationRecords": {"com.apple.shortcuts": 1}}, False),
+                ({"AppAuthorizationRecords": {"com.apple.shortcuts": True}}, False),
+                ({"AppAuthorizationRecords": {"com.apple.shortcuts": "0"}}, False),
+                ({"AppAuthorizationRecords": {"com.apple.chronod": 0}}, False),
+                ({"AppAuthorizationRecords": [0]}, False),
+                ({"KnownClients": ["com.apple.shortcuts"]}, False),
+                (["com.apple.shortcuts"], False))):
+            with self.subTest(content=content):
+                self.write(content, 1_000_000_000 * (nr + 1))
+                self.assertIs(LIVE_ACTIVITIES_OFF(self.path), expected)
+
+    def test_missing_or_broken_counts_as_on(self):
+        self.assertIs(LIVE_ACTIVITIES_OFF(self.path), False)
+        self.path.write_bytes(b"bplist00broken")
+        self.assertIs(LIVE_ACTIVITIES_OFF(self.path), False)
+
+    def test_three_states(self):
+        """live_activities(): False off, True on, None without a switch (before macOS 27.3); the
+        messages in check distinguish by it."""
+        self.assertIsNone(duck.live_activities(self.path))
+        for nr, (content, expected) in enumerate((
+                ({"AppAuthorizationRecords": {"com.apple.shortcuts": 0}}, False),
+                ({"AppAuthorizationRecords": {"com.apple.shortcuts": 1}}, True),
+                ({"AppAuthorizationRecords": {"com.apple.chronod": 0}}, None),
+                ({"KnownClients": []}, None))):
+            with self.subTest(content=content):
+                self.write(content, 1_000_000_000 * (nr + 1))
+                self.assertIs(duck.live_activities(self.path), expected)
+
+    def test_reads_only_after_a_new_timestamp(self):
+        self.write({"AppAuthorizationRecords": {"com.apple.shortcuts": 0}}, 5_000_000_000)
+        self.assertTrue(LIVE_ACTIVITIES_OFF(self.path))
+        with mock.patch.object(duck.plistlib, "load", side_effect=AssertionError):
+            self.assertTrue(LIVE_ACTIVITIES_OFF(self.path))
+        self.write({"AppAuthorizationRecords": {"com.apple.shortcuts": 1}}, 6_000_000_000)
+        self.assertFalse(LIVE_ACTIVITIES_OFF(self.path))
+
+    def test_soundsource_ducks_needs_both(self):
+        for on, off, expected in ((True, True, True), (True, False, False),
+                                  (False, True, False)):
+            with mock.patch.object(duck, "SOUNDSOURCE_DUCKS", on), \
+                    mock.patch.object(duck, "live_activities_off", lambda a=off: a):
+                self.assertIs(duck.soundsource_ducks(), expected)
 
 
 class Shortcuts(unittest.TestCase):
@@ -677,6 +770,27 @@ class PathOverSoundSource(unittest.TestCase):
         self.step("duck")
         self.assertEqual(self.lines(), [{"shortcuts": False}])
         self.assertEqual(self.fake.runs(), [])
+
+    def test_switch_for_live_activities_changes(self):
+        """Live activities for Shortcuts on: no call, the app gets shortcuts null and shows
+        "resting"; off again: shortcuts true, and it ducks again."""
+        self.step("back")
+        self.assertEqual(self.lines(), [{"shortcuts": True}])
+        live = {"off": False}
+        with mock.patch.object(duck, "live_activities_off", lambda: live["off"]):
+            self.clock.t += duck.SHORTCUTS_ROUND
+            self.step("back")
+            self.assertEqual(self.lines(), [{"shortcuts": None}])
+            runs = len(self.fake.runs())
+            self.step("duck")
+            self.assertEqual(len(self.fake.runs()), runs)
+            self.assertEqual(self.fake.sources["Safari"], 100)
+            live["off"] = True
+            self.clock.t += duck.SHORTCUTS_ROUND
+            self.step("back")
+            self.assertEqual(self.lines(), [{"shortcuts": True}])
+            self.step("duck")
+            self.assertEqual(self.fake.sources["Safari"], 25)
 
     def test_slider_100_without_call(self):
         self.step("back")
@@ -1012,7 +1126,7 @@ class RealLock(unittest.TestCase):
         self.assertLess(time.monotonic() - begin, 2)
         # As long as the ducking over SoundSource rests, the watch does not report the shortcuts
         expected = [{"watch": "ready", "version": duck.VERSION}]
-        if duck.SOUNDSOURCE_DUCKS:
+        if duck.soundsource_ducks():
             expected.append({"shortcuts": False})
         self.assertEqual(lines, expected)
         import signal

@@ -12,8 +12,9 @@ stdout. This file decides when to duck and who is exempt. Ducking takes one of t
   other programs and plays it out through its own service arkaudiod, the voice included. A tap on
   everything except voicemill ducked the voice too, one without arkaudiod did not run at all, one
   only on Safari left Safari loud (measured on Stimmwerk, 2026-12-05). This path rests as long as
-  SOUNDSOURCE_DUCKS is off (reason there): then nothing ducks with SoundSource, and the watch only
-  restores what an earlier version ducked and backed up in SoundSource.
+  live activities for Shortcuts are on (soundsource_ducks(), reason at SOUNDSOURCE_DUCKS): then
+  nothing ducks with SoundSource, and the watch only restores what is ducked and backed up in
+  SoundSource.
 
 When: sound of voicemill plays on a device only under player.lock, from the service that plays
 itself and from LOCK_PY in the hook script (sound of other computers, replay). The watch asks
@@ -64,8 +65,9 @@ Usage:
         For tests and the terminal; the app calls the hook script, which knows the paths.
 
 Lines on stdout, one JSON line each:
-    {"watch": "ready", "version": 3}
-    {"shortcuts": true|false}         at the start and at every change: both shortcuts present
+    {"watch": "ready", "version": 4}
+    {"shortcuts": true|false|null}    at every change: both shortcuts present; null as soon as the
+                                      path over SoundSource rests (from VERSION 4), before no line
     {"duck": true, "exempt": [PID, ...], "factor": 0.25}   again as soon as something changes
     {"duck": false}
     {"soundsource": true|false}       at the start and at every change; while true, no tap
@@ -106,7 +108,7 @@ ALIVE = 1.0  # seconds between two signs of life; the app drops the tap after 3 
 LOCK_AGE = 600  # as in the hook script: a holder with a PID that holds longer hangs
 LEVEL_DEFAULT = 50  # percent, quadratic about -12 dB; slider of the app
 SOUNDSOURCE_ROUND = 2.0  # seconds between two looks at the process list
-VERSION = 3  # state of the lines; the app does not check it, it is there for debugging
+VERSION = 4  # state of the lines; the app does not check it, it is there for debugging
 # Up to this long a new watch waits until the old one has restored: a running ducking (read three
 # times with a deadline, set, verify) and the restoring after it
 WATCH_WAIT = 40.0
@@ -136,15 +138,24 @@ READ_ATTEMPTS = 3  # a read without a header line counts as lost and is repeated
 SET_DEADLINE = 2.0  # seconds; the actions take 0.5 s on Stimmwerk, the reply is mostly missing
 CATCH_UP = 5.0  # seconds between two attempts to restore a source
 GIVE_UP = 1800  # seconds without success, after that only check names the source
-# Whether the watch ducks over SoundSource. Off, because under macOS 27.2 every `shortcuts run`
+# Whether the watch may duck over SoundSource; effective only together with
+# live_activities_off(), together soundsource_ducks(). Under macOS 27 every `shortcuts run`
 # creates a live activity that the system process WidgetRenderer_Activities never releases: 1 to
 # 2 MB per call, also without SoundSource and over "Shortcuts Events"; after a day of testing
 # 10.7 GB and two full cores at idle, the whole Mac reacted sluggishly (measured on Stimmwerk,
-# 2026-12-06). Without ducking the watch only restores a backup that is lying there, and rarely.
-# On again only when a new macOS version fixes the loss or lets it be switched off (27.3 brings
-# a switch for live activities per app) and a measurement shows it
-SOUNDSOURCE_DUCKS = False
-CATCH_UP_RESTING = 60.0  # seconds between two attempts while SOUNDSOURCE_DUCKS is off
+# 2026-12-06 under 27.2). Since 27.3 live activities can be switched off per app (System Settings
+# > Menu Bar > Live Activities). With the switch for Shortcuts off the renderer stayed the same
+# over 20 calls, with it on it grew by 1.8 MB per call (measured on Stimmwerk, 2026-12-16). It is
+# on by default. While the path rests, the watch only restores a backup that is lying there, and
+# rarely
+SOUNDSOURCE_DUCKS = True
+# State of the switch: AppAuthorizationRecords, key LIVE_SHORTCUTS, 0 means off. Before
+# macOS 27.3 the entry is missing; then the path rests, because nobody measured there without loss
+LIVE_ACTIVITIES = Path.home() / "Library" / "Preferences" / "com.apple.liveactivitiesd.plist"
+LIVE_SHORTCUTS = "com.apple.shortcuts"
+LIVE_HINT = ("in System Settings under Menu Bar > Live Activities turn off the switch for "
+             "Shortcuts")
+CATCH_UP_RESTING = 60.0  # seconds between two attempts while the path rests
 SHORTCUTS_ROUND = 10.0  # seconds between two looks at the shortcuts
 ERROR_LIMIT = 3  # failed calls in a row before the app shows "disturbed"
 SETUP_DEADLINE = 30.0  # seconds per call during setup; the first ones after the import hang
@@ -268,6 +279,47 @@ def soundsource_running(paths=None) -> bool:
     Amoeba and keeps running when SoundSource has quit."""
     paths = process_paths() if paths is None else paths
     return any(p.endswith(SOUNDSOURCE) for p in paths.values())
+
+
+_live_state: tuple = (None, None)
+
+
+def live_activities(path: Path | None = None) -> bool | None:
+    """Switch for live activities of Shortcuts (LIVE_ACTIVITIES): False means off, True on, None
+    no switch (file or entry missing, for example before macOS 27.3, or not readable). The watch
+    asks every round; the file is read only when its timestamp changes. It reads the file, not
+    cfprefsd: on 2026-12-16 a flip of the switch showed up there within two minutes, before the next
+    measuring run (measured on Stimmwerk); faster has not been measured."""
+    path = path or LIVE_ACTIVITIES
+    global _live_state
+    try:
+        stamp = (str(path), path.stat().st_mtime_ns)
+    except OSError:
+        return None
+    if _live_state[0] == stamp:
+        return _live_state[1]
+    try:
+        with open(path, "rb") as file:
+            content = plistlib.load(file)
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return None
+    entries = content.get("AppAuthorizationRecords") if isinstance(content, dict) else None
+    value = entries.get(LIVE_SHORTCUTS) if isinstance(entries, dict) else None
+    # 0 and False mean off; True is == 1, but never == 0
+    state = None if not isinstance(value, (int, bool)) else value != 0
+    _live_state = (stamp, state)
+    return state
+
+
+def live_activities_off(path: Path | None = None) -> bool:
+    """Whether live activities for Shortcuts are off; without a switch False."""
+    return live_activities(path) is False
+
+
+def soundsource_ducks() -> bool:
+    """Whether the watch may duck over SoundSource: SOUNDSOURCE_DUCKS and the switch for live
+    activities of Shortcuts off."""
+    return SOUNDSOURCE_DUCKS and live_activities_off()
 
 
 _responsible_fn = None
@@ -924,6 +976,7 @@ class SoundSourcePath:
         self._lines: list = []
         self._thread: threading.Thread | None = None
         self.shortcuts: bool | None = None
+        self.shortcuts_reported: bool | None = None
         self.shortcuts_last: float | None = None
         self.applied = None
         self.pause_until: float | None = None
@@ -953,13 +1006,14 @@ class SoundSourcePath:
     def shortcuts_check(self) -> None:
         present = self.sc.present()
         self.shortcuts_last = self.clock()
-        if present != self.shortcuts:
-            self.shortcuts = present
-            # Without ducking over SoundSource no line: the app then shows "resting, SoundSource
-            # is running" as with a core that does not know the shortcuts, and no entry to set
-            # them up
-            if SOUNDSOURCE_DUCKS:
-                self._report({"shortcuts": present})
+        # Without ducking over SoundSource shortcuts stands at null: the app then shows "resting,
+        # SoundSource is running" as with a core that does not know the shortcuts, and no entry
+        # to set them up. It also asks when only the switch for live activities changes
+        self.shortcuts = present
+        reported = present if soundsource_ducks() else None
+        if reported != self.shortcuts_reported:
+            self.shortcuts_reported = reported
+            self._report({"shortcuts": reported})
 
     def _count(self, result: str) -> None:
         if result == ERROR:
@@ -993,7 +1047,7 @@ class SoundSourcePath:
             self.shortcuts_check()
         if not self.shortcuts:
             return
-        if state == "duck" and SOUNDSOURCE_DUCKS:
+        if state == "duck" and soundsource_ducks():
             self.given_up = False
             self.catch_up_last = None
             if self.pause_until is not None and now < self.pause_until:
@@ -1017,7 +1071,7 @@ class SoundSourcePath:
         elif state == "back":
             self.applied = None
             self.pause_until = None
-            interval = CATCH_UP if SOUNDSOURCE_DUCKS else CATCH_UP_RESTING
+            interval = CATCH_UP if soundsource_ducks() else CATCH_UP_RESTING
             if self.given_up or (self.catch_up_last is not None
                                  and now - self.catch_up_last < interval):
                 return
@@ -1199,7 +1253,7 @@ class Watch:
             self.path.want("hold", (), 1.0, bool(self.soundsource))
         elif not self.ducked:
             self.path.want("back", (), 1.0, bool(self.soundsource))
-        elif sound and self.soundsource and SOUNDSOURCE_DUCKS:
+        elif sound and self.soundsource and soundsource_ducks():
             self.path.want("duck", self.exempt(content), factor(level_read(self.dir)),
                            True)
         else:
