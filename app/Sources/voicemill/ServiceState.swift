@@ -18,6 +18,8 @@ enum Phase {
 
 final class ServiceState {
     private(set) var phase = Phase.off
+    /// The service reports the audio output as failing (output_failing in the state file)
+    private(set) var failing = false
     private(set) var mute = false
     /// End of the deadline of the mute switch; nil without a deadline or when not muted
     private(set) var muteUntil: Date?
@@ -46,6 +48,7 @@ final class ServiceState {
     /// Read the files; a state file whose process no longer lives (crash) means off
     func read() {
         var new = Phase.off
+        var newFailing = false
         let file = Identity.serviceDir.appendingPathComponent(Identity.stateFile)
         if let data = try? Data(contentsOf: file),
            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -57,11 +60,13 @@ final class ServiceState {
             case "error": new = .error
             default: new = .off
             }
+            newFailing = object["output_failing"] is [String: Any]
         }
         let (newMute, newUntil) = ServiceState.muteRead()
         deadlineSet(newUntil)
-        if new != phase || newMute != mute || newUntil != muteUntil {
+        if new != phase || newFailing != failing || newMute != mute || newUntil != muteUntil {
             phase = new
+            failing = newFailing
             mute = newMute
             muteUntil = newUntil
             changed?()

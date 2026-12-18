@@ -24,7 +24,7 @@ For the rest of this session, until `/speak` or `/speak off`, the following appl
    you").
 2. Before writing the answer, call `speak.sh` of this repo, as a single command without a
    pipe or chaining and with the text in single quotes:
-   `<REPO>/speak.sh --file -v colleague -t 1.1 --louder 8 '<spoken version>'`.
+   `<REPO>/speak.sh --file -v colleague -t 1.0 --louder 8 '<spoken version>'`.
    The spoken version therefore contains no apostrophe: "it is" instead of "it's", "do not"
    instead of "don't".
    Find `<REPO>` once per session. This file lies in the repo under

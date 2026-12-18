@@ -40,7 +40,7 @@ of only one of them per device.
 **1. Check the service**, in the repo folder:
 
 ```bash
-./speak.sh --wait -v colleague -t 1.1 --louder 8 "The speech service is working."
+./speak.sh --wait -v colleague -t 1.0 --louder 8 "The speech service is working."
 ```
 
 The first call loads the model and therefore takes longer. Beforehand, with progress:
@@ -343,6 +343,21 @@ and a question waits that long behind it. "Replay" after a paused answer plays o
 (`replay --id`). A stop word in the session of the paused answer hits its rest, not the
 announcement that is sounding.
 
+**Answered questions fall silent:** Stop, `question`, `approval` and `abort` pass the start of
+the hook to the service with `--supersede`. It then ends the questions and approvals of the same
+session that came before and are still sounding or waiting, because the session has moved on: a
+stop, a new question or an abort comes only once the question is answered. The announcement
+breaks off as with a stop word, then the new job follows. Ordinary answers of the same session
+play to the end, as does everything from other sessions; `notification` supersedes nothing,
+because it can carry the marker of a question that is still open. Measured in Stimmwerk from
+2026-12-08 to 2026-12-17: questions sounded for 29 seconds at the median, and 49 times the next
+job of a session came while its announcement was still sounding, with 6.9 seconds left at the
+median. Limits: like `--priority` only where the service plays itself, never over `--deliver`.
+An approval can end an older approval of the same session that is still open, such as with
+subagents that ask at the same time; the new announcement then also says that Claude is waiting
+for an approval. The marker before a question goes too if it had not finished sounding; it is in
+the history.
+
 **Mute switch for all sessions:** `/speak mute` in any session creates the file
 `~/.cache/voicemill/mute`, on this device, on every device from `SPEAK_DEVICES` and on the Mac
 from `SPEAK_REMOTE`. What is playing there right now aborts, and the service empties its queue.
@@ -491,7 +506,7 @@ the full path, the hook would not find `~/bin/player`.
 | `SPEAK_VOICE` | `colleague` | voice from `voices/`, matter-of-fact conversational tone; `coworker` sounds the same with a female voice |
 | `SPEAK_VOICES` | empty | voice per project, pairs `project=voice`, see below |
 | `SPEAK_ANNOUNCE` | empty | `0`: no "From <Project>." when the speaking session changes |
-| `SPEAK_TEMPO` | `1.1` | speaking tempo, 0.5 to 2.0; in the Mac app selectable in the menu "Tempo" |
+| `SPEAK_TEMPO` | `1.0` | speaking tempo, 0.5 to 2.0; only with 1.0 the service streams; in the Mac app selectable in the menu "Tempo" |
 | `SPEAK_LOUDER` | `8` | gain in dB, 0 to 15, with limiter |
 | `SPEAK_INTERRUPT` | empty | `1`: every new input aborts the running output, as up to Stimmwerk v0.6.1 |
 | `SPEAK_OFF` | empty | `1`: all hooks do nothing, for services without a user: no mode from the start, no sound, no stop word |
@@ -527,6 +542,19 @@ only with the answer. Without a job the service ends after the idle time as usua
 mode and on a muted device the hook prestarts nothing; `SPEAK_PRESTART=0` in the environment
 turns the prestart off entirely.
 
+**Streaming:** At the default tempo 1.0 the service computes every sentence in blocks of about
+0.32 s and plays the first one as soon as it is ready, instead of waiting for the whole first
+sentence. On a Mac mini M4 Pro the first sound came after 0.7 to 0.9 s this way instead of after
+about 2.4 s (measured in Stimmwerk on 2026-12-17, also over `--deliver` and on Linux with an
+NVIDIA card). At any other tempo the sentence stays in one piece: the tempo change via ffmpeg
+would leave a seam at every block boundary. Whoever sets `SPEAK_TEMPO` to another value, such as
+1.1, gives up streaming. The first job after loading the model, fixed announcements from the
+stock, everything when the service last computed hardly faster than the voice speaks (more than
+0.8 s of compute time per second of audio) and everything on Windows also play without
+streaming. The
+service attenuates the breath while streaming too; for that it holds back 0.6 s, so that a
+breath that reaches over a block boundary is detected as a whole.
+
 **Volume:** The German voices of Stimmwerk were at about −21 LUFS, music on streaming services
 is at about −14 LUFS. With 8 dB the German `marketing.wav` was at −14.0 LUFS (measured on
 2026-11-26). The English voices are not measured yet. If the voice still gets lost next to loud
@@ -542,7 +570,7 @@ needed.
 
 ```
 this device: stop hook ──ssh──► computer: speak.sh --deliver ──► speech service
-             player    ◄── sound sentence by sentence, 16-bit PCM, 24 kHz mono (48 KB/s)
+             player    ◄── sound sentence by sentence or in blocks, 16-bit PCM, 24 kHz mono (48 KB/s)
 ```
 
 **Requirements on the computer:** this repo with `./setup.sh`, login with an ssh key without a
@@ -601,7 +629,9 @@ for the session, it stops the playback that is playing here right now, what the 
 Mac plays itself, and, with device choice, the player on every device (below); for that it opens
 connections, in parallel and at most eight seconds each. Any other input never opens one.
 Errors of the playback are in `playback.log` in the same folder, every line with date and time,
-plus job, start and end of every playback. The Mac must be awake and reachable; if it is not,
+plus job, start and end of every playback. From 2 MB on the file becomes `playback.log.1`, the
+older ones move up, more than three are dropped; likewise `speech_service.log` when the service
+starts. The Mac must be awake and reachable; if it is not,
 it stays silent, and the session goes on.
 
 ### On Windows
@@ -1068,19 +1098,30 @@ and writes moments in milliseconds:
   more at the end. Text and values from `tool_input` do not go into it, only name and ID of the
   tool call.
 - **`speech_service.log`:** per job a line `Received:` and exactly one end line `Job:` with
-  `reason` (done, aborted, paused, silent, stopped, expired, error) and the moments from the
-  receipt: queue, microphone query, lock of the player, first chunk computed, start of the player
+  `reason` (done, aborted, paused, silent, stopped, superseded, expired, error) and the moments
+  from the receipt: queue, microphone query, lock of the player, first chunk computed, start of the player
   with its reason and buffer level, first audible sound at the DAC (`sound_ms`) and the silence
-  at the start of the sound. Jobs without an ID, such as from other devices, get both lines too;
-  so the evaluation shows behind whom a job waited.
+  at the start of the sound. Plus `first_streamed`, the compute time per second of audio by which
+  the service decides on streaming (`stream_factor`), the starts of the player (`starts`, more
+  than one means an underrun) and the time without sound after it (`gaps_ms`). Jobs without an
+  ID, such as from other devices, get both lines too; so the evaluation shows behind whom a job
+  waited.
 
 `tools/chain.py` joins both and prints median and p90 per link and event, plus the share of the
-links in the slowest 10 % and what does not go into the numbers:
+links in the slowest 10 %, the first chunk and the underruns split by streaming, and what does
+not go into the numbers. Over all receipts in the service, also the delivered ones of other
+devices, it shows the wait in the queue by cause (ordinary, priority, delivered; own or other
+session; the time until the end of the cause separately) and the rest of the own announcement
+that was still sounding when a job of the same session came in:
 
 ```bash
 .venv/bin/python tools/chain.py --since 2026-12-08     # table
 .venv/bin/python tools/chain.py --json                 # machine-readable
 ```
+
+It reads both logs together with the older generations (`.1` to `.3`). If `--since` reaches back
+further than the earliest line, it says so, because the numbers would otherwise be incomplete
+without showing it.
 
 Where the sound plays on another device, the measurement ends when the first chunk is sent; a
 service on another device writes its own log without the ID of this hook.
@@ -1089,6 +1130,7 @@ service on another device writes its own log without the ID of this hook.
 
 | Symptom | Cause | Remedy |
 |---|---|---|
+| Local answers stay silent, `check` reports "Audio output failing", the symbol of the app carries an exclamation mark | The service could not open a stream for several jobs in a row, not even after a restart of PortAudio: the output device is missing, or Core Audio hangs. Delivered jobs of other devices go on. On 2026-12-10 (on Stimmwerk) every local answer stayed silent for twelve hours this way (`PaErrorCode -9986`, before it `'!obj'`); back then the restart did not exist yet, which fixes a dead device ID | Check the output device; `./speak.sh --quit` or in the app with ⌥ "Quit service", the next job starts it again. If `check` reports that PortAudio hangs, only a restart of the service helps, if need be of coreaudiod |
 | Nothing to hear, although `speech_service.log` reports every job with `audio_s` above 0 and `"aborted": false` | The sound output of the Mac hangs below voicemill. On 2026-12-07 (on Stimmwerk) it was SoundSource: Music and the browser sounded, Python, `afplay` and Telegram stayed silent, also over the built-in speaker | Quit SoundSource and start it again; after that the running service sounded again without a restart of its own. Cross-check: `afplay /System/Library/Sounds/Ping.aiff` |
 | No notice when Claude asks or waits for an approval | Hooks PreToolUse and PermissionRequest missing and the approval came before about six seconds were over, or the session is not in conversation mode | `check`; the reason is in the lines `Announcement … without sound` and `Notice … without sound` on stderr of the hooks. In remote mode they need the same variables as the stop hook |
 | Question only as "Claude has a question for you." | PreToolUse hook missing, the announcement would be longer than 400 characters, or the text looked like credentials (then a line in `playback.log`) | `check`, `register --announce-waiting` |
@@ -1108,6 +1150,8 @@ service on another device writes its own log without the ID of this hook.
 | Device choice: sound on the wrong device or none | idle times other than expected, device does not answer, or all over `SPEAK_IDLE` | read the line `Device choice:` in `playback.log` |
 | `playback.log`: `Playback on … aborted after … (upper limit)`, `Player ssh ended with 255` or `speak.sh on … did not end … after the player, ended` | The device fell asleep during playback, or the connection broke. ssh gives up after about 15 s, otherwise the playback ends at the latest at the upper limit (two minutes plus a quarter second per character) | nothing to do, the next answer plays again; if it happens often, check the sleep settings of the device |
 | Device choice: device chosen, but nothing to hear | The player takes the default output of the device, such as a monitor instead of the built-in speakers | switch the output on the device (macOS: System Settings > Sound > Output) |
+| The first sound does not come earlier, although mlx-audio 0.6.4 or later is installed | Tempo not 1.0, first job after loading, or the service last computed too slowly | `SPEAK_TEMPO=1.0`; the line `Job:` in the log of the service shows `first_streamed` and `stream_factor` |
+| Streaming: short gaps in the middle of a sentence | The service computes hardly faster than the voice speaks | `chain.py`, lines `underrun` and gaps; if it stays that way, a tempo other than 1.0 turns streaming off |
 | Windows, computed itself: pauses between the sentences | The card computes slower than the sound plays (`check`, line `Tempo`, factor below 1.3) | accept it, lower `SPEAK_TEMPO` or remote mode |
 | Windows, computed itself: `Compute here: … off` and no sound | The service did not start or ended because of an error in the compute path | log `%USERPROFILE%\.local\state\voicemill\speech_service.log`; `./speak.sh --file 'Test.'` in Git Bash shows the error directly |
 | `/speak file`: no player in the answer | The embed is not alone on its line, or the interface plays no embeds | check the line; older T3 Code versions on the iPhone show "Image unavailable" |

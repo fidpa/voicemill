@@ -3,7 +3,8 @@
 // Four pipes stand for the voices. Drawn as a template image (black and transparency only),
 // so that macOS tints it itself in light and dark mode. 18 × 18 points, coordinates from top to
 // bottom. States without colour: outline (service off or error), filled (ready), dot at the top
-// left (loading or speaking), slash (muted).
+// left (loading or speaking), slash (muted), exclamation mark at the top right above the
+// shortest pipe (audio output failing).
 import AppKit
 
 enum Symbol {
@@ -16,7 +17,8 @@ enum Symbol {
     private static let footBottom: CGFloat = 16.5  // tip of the foot
     private static let mouth = (top: CGFloat(10.3), height: CGFloat(1.1))  // cut-out mouth
 
-    static func organPipes(_ phase: Phase = .ready, mute: Bool = false) -> NSImage {
+    static func organPipes(_ phase: Phase = .ready, mute: Bool = false,
+                           failing: Bool = false) -> NSImage {
         let filled = phase == .ready || phase == .speaking
         let dot = phase == .loading || phase == .speaking
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { frame in
@@ -65,10 +67,17 @@ enum Symbol {
                 slash.lineWidth = 1.4
                 slash.stroke()
             }
+            if failing {
+                // Above the right pipe (top edge 7.5) there is room; bar and dot like an
+                // exclamation mark
+                NSBezierPath(roundedRect: NSRect(x: 14.6, y: 0.3, width: 1.8, height: 3.7),
+                             xRadius: 0.9, yRadius: 0.9).fill()
+                NSBezierPath(ovalIn: NSRect(x: 14.7, y: 4.6, width: 1.6, height: 1.6)).fill()
+            }
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = Texts.symbolDescription
+        image.accessibilityDescription = failing ? Texts.symbolFailing : Texts.symbolDescription
         return image
     }
 

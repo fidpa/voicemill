@@ -67,6 +67,10 @@ if sys.platform.startswith("linux"):
     os.environ.setdefault("MLX_PTX_CACHE_DIR", str(PTX_DIR))
 # Decode in parts instead of in one piece, only on Linux (synthesize_chunk)
 IN_PARTS = sys.platform.startswith("linux")
+# Seconds of audio per block of synthesize_stream: 4 codec frames at 12.5 Hz. First block after
+# 0.37 s instead of a whole chunk after about 2 s (mlx-audio 0.6.12, M4 Pro, measured on
+# Stimmwerk 2026-12-17)
+STREAM_INTERVAL = 0.32
 # On Windows qwen_gguf.py (llama.cpp via Vulkan) computes instead of mlx-audio
 WINDOWS = sys.platform == "win32"
 MODEL = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit"
@@ -204,6 +208,38 @@ def synthesize_chunk(model, chunk: str, ref_audio, ref_text: str,
         return None
     # Clip before PCM_16: values over 1.0 would otherwise wrap around as a click
     return np.clip(np.concatenate(audio), -1.0, 1.0)
+
+
+def synthesize_stream(model, chunk: str, ref_audio, ref_text: str):
+    """One chunk in blocks of about STREAM_INTERVAL seconds of audio, each as soon as it is done.
+
+    For the speech service on the MLX path, only from mlx-audio 0.6.4 on: before that, mlx-audio
+    decodes the first block without the reference of the voice, and the first half second sounds
+    different (mlx-audio #1067). Every block is an array of its own, clipped to -1 to 1. The end
+    counts at the end of the generator, not at is_final_chunk, which is missing when the end
+    falls exactly on a block boundary (mlx-audio #1324). At the token limit there is only a
+    warning in the log, because the blocks are already on their way; the caller aborts a
+    derailed chunk before that. Whoever stops early closes the generator (close), then mlx-audio
+    cleans up as well."""
+    max_tokens = max(MIN_TOKENS, len(chunk) * TOKENS_PER_CHAR)
+    tokens = 0
+    generator = model.generate(text=chunk, lang_code="english", max_tokens=max_tokens,
+                               ref_audio=ref_audio, ref_text=ref_text, stream=True,
+                               streaming_interval=STREAM_INTERVAL)
+    try:
+        for result in generator:
+            tokens += result.token_count
+            block = np.clip(np.array(result.audio, dtype=np.float32), -1.0, 1.0)
+            if len(block):
+                yield block
+    finally:
+        generator.close()
+        if IN_PARTS:
+            import mlx.core as mx
+            mx.clear_cache()
+    if tokens >= max_tokens:
+        log.warning("Token limit reached (%d), chunk probably derailed: %.80s", max_tokens,
+                    chunk)
 
 
 def sound_key(ref_audio_path: Path, ref_text: str, keep_breath: bool) -> str:

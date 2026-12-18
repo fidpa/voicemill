@@ -80,11 +80,13 @@ Homebrew (`/usr/bin:/bin:/usr/sbin:/sbin`) and only the variables it needs.
 takes it from `effective` of `set --json`. If `env` or a prefix in `settings.json` overrides the
 choice, the check mark stays, and a message names the source.
 
-The menu "Tempo" offers nine values from 0.85 to 1.25 (`Identity.tempoValues`). "1.10 (default)"
+The menu "Tempo" offers nine values from 0.85 to 1.25 (`Identity.tempoValues`). "1.00 (default)"
 removes the line from the settings file. Another value stands as an entry of its own below, an
 invalid one without a check mark and with a pointer to "Check". The sample in the menu speaks
 with the voice and tempo that apply, and plays once after a tempo is chosen. The listening test
-of the setup speaks at 1.1.
+of the setup speaks at 1.0. Only with 1.00 does the service stream, then the first sound comes
+after about 0.8 s (measured in Stimmwerk) instead of after the whole first sentence
+(`integrations/claude-code/README.md`, "Streaming").
 
 Limits: what is changed in the terminal with `set` shows in the menu only after the app restarts.
 The app reads the settings file under its own `XDG_CONFIG_HOME`, and it does not see `SPEAK_TEMPO`
@@ -94,7 +96,9 @@ tempo of the device the session runs on applies, not that of the Mac with the ap
 **State at the symbol:** with every change the service writes `speech_service.state` next to its
 socket (docstring of `tools/speech_service.py`); the app watches this directory and
 `~/.cache/voicemill/mute` instead of asking in a loop. The four pipes stand as an outline for
-"off", filled for "ready", with a dot for "loading" or "speaking", with a slash for "muted".
+"off", filled for "ready", with a dot for "loading" or "speaking", with a slash for "muted",
+with an exclamation mark at the top right while the service reports its audio output as failing;
+the status line then names the time from which answers on this Mac stay silent.
 If the mute switch has a deadline (`/speak mute 30m`), the menu entry reads, say, "Mute until
 17:30". At the deadline nobody deletes the file; the app then reads it anew once, with a timer
 on the wall clock that survives sleep, and after waking up. An expired deadline counts as

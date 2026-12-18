@@ -78,6 +78,10 @@ together is in README.md next to this file; here only what is needed to read the
   gets too; after that Notification stays silent at permission_prompt (announced/,
   ANNOUNCE_WINDOW). With a fixed sentence the job goes with --priority to the own service
   (render), never over --deliver.
+- Stop, question, approval and abort pass --supersede with the start of the hook
+  (SUPERSEDE_EVENTS): the service then ends older questions and approvals of the same session
+  that are still sounding or waiting, because the session has moved on. Notification does
+  not, and never over --deliver.
 - abort (StopFailure, comes instead of Stop at an error of the API) speaks a fixed sentence
   per field error, at the subscription limit with the time from which it continues; the error
   text itself never. A limit or an account error sounds once for all sessions, another error
@@ -172,8 +176,8 @@ comes before the file (config_apply):
                      ("voicemill=lecturer notes=narrator"); project is the directory name as
                      in the announcement, without a pair SPEAK_VOICE applies (project_voice)
     SPEAK_ANNOUNCE   0: no "From <Project>." when the session changes (default: announcement on)
-    SPEAK_TEMPO      speaking tempo 0.5 to 2.0 (default: 1.1); the menu of the app offers a
-                     choice from it (Identity.tempoValues)
+    SPEAK_TEMPO      speaking tempo 0.5 to 2.0 (default: 1.0, only then the service streams);
+                     the menu of the app offers a choice from it (Identity.tempoValues)
     SPEAK_LOUDER     gain in dB, 0 to 15 (default: 8). The voices are at about
                      -21 LUFS; 8 dB with limiter bring them to about -14 LUFS, as loud as
                      music on streaming services, so that they stay audible next to it.
@@ -412,6 +416,11 @@ COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.DOTALL)
 # Time in every line: playback.log collects messages of several background processes
 LOG_FORMAT = "%(asctime)s claude_speak: %(message)s"
 LOG_TIME = "%Y-%m-%d %H:%M:%S"
+# playback.log grew without a limit by about 1.3 MB per week (measured on Stimmwerk). From
+# LOG_LIMIT bytes on it becomes .1 before writing, the older ones move up, more than LOG_KEEP
+# are dropped (log_rotate); the same values as for speech_service.log in the service
+LOG_LIMIT = 2 * 1024 * 1024
+LOG_KEEP = 3
 # "sprechen" is the marker of Stimmwerk, the German original. Whoever works on its code with
 # these hooks reads it there everywhere, and Claude then often adopts it (measured in the
 # opposite direction on 2026-11-29: 20 of 52).
@@ -425,7 +434,7 @@ FENCE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)", re.DOTALL)
 # This many spaces may stand before a marker at the start of a line; more is code in Markdown
 MARKER_INDENT = 3
 VOICE = "colleague"
-TEMPO = "1.1"
+TEMPO = "1.0"  # only at 1.0 the service streams (speech_service.py, BlockStream)
 # As in speech_service.py; a test keeps both equal. Outside it the service rejects every job
 TEMPO_RANGE = (0.5, 2.0)
 LOUDER = "8"
@@ -1175,12 +1184,50 @@ def paused(payload: dict) -> bool:
                for field in ("background_tasks", "session_crons"))
 
 
+def log_rotate(path: Path, limit: int = LOG_LIMIT, keep: int = LOG_KEEP) -> None:
+    """If path is larger than limit, it becomes path.1, path.1 becomes path.2 and so on; what
+    goes beyond keep is dropped. Under a lock on path.lock with a second check: two hooks at
+    once would otherwise shift twice, and a generation would be lost; whoever does not get the
+    lock leaves it to the other. A background process that still has the old file open goes on
+    writing to path.1; chain.py reads all of them. As log_rotate in speech_service.py."""
+    try:
+        if path.stat().st_size <= limit:
+            return
+        with open(path.with_name(path.name + ".lock"), "a") as lock_file:
+            try:
+                if WINDOWS:
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:  # another one is rotating right now
+                return
+            if path.stat().st_size <= limit:
+                return
+            for n in range(keep, 1, -1):
+                older = path.with_name(f"{path.name}.{n - 1}")
+                if older.exists():
+                    os.replace(older, path.with_name(f"{path.name}.{n}"))
+            os.replace(path, path.with_name(f"{path.name}.1"))
+    # Rotating is upkeep: if it fails (on Windows the file is open), the call goes on writing to
+    # the old one, and the next one tries again
+    except OSError:
+        pass
+
+
+def playback_log() -> Path:
+    """playback.log in the state directory, rotated first; creates the directory (OSError if
+    that is not possible)."""
+    dir = state_dir()
+    dir.mkdir(parents=True, exist_ok=True)
+    path = dir / "playback.log"
+    log_rotate(path)
+    return path
+
+
 def log_line(message: str) -> None:
     """One line in playback.log, also without a background process that writes there."""
-    dir = state_dir()
     try:
-        dir.mkdir(parents=True, exist_ok=True)
-        with open(dir / "playback.log", "a", encoding="utf-8") as file:
+        with open(playback_log(), "a", encoding="utf-8") as file:
             file.write(f"{time.strftime(LOG_TIME)} claude_speak: {message}\n")
     except OSError as e:
         log.error("playback.log not writable: %s", e)
@@ -1191,6 +1238,8 @@ def log_line(message: str) -> None:
 CHAIN_VARIABLE = "SPEAK_CHAIN"
 CHAIN_ID = re.compile(r"[0-9a-f]{8}")
 CHAIN_EVENTS = ("stop", "notification", "question", "approval", "abort")
+# Events whose job supersedes older questions and approvals of the same session (render)
+SUPERSEDE_EVENTS = ("stop", "question", "approval", "abort")
 
 
 class Stopwatch:
@@ -1603,21 +1652,22 @@ def _ident(source: str) -> str:
 
 
 def playback_start(args: list[str], text: str, source: str, entry_id: str = "",
-                   priority: bool = False, fixed: str = "") -> None:
+                   priority: bool = False, fixed: str = "", supersede: int = 0) -> None:
     """Hand the playback to a process of its own in a session of its own and return: a hook
     that ran until the end of the output would run into the time limit of Claude Code.
     entry_id names the entry in the history in which the process notes a silent answer.
-    play appends priority and fixed only where it calls the speak.sh of this device."""
-    dir = state_dir()
-    dir.mkdir(parents=True, exist_ok=True)
+    play appends priority, fixed and supersede only where it calls the speak.sh of this
+    device."""
+    log_path = playback_log()
     if _CLOCK is not None:
         _CLOCK.mark("before_popen")
-    with open(dir / "playback.log", "a", encoding="utf-8") as log_file:
+    with open(log_path, "a", encoding="utf-8") as log_file:
         child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "play"],
                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                  stderr=log_file, **_background())
     child.stdin.write(json.dumps({"args": args, "text": text, "source": source,
                                   "entry_id": entry_id, "priority": priority, "fixed": fixed,
+                                  "supersede": supersede,
                                   "chain": _CLOCK.chain if _CLOCK is not None else ""}).encode())
     child.stdin.close()
     if _CLOCK is not None:
@@ -1686,9 +1736,14 @@ def play(job: dict) -> int:
             # If this device computes and plays, the service plays itself as without device choice.
             # On Windows the service never plays itself; there it delivers to the player below
             priority = ["--priority"] if job.get("priority") is True else []
+            # Only here: over --deliver an older speak.sh would abort at the option, and audio
+            # that already lies in the buffer on another device the service would not stop
+            ms = job.get("supersede")
+            supersede = (["--supersede", str(ms)] if isinstance(ms, int)
+                         and not isinstance(ms, bool) and ms > 0 else [])
             if clock is not None:
                 clock.mark("call")
-            rc = invoke([*job["args"], *priority, *fixed, "-"], job["text"])
+            rc = invoke([*job["args"], *priority, *supersede, *fixed, "-"], job["text"])
             if clock is not None:
                 clock.mark("accepted")
             if rc == 0:
@@ -2074,10 +2129,8 @@ def replay() -> int:
         # The holder would not play anyway; this way the shortcut says so
         log.error("This device is muted, /speak unmute lifts it")
         return 1
-    dir = state_dir()
     try:
-        dir.mkdir(parents=True, exist_ok=True)
-        with open(sound, "rb") as payload, open(dir / "playback.log", "a") as log_file:
+        with open(sound, "rb") as payload, open(playback_log(), "a") as log_file:
             # An intermediate process waits for LOCK_PY: if its parent process ended, it would
             # take that for an ended ssh and give up
             subprocess.Popen([sys.executable, "-c",
@@ -3097,27 +3150,29 @@ def fixed_part(text: str) -> str:
 
 
 def speak_out(payload: dict, text: str, marker: str = "", priority: bool = False,
-              reply: str = "") -> None:
+              reply: str = "", supersede: int = 0) -> None:
     """Text with voice, session and announcement to the service. marker is the part of the text
     that comes from a speech marker; only it goes into the history, fixed sentences not, except
     the fallback sentence of the stop branch. reply is the whole answer there for replay
-    --full."""
+    --full. supersede (start of the hook in epoch ms) see render."""
     session = str(payload.get("session_id") or "")
     name = announcement(payload) if session and os.environ.get("SPEAK_ANNOUNCE") != "0" else ""
     voice = project_voice(payload)
     entry_id = history_note(payload, marker, voice, reply=reply) if marker else ""
-    render(text, voice, session, name, entry_id, priority, fixed_part(text))
+    render(text, voice, session, name, entry_id, priority, fixed_part(text), supersede)
 
 
 def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "",
-           priority: bool = False, fixed: str = "") -> int:
+           priority: bool = False, fixed: str = "", supersede: int = 0) -> int:
     """Text to the service, via device choice or remote mode in a background process, otherwise
     directly. entry_id names the entry in the history that a silent answer notes. priority
     applies only where this device lets its own service play: on the way over --deliver the
     locks at the player order the sequence, and an older speak.sh on the computer that computes
     would break off at the option. fixed (the fixed part for the stock) goes only to the
-    speak.sh of this device, for the same reason never over ssh. Exit code: 0 handed over or
-    silent, otherwise 1."""
+    speak.sh of this device, for the same reason never over ssh. supersede (start of the hook in
+    epoch ms, 0 without) lets the service end older questions and approvals of the same session
+    (speech_service.py --supersede); likewise only to the speak.sh of this device. Exit code: 0
+    handed over or silent, otherwise 1."""
     if WINDOWS:
         fixed = ""  # the service there only delivers, it has no stock
     speak = ["-v", voice,
@@ -3132,7 +3187,7 @@ def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "
         # On Windows also without remote mode: the service there only delivers, playback is in
         # the background process with ffplay as in remote mode
         try:
-            playback_start(speak, text, source, entry_id, priority, fixed)
+            playback_start(speak, text, source, entry_id, priority, fixed, supersede)
         except OSError as e:
             log.error("Playback cannot be started: %s", e)
             return 1
@@ -3144,6 +3199,7 @@ def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "
     if _CLOCK is not None:
         _CLOCK.mark("before_popen")
     rc = invoke([*speak, *(["--priority"] if priority else []),
+                 *(["--supersede", str(supersede)] if supersede > 0 and source else []),
                  *(["--fixed", fixed] if fixed else []), "-"], text)
     if _CLOCK is not None:
         _CLOCK.mark("handover")
@@ -4430,6 +4486,34 @@ def _service(rc: int, out: str, error: str) -> tuple[str, bool]:
     return text, False
 
 
+def _output_check(status) -> tuple[str, bool, bool] | None:
+    """Line Output in check from the status of the service here: (text, problem, notice), or
+    None if there is nothing to report or the service does not know the field (before this
+    version). A run without sound is a problem, a single job a notice."""
+    output = status.get("output") if isinstance(status, dict) else None
+    if not isinstance(output, dict):
+        return None
+    restart = "speak.sh --quit restarts the service"
+    if output.get("hung"):
+        return (f"PortAudio hung at its restart, the service plays nothing here any more; "
+                f"{restart}"), True, False
+    n = output.get("failures_in_row")
+    since = output.get("since_ms")
+    at = (f" since {time.strftime('%H:%M', time.localtime(since / 1000))}"
+          if isinstance(since, int) else "")
+    message = f" ({output['message']})" if output.get("message") else ""
+    if output.get("failing"):
+        return (f"Audio output failing{at}: {n} local jobs in a row without sound{message}; "
+                f"delivered jobs go on, {restart}"), True, False
+    if isinstance(n, int) and n > 0:
+        return f"last job without sound{at}{message}", False, True
+    restarts = output.get("restarts")
+    if isinstance(restarts, int) and restarts > 0:
+        return (f"Audio output ok, PortAudio restarts: {restarts} (see the log)",
+                False, False)
+    return None
+
+
 MICROPHONE_EXEMPT = (f"a program that holds it permanently is exempted by set "
                      f"{MICROPHONE_IGNORE}=… with its bundle ID")
 
@@ -4673,6 +4757,9 @@ def check(as_json: bool = False) -> int:
             status_here = json.loads(out)
         except ValueError:
             pass
+        output = _output_check(status_here)
+        if output is not None:
+            report("Output", *output)
         if WINDOWS:
             text, tempo_notice = _probe_windows()
             report("Tempo", text, notice=tempo_notice)
@@ -5849,7 +5936,11 @@ def main() -> int:
             # With an entry, so that just this answer can be read out in full
             marker = FALLBACK if for_history else ""
     if text:
-        speak_out(payload, text, marker, priority, reply=for_history)
+        # Stop, question, approval and abort come only once the session has moved on: its older
+        # question or approval is answered then, the service ends it (--supersede). Notification
+        # does not, it carries the marker of an open question
+        supersede = _STARTED[0] if args.event in SUPERSEDE_EVENTS else 0
+        speak_out(payload, text, marker, priority, reply=for_history, supersede=supersede)
         if _CLOCK is not None and "handover" in _CLOCK.marks:
             chain_report(_CLOCK, args.event, session, payload, transcript)
     return 0

@@ -4,8 +4,12 @@ chain.py - Evaluate the waiting times of the chain from the hook to the first so
 Reads the "Chain:" lines of the hook script from playback.log and the "Received:" and "Job:"
 lines of the service from speech_service.log, joins them by the ID (chain) and prints n, median
 and p90 in milliseconds per link and event. On top, the share of the links in the slowest 10 %
-and the cases that do not enter the figures (without partner, without end, negative gaps).
-Standard library only; the paths as in the hook script and in the service.
+and the cases that do not enter the figures (without partner, without end, negative gaps). Over
+all receipts in the service, also without a chain, the waiting time in the queue by cause and
+the rest of the own announcement at the receipt (causes). Standard library only; the paths as
+in the hook script and in the service, each with the older generations .1, .2, … (log_rotate).
+If --since reaches before the earliest line, it says so on stderr and in the JSON under
+logs_from.
 
 Usage:
     .venv/bin/python tools/chain.py [--since 2026-12-08] [--json]
@@ -53,6 +57,8 @@ LINKS = (
     ("own", "Own latency (total without waiting)"),
 )
 WAITING = ("queue", "playback_lock", "player_lock", "microphone")
+# Longer waiting in the queue causes() does not count: pause at the microphone or cold start
+WAIT_MAX = 600_000  # ms
 
 
 def hook_log() -> Path:
@@ -69,24 +75,46 @@ def service_log() -> Path:
             / "voicemill" / "speech_service.log")
 
 
+def log_generations(path: Path) -> list[Path]:
+    """path with the older generations (path.1, path.2, …, log_rotate in the service and in
+    the hook script), the oldest first. path itself always belongs to it, even if it is
+    missing: then lines reports the error."""
+    older = []
+    n = 1
+    while path.with_name(f"{path.name}.{n}").exists():
+        older.append(path.with_name(f"{path.name}.{n}"))
+        n += 1
+    return [*reversed(older), path]
+
+
 def lines(path: Path, kind: str) -> list[dict]:
-    """The JSON objects after "kind: "; lines without a line end (tqdm) and broken ones it
-    skips."""
+    """The JSON objects after "kind: " from path and its older generations; lines without a
+    line end (tqdm) and broken ones it skips. The order does not matter: joined by the ID,
+    filtered by the time in the line."""
     mark = f"{kind}: {{"
     decoder = json.JSONDecoder()
     found = []
-    with open(path, encoding="utf-8", errors="replace") as file:
-        for line in file:
-            position = line.find(mark)
-            if position < 0:
-                continue
-            try:
-                value, _ = decoder.raw_decode(line, position + len(kind) + 2)
-            except ValueError:
-                continue
-            if isinstance(value, dict):
-                found.append(value)
+    for part in log_generations(path):
+        with open(part, encoding="utf-8", errors="replace") as file:
+            for line in file:
+                position = line.find(mark)
+                if position < 0:
+                    continue
+                try:
+                    value, _ = decoder.raw_decode(line, position + len(kind) + 2)
+                except ValueError:
+                    continue
+                if isinstance(value, dict):
+                    found.append(value)
     return found
+
+
+def earliest_ms(hooks: list[dict], received: list[dict]) -> int | None:
+    """Earliest time (epoch ms) in the lines of both logs, for the notice that --since reaches
+    before their start; None without lines."""
+    values = [w for w in ([_number(z, "t0_ms") for z in hooks]
+                          + [_number(z, "received_ms") for z in received]) if w is not None]
+    return min(values) if values else None
 
 
 def _number(values: dict, name: str):
@@ -182,17 +210,29 @@ def evaluate(hooks: list[dict], received: list[dict], ends: list[dict],
         jobs[(line.get("received_ms"), line.get("nr"))] = {"receipt": line}
         if line.get("chain"):
             received_by_chain[line["chain"]] = line
+    parts = []  # (receipt, end line) per part, continuations too, for causes()
     for line in ends:
         key = (line.get("received_ms"), line.get("nr"))
         if key not in jobs or "reason" not in line:
             continue
         count("end", line["reason"])
+        parts.append((jobs[key]["receipt"], line))
         # For the first sound the first part counts, not the continuation
         if not line.get("continuation"):
             jobs[key]["end"] = line
+    gaps = []
     for job in jobs.values():
         if "end" not in job:
             count("service_without_end")
+            continue
+        # Underruns of the own player (starts above 1), split by streaming
+        end = job["end"]
+        starts = _number(end, "starts")
+        if starts is not None and end.get("reason") == "done":
+            path = "streamed" if end.get("first_streamed") else "whole"
+            count("underrun", f"{path}/{'yes' if starts > 1 else 'no'}")
+            if _number(end, "gaps_ms"):
+                gaps.append(end["gaps_ms"])
 
     # Who held the speaker when a job came in: for the queue per cause
     busy = []
@@ -253,6 +293,9 @@ def evaluate(hooks: list[dict], received: list[dict], ends: list[dict],
                       else "over 250")
             series.setdefault(("first_chunk", f"chars {bucket}"), []).append(
                 links["first_chunk"])
+            if "first_streamed" in end:
+                path = "streamed" if end["first_streamed"] else "whole"
+                series.setdefault(("first_chunk", path), []).append(links["first_chunk"])
         if end is not None and "start_threshold" in links:
             series.setdefault(("start_threshold", f"reason {end.get('start_reason')}"),
                               []).append(links["start_threshold"])
@@ -261,6 +304,8 @@ def evaluate(hooks: list[dict], received: list[dict], ends: list[dict],
                 links["transcript"])
         if links.get("total") is not None:
             totals.append(links)
+    if gaps:
+        series[("gaps", "per job with a gap")] = gaps
     without_hook = len(set(received_by_chain) - set(by_part["hook"]))
     if without_hook:
         counters["service_without_hook"] = without_hook
@@ -277,7 +322,61 @@ def evaluate(hooks: list[dict], received: list[dict], ends: list[dict],
                 tail[name] = round(100 * sum(shares) / len(slow), 1)
     return {"links": {f"{n}|{g}": figures(w) for (n, g), w in sorted(series.items())},
             "tail_percent": tail, "tail_n": max(1, round(len(totals) * TAIL))
-            if totals else 0, "counters": dict(sorted(counters.items()))}
+            if totals else 0, "counters": dict(sorted(counters.items())),
+            **causes(jobs, parts)}
+
+
+def _kind(receipt: dict) -> str:
+    return ("priority" if receipt.get("priority") else
+            "delivered" if receipt.get("delivered") else "normal")
+
+
+def causes(jobs: dict, parts: list) -> dict:
+    """Over all receipts in the service, also without a chain (delivered jobs of other
+    devices): waiting time in the queue per waiting job, cause and session (own or other),
+    split into the time until the end of the cause and after it (behind further waiting jobs).
+    The cause is the part that held the speaker at the receipt (fetched until end, a
+    continuation too). On top, the rest of the own announcement: if a job came in while an
+    announcement with priority of the same source still sounded or waited, how long it still
+    lasted after that; superseding (speech_service.py --supersede) is meant to bring it towards
+    0."""
+    busy = []
+    for receipt, line in parts:
+        if None not in (_number(line, "fetched_ms"), _number(line, "end_ms")):
+            base = receipt["received_ms"]
+            busy.append((base + line["fetched_ms"], base + line["end_ms"], receipt))
+    groups: dict = {}
+    rests = []
+    for job in jobs.values():
+        receipt, end = job["receipt"], job.get("end") or {}
+        moment = receipt.get("received_ms") or 0
+        before = next(((until, other) for start, until, other in busy
+                       if start <= moment < until and other is not receipt), None)
+        if before is None:
+            continue
+        until, other = before
+        own = (other.get("source_k") == receipt.get("source_k")
+               and receipt.get("source_k") not in (None, "none"))
+        if own and other.get("priority"):
+            rests.append(until - moment)
+        waited = _number(end, "fetched_ms")
+        if waited is None or waited > WAIT_MAX:
+            continue
+        key = (f"{_kind(receipt)} behind {_kind(other)}, "
+               f"{'own' if own else 'other'} session")
+        g = groups.setdefault(key, [0, 0, 0])
+        g[0] += 1
+        g[1] += waited
+        g[2] += min(waited, until - moment)
+    total = sum(g[1] for g in groups.values()) or 1
+    table = {k: {"n": n, "total_s": round(s / 1000), "until_end_s": round(b / 1000),
+                 "share_percent": round(100 * s / total, 1)}
+             for k, (n, s, b) in sorted(groups.items(), key=lambda x: -x[1][1])}
+    rest = {"n": len(rests)}
+    if rests:
+        rest.update({"total_s": round(sum(rests) / 1000), "median_ms": round(
+            statistics.median(rests))})
+    return {"causes": table, "rest_of_own_announcement": rest}
 
 
 def _cell(values: dict | None) -> str:
@@ -299,7 +398,7 @@ def show(result: dict) -> None:
     extra = sorted(k for k in links if k.split("|")[1] not in groups)
     if extra:
         print("\nSplit")
-        title = dict(LINKS)
+        title = {**dict(LINKS), "gaps": "Gaps after an underrun (total per job)"}
         for key in extra:
             name, group = key.split("|")
             print(f"  {title.get(name, name)}, {group}: {_cell(links[key])}")
@@ -308,6 +407,17 @@ def show(result: dict) -> None:
         title = dict(LINKS)
         for name, share in sorted(result["tail_percent"].items(), key=lambda x: -x[1]):
             print(f"  {title[name]}: {share} %")
+    if result.get("causes"):
+        print("\nWaiting time in the queue by cause (all receipts in the service)")
+        print(f"  {'Waiting job behind cause':<46}{'Cases':>7}{'Total s':>9}"
+              f"{'to end s':>12}{'Share':>9}")
+        for name, w in result["causes"].items():
+            print(f"  {name:<46}{w['n']:>7}{w['total_s']:>9}{w['until_end_s']:>12}"
+                  f"{w['share_percent']:>8} %")
+    rest = result.get("rest_of_own_announcement") or {}
+    if rest.get("n"):
+        print(f"\nRest of the own announcement at the receipt: {rest['n']} cases, total "
+              f"{rest['total_s']} s, median {rest['median_ms']} ms")
     print("\nCounted, not in the figures")
     for name, count in result["counters"].items():
         print(f"  {name}: {count}")
@@ -345,6 +455,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Log not readable: {e}", file=sys.stderr)
         return 1
     result = evaluate(hooks, received, ends, args.since)
+    # Older lines go away with the generations (log_rotate); if --since reaches before that,
+    # the figures are incomplete without showing it
+    early = earliest_ms(hooks, received)
+    if args.since and early is not None and early - args.since > 24 * 3600 * 1000:
+        start = time.strftime("%m/%d/%Y", time.localtime(early / 1000))
+        result["logs_from"] = start
+        print(f"Notice: The logs only reach back to {start}, --since before that does not "
+              "count", file=sys.stderr)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:

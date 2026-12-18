@@ -9,7 +9,7 @@ an abort).
 Usage:
     .venv/bin/python tools/speech_service.py [-v VOICE] [-t TEMPO] [--louder DB] [--keep-breath]
         [--wait | --deliver | --file] [--source ID [--announce TEXT]] [--priority]
-        [--fixed PART] [TEXT | -]
+        [--supersede MS] [--fixed PART] [TEXT | -]
     .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]] | --status
     .venv/bin/python tools/speech_service.py --quit | --prestart
     .venv/bin/python tools/speech_service.py --projects | --project-mute NAME DEADLINE
@@ -36,8 +36,15 @@ Design:
       faster than it speaks (M4 Pro 0.43 of the playing time, measured on Stimmwerk),
       therefore the whole answer often lies in the buffer already; it checks before every
       sentence and while draining (_drain). Accesses audio_buffer, buffer_lock and
-      drain_event of the AudioPlayer of mlx-audio 0.6.1; if they are missing, it pauses only
-      before the next sentence.
+      drain_event of the AudioPlayer of mlx-audio (checked with 0.6.1 and 0.6.12); if they are
+      missing, it pauses only before the next sentence.
+    - --supersede MS (stop, question, approval and abort of the hook script, MS is the start of
+      the hook in epoch ms) ends the priority jobs of the same source that are older: they are
+      done, because the session has moved on. Hit are queued ones, the fetched one and the one
+      the service is playing itself right now (_supersede); an older priority job that arrives
+      later ends when it is taken (_take). Ordinary answers and delivered jobs stay. Measured
+      2026-12-08 to 2026-12-17 on Stimmwerk: questions sound for 29 s in the median, and in 49
+      cases the next job of the same session came while its announcement was still sounding.
     - --fixed names a fixed part of the text, such as "Claude is waiting for your approval for
       a command:". The service computes it once, checks the recording and stores it in the
       stock under STOCK_DIR; after that it plays it without computing (stock.py,
@@ -46,6 +53,12 @@ Design:
       previous one is already playing. Short sentences are merged with the next one,
       otherwise the output sounds choppy. Synthesis, check per chunk and voice clone
       come from qwen.py, so that there is only one Qwen path.
+    - Streaming (BlockStream, from mlx-audio 0.6.4 on, not on Windows, only at tempo 1): Every
+      sentence comes in blocks of 0.32 s, the first sound after about 0.9 s instead of after
+      the whole first sentence. Breath and limiter compute over a window, the service starts
+      the player itself, also after an underrun. Without streaming it stays for the first job
+      after loading, for fixed sentences and when the service computed too slowly last
+      (STREAM_MAX).
     - Tempo as in narrate.sh via ffmpeg atempo (pitch stays the same); without ffmpeg
       wsola computes it in numpy. Breath attenuated as there via breath.py; --keep-breath leaves
       it unchanged. The service loads the weights of the detection at start after the model
@@ -59,7 +72,9 @@ Design:
       update replaced the bundle, the service ends as soon as it had nothing to do for
       CORE_REST seconds; the next job starts the new state.
     - Playback via the AudioPlayer of mlx-audio (sounddevice, buffered), on the device from
-      SPEAK_OUTPUT (choose_output), else the default device. With --deliver the service plays
+      SPEAK_OUTPUT (choose_output), else the default device. If the stream does not open, the
+      service restarts PortAudio once per job and tries again; a run of such jobs it reports
+      as failing (OUTPUT_RESTART). With --deliver the service plays
       nothing but writes the audio sentence by sentence as 16-bit PCM (24 kHz, mono) to
       stdout. Called over ssh, a Mac or a Linux computer with an NVIDIA card computes this way
       for another device that plays the audio itself; queue and stop per source still
@@ -85,8 +100,8 @@ Design:
       Timing points of the chain from the hook to the first sound: the hook script gives each
       job an ID (environment CHAIN_VARIABLE, "<8 hex> <epoch ms>"), the call passes it on as
       the field chain. The service writes one line "Received: {...}" per job and exactly one
-      end line "Job: {...}" with reason (done, aborted, paused, silent, stopped, expired,
-      error) and points in time in ms from receipt, up to the first audible sound at the DAC
+      end line "Job: {...}" with reason (done, aborted, paused, silent, stopped, superseded,
+      expired, error) and points in time in ms from receipt, up to the first audible sound at the DAC
       (field sound_ms); also without an ID. Evaluated by chain.py.
       The volume of this device (file VOLUME next to it, 0 to 100 percent) it applies when
       playing (with_volume) and reads again while it plays; audio for --deliver, --file and
@@ -117,7 +132,7 @@ Design:
 Protocol: one JSON line per connection, one JSON line as the reply.
     {"cmd": "speak", "text": "...", "voice": "narrator", "tempo": 1.2, "louder": 0,
      "source": "", "announce": "", "keep_breath": false, "wait": false, "priority": false,
-     "project": "", "fixed": "", "chain": "", "chain_send_ms": 0,
+     "project": "", "fixed": "", "supersede": 0, "chain": "", "chain_send_ms": 0,
      "chain_service_started": false}
     {"cmd": "stop", "source": "", "else_current": false} | {"cmd": "status"} | {"cmd": "quit"}
     chain and the two fields after it only serve the log; a chain that does not follow the
@@ -129,15 +144,24 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     the first query), busy (programs, only in the pause) and since_s (duration of the pause or
     null), plus project: the project of the job that is speaking, as the announcement names it
     (else "").
+    output names the own audio output: failing (from OUTPUT_FAILING_AFTER local jobs in a row
+    without a stream on), failures_in_row, since_ms (epoch ms of the first of them or null),
+    message (the last one), restarts (successful restarts of PortAudio since the start) and
+    hung (PortAudio hung at the restart, the service opens no stream any more).
     last_job (like the result with wait) names under breaths the attenuated breaths; null
     means nothing was attenuated (keep_breath, attenuation off or failed).
     If a job was paused for a priority job, its first part carries "paused": true, the
     continuation "continuation": true and "parts"; the result with wait comes only after the
     continuation and names its values. The service ignores "priority" with "deliver".
+    "supersede" is a whole number (epoch ms, 0 off) and only acts with "source": priority jobs
+    of the same source that are older end with reason superseded. Older means: earlier by
+    supersede, else by the clock time from chain, else by the receipt; a value after the
+    receipt counts as the receipt.
     On Windows every request also carries "token" from the address file.
     Next to the socket, as long as the service runs, lies speech_service.state with one JSON
     line {"state": "loading" | "ready" | "speaking" | "error", "pid": ..., "version": ...,
     "core": ...}, in the pause while the microphone is busy also "microphone_busy": [programs],
+    with a failing audio output "output_failing": {"since_ms": ..., "failures_in_row": ...},
     replaced with every change and deleted at the end. The Mac app watches it;
     after a crash it stays behind, and the pid then points to no process.
     A stop with source aborts only the jobs with the same source, without source all.
@@ -158,8 +182,10 @@ Protocol: one JSON line per connection, one JSON line as the reply.
 """
 
 import argparse
+import collections
 import hashlib
 import hmac
+import importlib.metadata
 import importlib.util
 import io
 import itertools
@@ -203,9 +229,26 @@ else:
                    or Path.home() / ".local" / "state") / "voicemill"
 DEFAULT_SOCKET = CACHE_DIR / "speech_service.sock"
 DEFAULT_LOG = LOG_DIR / "speech_service.log"
+# Logs without a limit grew by about 3.5 MB per week (on Stimmwerk). From LOG_LIMIT bytes on the
+# file becomes .1 before the start of the service, the older ones move up, more than LOG_KEEP
+# drop away (log_rotate; playback.log likewise in the hook script)
+LOG_LIMIT = 2 * 1024 * 1024
+LOG_KEEP = 3
 # Output device for the own playback (name or number as in sounddevice). On Linux PortAudio
 # knows only ALSA and likes to take an HDMI device; from the environment or the settings file
 OUTPUT_NAME = "SPEAK_OUTPUT"
+# Audio output (error on Stimmwerk on 2026-12-10): PortAudio reads the device list only when
+# sounddevice is imported. If a device gets a new ID after that (USB device off and on again),
+# every open reports "!obj" and PaErrorCode -9986 until the process ends; on 2026-12-10 every
+# local answer stayed silent for twelve hours that way. If opening fails, the service therefore
+# restarts PortAudio once per job and tries again (Service._portaudio_restart, OUTPUT_RESTART
+# False turns that off). If OUTPUT_FAILING_AFTER local jobs in a row fail even so, the output
+# counts as failing: status, state file and check report it until a stream opens again. If
+# the restart hangs longer than PORTAUDIO_DEADLINE (Core Audio hung on 2026-12-03), the service
+# does not touch PortAudio again until its end
+OUTPUT_RESTART = True
+OUTPUT_FAILING_AFTER = 2
+PORTAUDIO_DEADLINE = 5.0
 DEFAULT_TEMPO = 1.20  # as in narrate.sh: about 150 words per minute
 IDLE = 20 * 60  # seconds without a job, after which the service ends itself
 # Different idle time (idle_default): from the environment or from the settings file of the
@@ -246,10 +289,32 @@ STOCK_SWITCH = LAST_PCM.with_name(stock.STOCK_OFF)
 # it it merges (chunks)
 SHORT_ALONE = 20
 # Switch of the ducking (duck in the hook script). The watch ducks at the third hit in the beat
-# of 0.2 s (duck.py HITS, ROUND); a sound from the stock otherwise plays before that.
-# Computed sounds have this lead-in by themselves
+# of 0.2 s (duck.py HITS, ROUND); a sound from the stock otherwise plays before that, likewise
+# a streamed part (BlockStream). A sound computed in one piece has this lead-in by itself
 DUCK = "duck"
 DUCK_LEAD_IN = 0.6  # seconds of silence before a sound from the stock at the start of a job
+# Streaming (BlockStream, qwen.synthesize_stream): a chunk in blocks, the first sound comes after
+# about 0.8 s instead of after the whole chunk. Only from this version of mlx-audio on, before
+# it the first block sounds different (mlx-audio #1067)
+STREAM_FROM = (0, 6, 4)
+# Seconds at the end that go out only with the next block, and seconds of audio already put
+# out that breath and limiter look at as well. Against processing in one piece, with real
+# weights on twelve sounds (2026-12-17, on Stimmwerk): with 0.3 and 1 s up to 17 dB off in 6
+# sounds, with 0.6 and 3 s 10 to 40 ms at an edge of a breath in 5 sounds, judged inaudible by
+# the operator. Block by block it never gets exact: even with the whole chunk before it,
+# Respiro-en sets the edges differently as long as the end is missing
+STREAM_HOLD = 0.6
+STREAM_WINDOW = 3.0
+# Seconds of audio that are together before the first part of a job and lie in the buffer
+# before every start of the player. The player itself starts only from 1.5 s times the arrival
+# rate, about 3.6 s when streaming; after an underrun that would be a gap of over a second
+STREAM_LEAD_IN = 0.5
+# At most this many seconds of compute time per second of audio (median of the last
+# STREAM_JOBS finished jobs), else without streaming: if the service computes hardly faster than
+# the voice speaks, the audio breaks off between the blocks. On an M4 Pro (measured on
+# Stimmwerk) median 0.42, p90 0.73
+STREAM_MAX = 0.8
+STREAM_JOBS = 10
 # History (note_foreign_job): written with history_note from the hook script, so that format
 # and place stand only there. In the bundle it lies at the same place (app/build.sh)
 HISTORY_SCRIPT = SCRIPT.parents[1] / "integrations" / "claude-code" / "claude_speak.py"
@@ -394,15 +459,60 @@ def with_volume(base):
             self.start_info = None
             self.first_block = None
             self.starts = 0
+            # Gaps: point in time at which the buffer ran empty (callback), and the sum of the
+            # time until the next start, in seconds
+            self.empty_since = None
+            self.gaps = 0.0
+            # Audio output, set by the service: restart(error) restarts PortAudio and returns
+            # True if a second attempt is worth it; opened() reports an open stream.
+            # restart_tried applies per job (reset with the timing points), open_error is the
+            # exception with which opening failed last; by it the service recognizes a job
+            # without a stream. blocked: PortAudio hung at the restart, every further call
+            # could hang the same way
+            self.restart = None
+            self.opened = None
+            self.restart_tried = False
+            self.open_error = None
+            self.blocked = False
+
+        def _open(self):
+            """Open the stream of the AudioPlayer; if that fails, restart PortAudio once per job
+            and try again. The exception reaches the caller unchanged and stands in
+            open_error."""
+            if self.blocked:
+                self.open_error = OSError("PortAudio hung at the restart, the service opens "
+                                          "no stream any more; speak.sh --quit")
+                raise self.open_error
+            try:
+                super().start_stream()
+            # Every error when opening: PortAudioError, ValueError for an unknown device
+            except Exception as e:
+                self.open_error = e
+                if self.restart_tried or self.restart is None:
+                    raise
+                self.restart_tried = True
+                if not self.restart(e):
+                    raise
+                try:
+                    super().start_stream()
+                except Exception as e2:  # as above, after the restart
+                    self.open_error = e2
+                    raise
+            self.open_error = None
+            if self.opened is not None:
+                self.opened()
 
         def start_stream(self):
             # The measurement in try blocks of its own before and after the start: it may never
             # prevent it. The start itself stands outside, an error there (no output device)
-            # shall let the job fail as before
+            # shall let the job fail, after a restart of PortAudio (_open)
             reason, self.start_reason = self.start_reason, None
             first = False
             try:
                 self.starts += 1
+                if self.starts > 1 and self.empty_since is not None:
+                    self.gaps += time.monotonic() - self.empty_since
+                self.empty_since = None
                 if self.start_info is None:
                     first = True
                     rate = self.sample_rate
@@ -414,7 +524,7 @@ def with_volume(base):
                         "factor": round(self.factor * self.fade, 3)}
             except Exception:  # every error of the measurement, the start comes first
                 pass
-            super().start_stream()
+            self._open()
             if first:
                 try:
                     stream = self.stream
@@ -440,6 +550,10 @@ def with_volume(base):
             try:
                 super().callback(outdata, frames, time_info, status)
             finally:
+                # The AudioPlayer has just raised CallbackStop: buffer empty. As above never an
+                # exception, therefore getattr
+                if not getattr(self, "playing", True) and self.empty_since is None:
+                    self.empty_since = time.monotonic()
                 target = self.factor * self.fade
                 if target != self._applied:
                     outdata *= np.linspace(self._applied, target, len(outdata),
@@ -650,9 +764,14 @@ def idle_default() -> float:
 def choose_output() -> None:
     """Sets the output device of sounddevice to OUTPUT_NAME (environment, else settings
     file), a number as a number, else as a name. Without a value the default device stays.
-    An unknown device is reported only by the playback; that goes to the log then."""
+    An unknown device is reported only by the playback; that goes to the log then. After a
+    restart of PortAudio it reads the setting again; if it no longer names a device, the default
+    device applies again."""
     value = os.environ.get(OUTPUT_NAME) or _from_config(OUTPUT_NAME) or None
     if value is None:
+        sd = sys.modules.get("sounddevice")
+        if sd is not None:
+            sd.default.device = (None, None)
         return
     import sounddevice as sd
     sd.default.device = (None, int(value) if value.isdigit() else value)
@@ -840,9 +959,119 @@ def postprocess(audio: np.ndarray, tempo: float, db: float,
 _tempo_reported = False  # postprocess: if ffmpeg is missing, that goes into the log only once
 
 
+def stream_possible() -> bool:
+    """Whether this service can stream: MLX path (not Windows) and mlx-audio from STREAM_FROM on.
+    The installed version, read once after loading the model; after a change of the .venv
+    the service starts anew."""
+    if WINDOWS:
+        return False
+    try:
+        version = importlib.metadata.version("mlx-audio")
+        parts = tuple(int(p) for p in re.findall(r"\d+", version)[:3])
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return parts >= STREAM_FROM
+
+
+class BlockStream:
+    """Audio of a chunk that comes into being in blocks (qwen.synthesize_stream), with the same
+    postprocessing as postprocess at tempo 1: attenuate breath, amplify, shorten the silence at
+    the front in the first chunk of a job.
+
+    Breath and limiter need context. Detection therefore runs over a window of raw audio: up
+    to STREAM_WINDOW of audio already put out, the new part and the STREAM_HOLD at the end that
+    go out only with the next block. Never over audio already attenuated, else a breath would be
+    attenuated twice. If the gain of the breath at the border to what is already out differs (a
+    breath that only the new block shows), a ramp of breath.FADE evens it out, else the jump
+    clicks. Counted are the breaths that begin in the part put out.
+
+    gains is breath.gains or None (with breath); if it fails, the error stands in error, and
+    the rest of the chunk stays with breath. With trim the first part goes out only when
+    STREAM_LEAD_IN is together after the first sound; it is shortened like a recording in the
+    stock (stock.trim). Every part is an array of its own, not a view: the service recognizes
+    parts in the buffer of the player by their identity."""
+
+    def __init__(self, gains, db: float, trim: bool):
+        self.gains = gains
+        self.db = db
+        self.trim = trim
+        self.raw = np.zeros(0, np.float32)
+        self.out = 0  # samples of raw audio that are already put out
+        self.g_last = 1.0  # gain of the breath at the last sample put out
+        self.breaths = 0
+        self._breaths: list[tuple[int, int]] = []  # counted breaths in samples of the chunk
+        self.breath_s = 0.0
+        self.error: Exception | None = None
+
+    def add(self, block: np.ndarray) -> np.ndarray | None:
+        """Append a block; the part that can go out now, or None."""
+        self.raw = np.concatenate([self.raw, np.asarray(block, np.float32)])
+        return self._part(len(self.raw) - int(STREAM_HOLD * qwen.SAMPLE_RATE), False)
+
+    def end(self) -> np.ndarray | None:
+        """The rest after the last block, or None."""
+        return self._part(len(self.raw), True)
+
+    def _part(self, upto: int, end: bool) -> np.ndarray | None:
+        if upto <= self.out:
+            return None
+        sr = qwen.SAMPLE_RATE
+        start = max(0, self.out - int(STREAM_WINDOW * sr))
+        window = self.raw[start:].copy()
+        a, b = self.out - start, upto - start
+        g_last, breaths = self.g_last, None
+        if self.gains is not None:
+            t = time.monotonic()
+            try:
+                gain, segs = self.gains(window, sr)
+            # Broad as in the service at attenuate: every error of the detection shall only cost
+            # the attenuation, not the chunk
+            except Exception as e:
+                self.error, self.gains = e, None
+            else:
+                gain = np.asarray(gain, np.float32).copy()
+                n = min(int(_breath_fade() * sr), b - a)
+                # Compare the same sample: the last one put out, as it sounded and as this pass
+                # would see it. A jump between two samples, in contrast, is wanted
+                offset = self.g_last - gain[a - 1] if a > 0 else 0.0
+                if n > 0 and offset:
+                    gain[a:a + n] += offset * np.linspace(1.0, 0.0, n, dtype=np.float32)
+                window *= gain
+                g_last = float(gain[b - 1])
+                # Breaths that begin before upto, in samples of the whole chunk; what overlaps
+                # with one already counted is the same one from an earlier window
+                breaths = [(start + int(s * sr), start + int(e * sr)) for s, e in segs
+                           if int(s * sr) < b]
+            self.breath_s += time.monotonic() - t
+        part = amplify(window, self.db)[a:b]
+        if self.trim:
+            loud = np.flatnonzero(np.abs(part) > SOUND_THRESHOLD)
+            if not end and (not len(loud) or len(part) - loud[0] < STREAM_LEAD_IN * sr):
+                # Wait for more; out stays, the next pass computes this piece anew
+                return None
+            part = stock.trim(part)
+            self.trim = False
+        self.out, self.g_last = upto, g_last
+        for s, e in breaths or ():
+            same = next((i for i, (s2, e2) in enumerate(self._breaths) if s < e2 and s2 < e), None)
+            if same is None:
+                self._breaths.append((s, e))
+            else:
+                s2, e2 = self._breaths[same]
+                self._breaths[same] = (min(s, s2), max(e, e2))
+        self.breaths = len(self._breaths)
+        return np.array(part, np.float32)
+
+
+def _breath_fade() -> float:
+    """breath.FADE, without loading breath.py if it is not loaded already (tests, Windows)."""
+    return getattr(sys.modules.get("breath"), "FADE", 0.03)
+
+
 # --- Service ---------------------------------------------------------------------------
 
-_TYPE_NAME = {str: "a string", float: "a number", bool: "true or false"}
+_TYPE_NAME = {str: "a string", float: "a number", bool: "true or false",
+              int: "an integer"}
 
 
 def _field(request: dict, name: str, expected_type: type, default):
@@ -858,6 +1087,9 @@ def _field(request: dict, name: str, expected_type: type, default):
                 return float(value)
             except OverflowError:
                 raise ValueError(f"{name} is too large") from None
+    elif expected_type is int:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
     elif isinstance(value, expected_type):
         return value
     raise TypeError(f"{name} must be {_TYPE_NAME[expected_type]}")
@@ -948,9 +1180,21 @@ class Job:
     times: dict = field(default_factory=dict)
     measurement: dict = field(default_factory=dict)
     end_reported: bool = False
+    # Field supersede of the request (start of the hook in epoch ms, 0 without): such a job
+    # ends the older priority jobs of its source (Service._supersede); superseded has one that
+    # this hit, and its end line then carries the reason superseded
+    supersede_ms: int = 0
+    superseded: bool = False
 
     def over(self, round: int) -> bool:
         return self.round != round or self.abort.is_set()
+
+    @property
+    def created_ms(self) -> int:
+        """When the job came into being, for "older" when superseding: the start of the hook,
+        else the clock time of the call from chain, else the receipt; never after the receipt.
+        A continuation inherits the values of its original."""
+        return min(self.supersede_ms or self.chain_call_ms or self.received_ms, self.received_ms)
 
 
 class JobQueue(queue.Queue):
@@ -979,6 +1223,29 @@ class JobQueue(queue.Queue):
         self.queue.extend(ordered)
 
 
+@dataclass
+class Streamed:
+    """Result of Service._stream for one chunk. end: empty (no block, the caller computes the
+    chunk in one piece), over (aborted), pause (microphone busy, continuation lined up), else
+    done or skipped. first_audio: seconds until the first part of this chunk that the player or
+    caller got."""
+    end: str = ""
+    compute: float = 0.0
+    breath: float = 0.0
+    breaths: int = 0
+    breath_error: bool = False
+    audio_s: float = 0.0
+    computed_s: float = 0.0
+    skipped: int = 0
+    first_audio: float | None = None
+
+
+def _parts(entry: list) -> list:
+    """The audio objects of an entry in enqueued as they lie in the buffer of the player: for a
+    streamed chunk its parts (sixth field), else the audio itself."""
+    return entry[5] if len(entry) > 5 else [entry[0]]
+
+
 class Service:
     def __init__(self, path: Path, idle: float):
         self.path = path
@@ -1000,6 +1267,12 @@ class Service:
         self.in_progress: Job | None = None
         self.last_source = ""  # source of the job spoken audibly last
         self._stopped: dict[str, float] = {}  # source -> time of its last stop
+        # Source -> created_ms of the youngest job with supersede: a priority job of this
+        # source that is older ends when it is taken (_take). That also catches one that
+        # _supersede did not see (between get and in_progress) or that arrived only after it,
+        # because two jobs of the same source overtook each other. Not via _stopped, that would
+        # hit the superseding job too
+        self._superseded: dict[str, int] = {}
         # Stop comes from a connection thread, playback runs in the speaker thread;
         # without a lock both close the same stream (AttributeError in stop_stream).
         # Every access that starts or closes the stream therefore runs under it.
@@ -1012,6 +1285,14 @@ class Service:
         # State of the breath detection for the key in the stock, set with attenuate
         self.breath_ident = ""
         self.model = None  # set by the speaker thread after loading
+        # Streaming (BlockStream): determined after loading (stream_possible), else off, also in
+        # tests that create the service without a model. breath_gains is breath.gains, set with
+        # attenuate. after_load: the first job after loading does not stream, there the compute
+        # time per second of audio lay above STREAM_MAX in 14 % of the cases
+        self.stream_on = False
+        self.breath_gains = None
+        self.after_load = False
+        self._stream_factors: collections.deque = collections.deque(maxlen=STREAM_JOBS)
         # Windows: every request must carry it (address file); otherwise unused
         self.token = secrets.token_hex(16)
         self.device_lock = DeviceLock()
@@ -1034,6 +1315,14 @@ class Service:
         self._woken = threading.Event()  # wakes the speaker at the end of the pause
         self._query_request = threading.Event()  # the speaker asks the watch for a round
         self._query_done = threading.Event()
+        # Audio output (OUTPUT_FAILING_AFTER): local jobs in a row that could not open a
+        # stream, since when (epoch ms) and with which message; successful restarts of
+        # PortAudio; if one hung, PortAudio stays untouched until the end of the service
+        self.output_failures = 0
+        self.output_since_ms: int | None = None
+        self.output_message = ""
+        self.portaudio_restarts = 0
+        self.portaudio_hung = False
 
     # Network
     def run(self) -> int:
@@ -1142,6 +1431,9 @@ class Service:
                        "core": str(SCRIPT)}
             if self.pause:
                 content["microphone_busy"] = list(self.microphone_busy)
+            if self._output_failing():
+                content["output_failing"] = {"since_ms": self.output_since_ms,
+                                             "failures_in_row": self.output_failures}
             target = self.state_file()
             new = target.with_name(f".{target.name}.{os.getpid()}")
             try:
@@ -1201,7 +1493,8 @@ class Service:
                     "load_time_s": round(self.load_time, 1), "speaking": self.speaking,
                     "queue": self.jobs.qsize(), "last_job": self.last,
                     "version": self.version, "core": str(SCRIPT), "breath": self.breath,
-                    "microphone": self._microphone_status(), "project": self._speaking_project()}
+                    "microphone": self._microphone_status(), "project": self._speaking_project(),
+                    "output": self._output_status()}
         if cmd == "stop":
             try:
                 source = _field(request, "source", str, "")
@@ -1233,8 +1526,11 @@ class Service:
             project = _field(request, "project", str, "").strip()
             # Empty or not in the text: the job runs as without, it is not rejected
             fixed = _field(request, "fixed", str, "").strip()
+            supersede = _field(request, "supersede", int, 0)
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": str(e)}
+        if supersede < 0:
+            return {"ok": False, "error": "supersede must not be negative"}
         if deliver and (wait or conn is None):
             return {"ok": False, "error": "deliver does not work together with wait"}
         if WINDOWS and not deliver:
@@ -1257,8 +1553,12 @@ class Service:
         job = Job(text=text, voice=voice, tempo=tempo, keep_breath=keep_breath,
                   round=self.round, louder=louder, source=source, announce=announce,
                   target=conn if deliver else None, priority=priority and not deliver,
-                  project=project, fixed_text=fixed)
+                  project=project, fixed_text=fixed,
+                  supersede_ms=supersede if source else 0)
         self._received_report(job, request)
+        if job.supersede_ms:
+            # Before queueing: the new job thus does not stand among the hit ones
+            self._supersede(job)
         if deliver:
             return self._deliver(job, conn)
         self.jobs.put(job)
@@ -1299,6 +1599,8 @@ class Service:
                   "ahead": self.jobs.qsize(), "in_progress": self.in_progress is not None,
                   "cold": self.state == "loading", "received_ms": job.received_ms,
                   "mono_ms": round(job.received * 1000)}
+        if job.supersede_ms:
+            values["supersede"] = True
         if job.chain:
             values["chain"] = job.chain
             values["client_ms"] = job.received_ms - job.chain_call_ms
@@ -1309,11 +1611,15 @@ class Service:
         log.info("Received: %s", json.dumps(values))
 
     def _end(self, job: Job, reason: str, values: dict | None = None) -> None:
-        """End line Job with reason (done, aborted, paused, silent, stopped, expired, error), at
-        most once per job; values come first (a finished job has its times as before)."""
+        """End line Job with reason (done, aborted, paused, silent, stopped, superseded, expired,
+        error), at most once per job; values come first (a finished job has its times as
+        before). A superseded job reports superseded instead of aborted or stopped; if it still
+        played to the end, it stays done."""
         if job.end_reported:
             return
         job.end_reported = True
+        if job.superseded and reason in ("aborted", "stopped"):
+            reason = "superseded"
         job.times.setdefault("end", time.monotonic())
         line = dict(values or {})
         line.update({"nr": job.nr, "reason": reason, "received_ms": job.received_ms})
@@ -1333,6 +1639,11 @@ class Service:
             player.start_info = None
             player.first_block = None
             player.starts = 0
+            player.empty_since = None
+            player.gaps = 0.0
+            # One restart of PortAudio per job (Player._open)
+            player.restart_tried = False
+            player.open_error = None
 
     def _start_reason(self, reason: str) -> None:
         """Reason for the next start_stream that the service triggers itself."""
@@ -1355,6 +1666,9 @@ class Service:
             if name in info:
                 m["start_reason" if name == "reason" else name] = info[name]
         m["starts"] = getattr(player, "starts", 0)
+        gaps = getattr(player, "gaps", 0.0)
+        if isinstance(gaps, float) and gaps > 0:
+            m["gaps_ms"] = round(gaps * 1000)
         block = getattr(player, "first_block", None)
         if not block:
             return
@@ -1444,6 +1758,34 @@ class Service:
                 self.player.flush()
             return hit
 
+    def _supersede(self, new: Job) -> None:
+        """End the priority jobs of the source of new that are older (created_ms): a question or
+        approval is done when the same session moves on. First the boundary that _take checks;
+        then under the player lock, like the stop per source, the queued ones, the fetched one
+        and the one that is playing right now. Only then flush empties the buffer, else another
+        answer would sound there. A delivered job never has priority and stays; a continuation
+        shares abort with its original."""
+        source, moment = new.source, new.created_ms
+        if moment > self._superseded.get(source, 0):
+            self._superseded[source] = moment
+        hit = 0
+        with self._player_lock:
+            with self.jobs.mutex:
+                candidates = list(self.jobs.queue)
+            current = self.current
+            for job in {id(j): j for j in (*candidates, self.in_progress, current)
+                        if j is not None}.values():
+                if (job is new or not job.priority or job.source != source
+                        or job.created_ms >= moment or job.over(self.round)):
+                    continue
+                job.superseded = True
+                job.abort.set()
+                hit += 1
+                if job is current and job.target is None and self.player is not None:
+                    self.player.flush()
+        if hit:
+            log.info("%d priority job(s) of the same source superseded", hit)
+
     def _speaking_project(self) -> str:
         """Project of the job the service is speaking or delivering right now, as the
         announcement names it; for the status line of the app. From the mark of a finished
@@ -1475,6 +1817,11 @@ class Service:
         # its time is already in _stopped
         self.current = job
         if job.source and job.received <= self._stopped.get(job.source, -1.0):
+            job.abort.set()
+        if (job.priority and job.source
+                and job.created_ms < self._superseded.get(job.source, 0)):
+            # A younger job of the same source has superseded it already
+            job.superseded = True
             job.abort.set()
         if job.over(self.round):
             self.current = None
@@ -1508,10 +1855,16 @@ class Service:
             return
         self.attenuate = self._breath_load()
         self.breath_ident = getattr(sys.modules.get("breath"), "MODEL_REVISION", "")
+        self.breath_gains = (getattr(sys.modules.get("breath"), "gains", None)
+                             if self.attenuate is not None else None)
+        self.stream_on = stream_possible()
+        self.after_load = True
         self.load_time = time.monotonic() - start
         if not WINDOWS:
             choose_output()
             self.player = with_volume(AudioPlayer)(sample_rate=qwen.SAMPLE_RATE)
+            self.player.restart = self._portaudio_restart
+            self.player.opened = self._output_opened
             threading.Thread(target=self._volume_watch, daemon=True).start()
             if self.platform == "darwin":
                 # Loads microphone.py in its own thread; the speaker never asks Core Audio itself
@@ -1521,7 +1874,8 @@ class Service:
                 self.microphone_state = "unknown"
         self.state = "ready"
         self._state_report()
-        log.info("Model loaded in %.1f s", self.load_time)
+        log.info("Model loaded in %.1f s, streaming %s", self.load_time,
+                 "on" if self.stream_on else "off")
 
         refs: dict[str, tuple] = {}
         while not self.end.is_set():
@@ -1572,6 +1926,8 @@ class Service:
                 # Without this the speaker thread ended, say when there is no output device,
                 # and the service would keep accepting jobs without ever speaking
                 log.exception("Job failed")
+                if e is getattr(self.player, "open_error", None):
+                    self._output_failed(e)
                 self._end(job, "error")
                 # In place: a continuation shares the result with the original
                 job.result.clear()
@@ -1594,6 +1950,88 @@ class Service:
                     # Paused: the continuation shares the event and sets it at the end
                     job.done.set()
                 self._state_report()
+
+    # Audio output (OUTPUT_RESTART, OUTPUT_FAILING_AFTER)
+    def _output_failing(self) -> bool:
+        return self.output_failures >= OUTPUT_FAILING_AFTER
+
+    def _output_status(self) -> dict:
+        return {"failing": self._output_failing(), "failures_in_row": self.output_failures,
+                "since_ms": self.output_since_ms, "message": self.output_message,
+                "restarts": self.portaudio_restarts, "hung": self.portaudio_hung}
+
+    def _output_failed(self, error: Exception) -> None:
+        """In the speaker thread: a local job ended because no stream could be opened, not even
+        after the restart of PortAudio. Delivered jobs open none and do not come here. The
+        speaker writes the state file afterwards anyway."""
+        self.output_failures += 1
+        if self.output_since_ms is None:
+            self.output_since_ms = time.time_ns() // 1_000_000
+        self.output_message = str(error)[:300]
+        if self.output_failures == OUTPUT_FAILING_AFTER:
+            since = time.strftime("%H:%M", time.localtime(self.output_since_ms / 1000))
+            log.error("Audio output failing: %d local jobs in a row without a stream, since %s; "
+                      "delivered jobs keep running, speak.sh --quit restarts the "
+                      "service", self.output_failures, since)
+
+    def _output_opened(self) -> None:
+        """From the player after every opened stream: clears a run of failures."""
+        if not self.output_failures:
+            return
+        was_failing = self._output_failing()
+        log.info("Audio output back after %d local jobs without a stream",
+                 self.output_failures)
+        self.output_failures, self.output_since_ms, self.output_message = 0, None, ""
+        if was_failing:
+            self._state_report()
+
+    def _portaudio_restart(self, error: Exception) -> bool:
+        """From the player when a stream did not open (under _player_lock, so without an open
+        stream): terminate PortAudio and start it anew, so that it reads the device list again,
+        and set the output device again. True if a second attempt is worth it. Reproduced on
+        2026-12-17 on Stimmwerk with an aggregate device that was deleted and created anew: the
+        same messages as on 2026-12-10 ("!obj", -10851, -9986), after the restart the stream
+        opened. About 0.2 s; in a thread of its own with PORTAUDIO_DEADLINE, because Core Audio
+        can hang (2026-12-03)."""
+        sd = sys.modules.get("sounddevice")
+        if not OUTPUT_RESTART or self.portaudio_hung or sd is None:
+            return False
+        log.warning("Stream not opened (%s), PortAudio restarts", error)
+        start = time.monotonic()
+        result: list = []
+
+        def restart() -> None:
+            try:
+                sd._terminate()
+                sd._initialize()
+                choose_output()
+                result.append(None)
+            # Broad: every error shall reach the speaker, the thread otherwise ends silently
+            except Exception as e:
+                result.append(e)
+
+        thread = threading.Thread(target=restart, daemon=True)
+        thread.start()
+        thread.join(PORTAUDIO_DEADLINE)
+        if thread.is_alive():
+            self.portaudio_hung = True
+            if self.player is not None:
+                self.player.blocked = True
+            log.error("PortAudio does not answer after %g s; the service opens no stream any "
+                      "more, speak.sh --quit restarts it", PORTAUDIO_DEADLINE)
+            return False
+        if result[0] is not None:
+            log.error("PortAudio not restarted: %s", result[0])
+            return False
+        self.portaudio_restarts += 1
+        try:
+            name = sd.query_devices(sd.default.device[1])["name"]
+        # Only for the log; an unknown device is reported by the second attempt
+        except Exception:
+            name = "?"
+        log.info("PortAudio restarted in %d ms, output %s",
+                 round((time.monotonic() - start) * 1000), name)
+        return True
 
     def _compute_path_dead(self) -> bool:
         """Windows: if the decoder process is no longer alive, every further sentence fails.
@@ -1803,13 +2241,16 @@ class Service:
                     return False
                 if take_back and enqueued:
                     with player.buffer_lock:
-                        keep = []
-                        for chunk in player.audio_buffer:
-                            own = next((e for e in enqueued if e[0] is chunk), None)
-                            if own is None:
-                                keep.append(chunk)
-                            else:
-                                own[3] = True
+                        # A chunk goes back only if all its parts lie unchanged in the buffer;
+                        # of a streamed chunk that is already sounding, everything stays
+                        in_buffer = {id(s) for s in player.audio_buffer}
+                        gone = set()
+                        for e in enqueued:
+                            parts = _parts(e)
+                            if all(id(p) in in_buffer for p in parts):
+                                e[3] = True
+                                gone.update(id(p) for p in parts)
+                        keep = [s for s in player.audio_buffer if id(s) not in gone]
                         player.audio_buffer.clear()
                         player.audio_buffer.extend(keep)
             # Sentences taken back keep their audio: on a slow device (M1: 8 s for one sentence,
@@ -1824,7 +2265,8 @@ class Service:
             done=job.done, abort=job.abort, result=job.result,
             continuation=True, plan=plan, number=job.number, priority=job.priority,
             project=job.project, fixed=job.fixed, nr=job.nr, chain=job.chain,
-            chain_call_ms=job.chain_call_ms, received_ms=job.received_ms)
+            chain_call_ms=job.chain_call_ms, received_ms=job.received_ms,
+            supersede_ms=job.supersede_ms)
         # Queue first, then mark as paused: otherwise nobody would set done if something went
         # wrong in between
         self.jobs.put(continuation)
@@ -2023,8 +2465,8 @@ class Service:
             if sounding is not None:
                 in_buffer.append(sounding)
             for e in self._enqueued or []:
-                if not e[3] and any(s is e[0] or getattr(s, "base", None) is e[0]
-                                    for s in in_buffer):
+                if not e[3] and any(s is p or getattr(s, "base", None) is p
+                                    for p in _parts(e) for s in in_buffer):
                     e[4] = True
         player.flush()
 
@@ -2159,8 +2601,17 @@ class Service:
         may_pause = job.target is None and not job.priority
         first_audio = None
         compute = breath = audio_s = 0.0
+        computed_s = 0.0  # seconds of raw audio from the model, for stream_factor
         skipped = 0
         breaths = None if attenuate is None else 0  # None: not attenuated
+        # Stream (BlockStream): not on Windows, before mlx-audio 0.6.4, for the first job after
+        # loading, at a tempo other than 1 (atempo would run per block and give seams) and when
+        # the service computed too slowly last
+        factor = self._stream_factor()
+        stream = (self.stream_on and not self.after_load and not filter_chain(job.tempo)
+                  and (factor is None or factor < STREAM_MAX))
+        if self.stream_on and factor is not None:
+            job.measurement["stream_factor"] = round(factor, 2)
         for i, entry in enumerate(plan):
             sentence, paragraph_end = entry[0], entry[1]
             # Audio of a sentence that _pause took back from the buffer computed already
@@ -2177,6 +2628,25 @@ class Service:
             if (i and may_pause and self._priority_waiting(job)
                     and self._pause(job, plan[i:], enqueued)):
                 break
+            if stream and precomputed is None and sentence not in job.fixed:
+                g = self._stream(model, job, sentence, paragraph_end, ref_audio, ref_text,
+                                 enqueued, plan[i + 1:], attenuate is not None)
+                compute += g.compute
+                breath += g.breath
+                computed_s += g.computed_s
+                audio_s += g.audio_s
+                skipped += g.skipped
+                if breaths is not None:
+                    breaths += g.breaths
+                if g.breath_error:
+                    attenuate = breaths = None
+                if first_audio is None:
+                    first_audio = g.first_audio
+                if g.end in ("over", "pause"):
+                    break
+                if g.end != "empty":
+                    continue
+                # No block: in one piece as before
             raw = None  # computed fixed chunk without pause, for the stock
             if precomputed is not None:
                 audio = precomputed
@@ -2198,6 +2668,7 @@ class Service:
                     skipped += 1
                     log.error("Chunk skipped: %.80s", sentence)
                     continue
+                computed_s += len(audio) / qwen.SAMPLE_RATE
                 if attenuate is not None:
                     t = time.monotonic()
                     try:
@@ -2218,6 +2689,12 @@ class Service:
                 audio = postprocess(audio, job.tempo, job.louder, path)
                 if sentence in job.fixed:
                     raw = audio
+                if "computed" not in job.times:
+                    # Before the first sound lie about 0.4 s of silence in the median, which count
+                    # until the first sound. Shortened like a recording in the stock, only in the
+                    # first chunk: in the later ones the silence belongs to the rhythm between the
+                    # sentences
+                    audio = stock.trim(audio)
                 pause = PAUSE_PARAGRAPH if paragraph_end else PAUSE_SENTENCE
                 # float32 and contiguous: then queue_audio queues exactly this object, and
                 # _pause recognizes it in the buffer
@@ -2227,6 +2704,8 @@ class Service:
                 job.times["computed"] = time.monotonic()
                 job.measurement["first_chars"] = len(sentence)
                 job.measurement["first_stock"] = precomputed is not None
+                if stream:
+                    job.measurement["first_streamed"] = False
                 silence = _silence_ms(audio)
                 if silence is not None:
                     job.measurement["silence_ms"] = silence
@@ -2252,6 +2731,8 @@ class Service:
                             job.times["enqueued"] = time.monotonic()
                         self.player.queue_audio(audio)
                         enqueued.append([audio, sentence, paragraph_end, False, False])
+                        if stream:
+                            self._stream_start()
                         if (precomputed is not None and sentence in job.fixed
                                 and not self.player.playing):
                             # The player otherwise starts only from 1.5 s in the buffer
@@ -2323,7 +2804,145 @@ class Service:
         # The line in the log carries the timing points too; result and status stay without
         reason = ("paused" if job.paused
                   else "aborted" if values["aborted"] else "done")
+        # The first job after loading does not count: the model only warms up, measured in the
+        # bundle 1.79 s per second of audio against about 0.4 otherwise, and this one value
+        # blocked streaming afterwards
+        if reason == "done" and computed_s >= 1.0 and not self.after_load:
+            self._stream_factors.append(compute / computed_s)
+        self.after_load = False
         self._end(job, reason, values)
+
+    # Streaming (BlockStream)
+    def _stream_factor(self) -> float | None:
+        """Median of the compute time per second of raw audio over the last finished jobs, or
+        None as long as none is finished."""
+        values = sorted(self._stream_factors)
+        return values[len(values) // 2] if values else None
+
+    def _stream_start(self) -> None:
+        """Under _player_lock, after every queueing in a streamed job: if the player does not
+        play but STREAM_LEAD_IN lies in the buffer, the service starts it. So the first part
+        begins at once, and an underrun ends after STREAM_LEAD_IN instead of after the
+        threshold of the player (about 3.6 s when streaming)."""
+        player = self.player
+        if player.playing or player.buffered_samples() < STREAM_LEAD_IN * qwen.SAMPLE_RATE:
+            return
+        self._start_reason("stream")
+        player.start_stream()
+
+    def _stream(self, model, job: Job, sentence: str, paragraph_end: bool, ref_audio,
+                ref_text: str, enqueued: list, rest: list, attenuated: bool) -> Streamed:
+        """One chunk via qwen.synthesize_stream: every part that BlockStream releases goes to
+        the player or the caller as soon as it is there. The entry in enqueued comes into being
+        with the first part and carries the parts in the sixth field; its audio is what of it is
+        enqueued, at the end including the pause. A chunk whose audio gets longer than
+        stock.S_PER_CHAR_MAX per character has derailed and aborts (in one piece
+        synthesize_chunk dropped it before it sounded). An error of the model goes to the caller
+        as with synthesize_chunk, without a second attempt, so that no part sounds twice. If the
+        pause while the microphone is busy begins, the chunk is computed to the end and goes
+        with its whole audio into the continuation."""
+        g = Streamed()
+        sr = qwen.SAMPLE_RATE
+        block_stream = BlockStream(self.breath_gains if attenuated else None, job.louder,
+                                   "computed" not in job.times)
+        # Plus the silence that stock.check tolerates before the first sound: else even "Yes."
+        # with 0.4 s of silence at the front would count as derailed
+        limit = (stock.S_PER_CHAR_MAX * len(sentence) + stock.START_SILENCE_MAX) * sr
+        entry: list | None = None
+        everything: list = []  # every released part, for the continuation after a pause
+        paused = derailed = False
+        generator = qwen.synthesize_stream(model, sentence, ref_audio, ref_text)
+        try:
+            while not g.end and not derailed:
+                t = time.monotonic()
+                block = next(generator, None)
+                g.compute += time.monotonic() - t
+                if block is None:
+                    if not len(block_stream.raw):
+                        g.end = "empty"
+                        return g
+                    pause = PAUSE_PARAGRAPH if paragraph_end else PAUSE_SENTENCE
+                    parts = [block_stream.end(), np.zeros(int(sr * pause), np.float32)]
+                else:
+                    if job.target is None and _muted():
+                        log.info("Muted, job ended without sound")
+                        job.abort.set()
+                    if job.over(self.round):
+                        g.end = "over"
+                        break
+                    g.computed_s += len(block) / sr
+                    if len(block_stream.raw) + len(block) > limit:
+                        log.warning("Chunk derailed, stream aborted: %.80s", sentence)
+                        g.skipped += 1
+                        derailed = True
+                        break
+                    parts = [block_stream.add(block)]
+                for part in parts:
+                    if part is None or not len(part):
+                        continue
+                    if "computed" not in job.times:
+                        if LAST_PCM.with_name(DUCK).exists():
+                            part = np.concatenate([np.zeros(int(sr * DUCK_LEAD_IN),
+                                                            np.float32), part])
+                        job.times["computed"] = time.monotonic()
+                        job.measurement["first_chars"] = len(sentence)
+                        job.measurement["first_stock"] = False
+                        job.measurement["first_streamed"] = True
+                        silence = _silence_ms(part)
+                        if silence is not None:
+                            job.measurement["silence_ms"] = silence
+                    everything.append(part)
+                    if paused:
+                        continue
+                    if job.target is not None:
+                        if job.over(self.round) or not _pcm_send(job.target, part):
+                            job.abort.set()
+                            g.end = "over"
+                            break
+                        job.times.setdefault("enqueued", time.monotonic())
+                    else:
+                        with self._player_lock:
+                            if job.over(self.round):
+                                g.end = "over"
+                                break
+                            if self.pause:
+                                paused = True
+                                continue
+                            if not enqueued:
+                                self.device_lock.playing()
+                                job.times["enqueued"] = time.monotonic()
+                            self.player.queue_audio(part)
+                            if entry is None:
+                                entry = [part, sentence, paragraph_end, False, False, [part]]
+                                enqueued.append(entry)
+                            else:
+                                entry[5].append(part)
+                            self._stream_start()
+                    g.audio_s += len(part) / sr
+                    if g.first_audio is None:
+                        start = job.begin if job.continuation else job.received
+                        g.first_audio = time.monotonic() - start
+                if block is None:
+                    break
+        finally:
+            generator.close()
+            if entry is not None:
+                entry[0] = np.concatenate(entry[5])
+            g.breath, g.breaths = block_stream.breath_s, block_stream.breaths
+            if block_stream.error is not None:
+                log.error("Breath not attenuated, off until the service restarts: %s",
+                          block_stream.error)
+                self.breath = "error"
+                self.attenuate = self.breath_gains = None
+                g.breath_error = True
+        if paused and not g.end:
+            # What already lay in the buffer the watch has emptied; the whole chunk follows after
+            if entry is not None:
+                entry[3] = True
+            front = [] if derailed else [(sentence, paragraph_end, np.concatenate(everything))]
+            self._pause(job, [*front, *rest], enqueued, MICROPHONE)
+            g.end = "pause"
+        return g
 
 
 def pcm(audio: np.ndarray) -> bytes:
@@ -2693,6 +3312,48 @@ def file_write(request: dict) -> Path | None:
     return target
 
 
+def log_rotate(path: Path, limit: int = LOG_LIMIT, keep: int = LOG_KEEP) -> None:
+    """If path is larger than limit, it becomes path.1, path.1 becomes path.2 and so on; what
+    goes beyond keep drops away. Under a lock on path.lock with a second check: two callers at
+    once would otherwise shift twice, and a generation would be lost; whoever does not get the
+    lock leaves it to the other. A process that still has the old file open keeps writing into
+    path.1. On Windows renaming an open file fails; then it stays, and the next call tries
+    again. Like log_rotate in the hook script."""
+    try:
+        if path.stat().st_size <= limit:
+            return
+        with open(path.with_name(path.name + ".lock"), "a") as lock_file:
+            if not file_lock.try_lock(lock_file):
+                return
+            if path.stat().st_size <= limit:
+                return
+            for n in range(keep, 1, -1):
+                older = path.with_name(f"{path.name}.{n - 1}")
+                if older.exists():
+                    os.replace(older, path.with_name(f"{path.name}.{n}"))
+            os.replace(path, path.with_name(f"{path.name}.1"))
+    except FileNotFoundError:  # no log yet
+        pass
+    except OSError as e:
+        log.warning("%s not rotated: %s", path, e)
+
+
+def _log_detach() -> None:
+    """Only for the service: the log goes via a copy of stderr. sounddevice redirects stderr to
+    /dev/null on import and at every restart of PortAudio (_portaudio_restart) for the duration
+    of Pa_Initialize; lines of other threads were lost in that time, such as the line Received
+    of the first job at a cold start (in a probe on Stimmwerk on 2026-12-17 9 lines in about
+    180 ms). What libraries write to stderr themselves stays on the old way."""
+    try:
+        copy = os.fdopen(os.dup(sys.stderr.fileno()), "w", buffering=1, encoding="utf-8",
+                         errors="backslashreplace")
+    except (OSError, ValueError, AttributeError):  # stderr without a descriptor
+        return
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, logging.StreamHandler) and handler.stream is sys.stderr:
+            handler.setStream(copy)
+
+
 def _service_process(log_file) -> None:
     """Start the service as a process of its own, without inherited input and output of the
     caller (otherwise Claude Code, say, waits for the end of the pipe). On Windows without a
@@ -2728,6 +3389,8 @@ def service_start(wait: bool = True, started: list | None = None) -> bool:
     if started is not None:
         started.append(True)
     DEFAULT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    # Only here: the service alone writes there, and it holds its file until the end
+    log_rotate(DEFAULT_LOG)
     with open(DEFAULT_LOG, "a", encoding="utf-8") as log_file:
         _service_process(log_file)
     if not wait:
@@ -2792,6 +3455,10 @@ def main() -> int:
                              "another source that the service is playing itself right now "
                              "pauses after the running sentence and follows afterwards (for "
                              "questions and approvals)")
+    parser.add_argument("--supersede", type=int, default=0, metavar="MS",
+                        help="with --source: end priority jobs of this source that came into "
+                             "being before MS (epoch milliseconds, such as the start of the "
+                             "hook); a question is done when the session moves on")
     parser.add_argument("--fixed", default="", metavar="PART",
                         help="fixed part of the text, such as the start of an approval: the "
                              "service plays it from the stock once it is computed")
@@ -2803,6 +3470,7 @@ def main() -> int:
     log.setLevel(logging.INFO)
 
     if args.serve:
+        _log_detach()
         idle = args.idle if args.idle is not None else idle_default()
         return Service(socket_path(), idle).run()
 
@@ -2889,6 +3557,8 @@ def main() -> int:
         request["chain_send_ms"] = _ms_epoch()
     if args.priority:
         request["priority"] = True
+    if args.supersede > 0 and args.source:
+        request["supersede"] = args.supersede
     if args.fixed.strip():
         request["fixed"] = args.fixed
     if project and not args.file:

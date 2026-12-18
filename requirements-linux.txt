@@ -1,7 +1,7 @@
 # Linux x86_64 with an NVIDIA card (driver 580 or newer), MLX computes via CUDA 13. Tested with
 # these versions (2026-11-30 on Stimmwerk, Ubuntu, Python 3.12, RTX 2000 Ada). Same pins as in
 # requirements.txt, only mlx with CUDA; the breath detection computes with numpy and scipy on the CPU.
-mlx-audio==0.6.1
+mlx-audio==0.6.12
 mlx[cuda13]==0.32.4
 transformers==5.20.2
 huggingface-hub==2.3.0

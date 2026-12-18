@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -96,12 +97,62 @@ class Evaluation(unittest.TestCase):
         self.assertEqual(result["links"]["transcript|outcome main"]["median"], 20)
         self.assertEqual(result["links"]["start_threshold|reason short"]["median"], 99)
 
+    def test_streaming_and_underruns(self):
+        streamed = {**END, "first_streamed": True, "starts": 2, "gaps_ms": 420}
+        second = {**RECEIVED, "nr": 5, "chain": "eeee0005", "received_ms": 1_004_000}
+        whole = {**END, "nr": 5, "chain": "eeee0005", "received_ms": 1_004_000,
+                 "first_streamed": False, "starts": 1}
+        self._write([HOOK, PLAY, {**HOOK, "chain": "eeee0005"}],
+                    [("Received", RECEIVED), ("Job", streamed),
+                     ("Received", second), ("Job", whole)])
+        result = self._evaluate()
+        links, counters = result["links"], result["counters"]
+        self.assertEqual((links["first_chunk|streamed"]["n"],
+                          links["first_chunk|whole"]["n"]), (1, 1))
+        self.assertEqual((counters["underrun:streamed/yes"], counters["underrun:whole/no"]),
+                         (1, 1))
+        self.assertEqual(links["gaps|per job with a gap"]["median"], 420)
+
     def test_queue_by_cause(self):
         self._write([HOOK, PLAY], [("Received", FOREIGN_RECEIVED), ("Received", RECEIVED),
                                    ("Job", FOREIGN_END), ("Job", END)])
         links = self._evaluate()["links"]
         self.assertEqual(links["queue|behind_delivered"]["n"], 1)
         self.assertNotIn("queue|free", links)
+
+    def test_waiting_time_by_cause_and_rest_of_the_own_announcement(self):
+        # A question (30 s of sound) of the session q1; while it sounds, a delivered job of
+        # another session and the stop of q1 come in. The stop waits 25 s, of which 20 s until
+        # the end of the question; its rest at the receipt of the stop is 20 s. Waiting over ten
+        # minutes (pause at the microphone) does not count
+        question = {"nr": 10, "received_ms": 2_000_000, "source_k": "q1", "priority": True}
+        stop = {"nr": 11, "received_ms": 2_010_000, "source_k": "q1"}
+        foreign = {"nr": 12, "received_ms": 2_005_000, "source_k": "q2", "delivered": True}
+        pause = {"nr": 13, "received_ms": 2_001_000, "source_k": "q3"}
+        service = [("Received", e) for e in (question, foreign, stop, pause)] + [
+            ("Job", {"nr": 10, "reason": "done", "received_ms": 2_000_000,
+                     "fetched_ms": 0, "end_ms": 30_000}),
+            ("Job", {"nr": 12, "reason": "done", "received_ms": 2_005_000,
+                     "fetched_ms": 25_000, "end_ms": 26_000}),
+            ("Job", {"nr": 11, "reason": "done", "received_ms": 2_010_000,
+                     "fetched_ms": 25_000, "end_ms": 40_000}),
+            ("Job", {"nr": 13, "reason": "done", "received_ms": 2_001_000,
+                     "fetched_ms": 700_000, "end_ms": 710_000})]
+        self._write([], service)
+        result = self._evaluate()
+        self.assertEqual(result["causes"], {
+            "delivered behind priority, other session":
+                {"n": 1, "total_s": 25, "until_end_s": 25, "share_percent": 50.0},
+            "normal behind priority, own session":
+                {"n": 1, "total_s": 25, "until_end_s": 20, "share_percent": 50.0}})
+        self.assertEqual(result["rest_of_own_announcement"],
+                         {"n": 1, "total_s": 20, "median_ms": 20_000})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            chain.main(["--hook-log", str(self.hook), "--service-log", str(self.service)])
+        self.assertIn("Rest of the own announcement at the receipt: 1 cases, total 20 s, "
+                      "median 20000 ms", output.getvalue())
+        self.assertIn("normal behind priority, own session", output.getvalue())
 
     def test_counted_instead_of_computed(self):
         stop = {**HOOK, "chain": "bbbb0002", "event": "stop", "transcript_ms": None}
@@ -158,6 +209,30 @@ class Evaluation(unittest.TestCase):
         self._write([HOOK], [("Received", RECEIVED)])
         self.assertEqual(self._evaluate("--since", "2026-12-08")["links"], {})
         self.assertNotEqual(self._evaluate("--since", "01/01/1970")["links"], {})
+
+    def test_reads_older_generations(self):
+        # Hook and receipt in the generation .1, the end in the newest file: as it looks after
+        # the rotation in the middle of a job
+        self._write([HOOK, PLAY], [("Received", RECEIVED)])
+        self.hook.rename(self.tmp / "playback.log.1")
+        self.service.rename(self.tmp / "speech_service.log.1")
+        self.hook.write_text("", encoding="utf-8")
+        self.service.write_text(_line("10:00:02", "", "Job", END), encoding="utf-8")
+        self.assertEqual(chain.log_generations(self.service),
+                         [self.tmp / "speech_service.log.1", self.service])
+        self.assertEqual(self._evaluate()["links"]["total|approval"]["median"], 2700)
+
+    def test_names_the_start_when_since_lies_before(self):
+        t0 = int(time.mktime((2026, 12, 10, 12, 0, 0, 0, 0, -1)) * 1000)
+        self._write([{**HOOK, "t0_ms": t0}], [("Received", {**RECEIVED, "received_ms": t0})])
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error):
+            self.assertEqual(self._evaluate("--since", "2026-12-08")["logs_from"],
+                             "12/10/2026")
+        self.assertIn("only reach back to 12/10/2026", error.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertNotIn("logs_from", self._evaluate("--since", "2026-12-10"))
+        self.assertEqual(error.getvalue(), "")
 
     def test_wrong_call_and_missing_log(self):
         with contextlib.redirect_stderr(io.StringIO()):

@@ -441,6 +441,15 @@ def detect(y: np.ndarray, sr: int) -> list[tuple[float, float]]:
 
 def attenuate(y: np.ndarray, sr: int, db: float = ATTENUATION_DB) -> tuple[np.ndarray, int]:
     """Attenuate breaths by db; returns the audio and the number of breaths."""
+    gain, segs = gains(y, sr, db)
+    return y * gain, len(segs)
+
+
+def gains(y: np.ndarray, sr: int,
+          db: float = ATTENUATION_DB) -> tuple[np.ndarray, list[tuple[float, float]]]:
+    """Gain per sample that attenuates the breaths by db, and the breaths (detect). Separate
+    from attenuate for the speech service, which gets a chunk in blocks: it detects over a
+    window and needs the gain and the position of the breaths separately."""
     segs = detect(y, sr)
     gain = np.ones(len(y), dtype=np.float32)
     target = 10 ** (-db / 20)
@@ -453,7 +462,7 @@ def attenuate(y: np.ndarray, sr: int, db: float = ATTENUATION_DB) -> tuple[np.nd
         gain[a:a + fade] = np.minimum(gain[a:a + fade], target + (1 - target) * ramp)
         gain[a + fade:b - fade] = target
         gain[b - fade:b] = np.minimum(gain[b - fade:b], target + (1 - target) * ramp[::-1])
-    return y * gain, len(segs)
+    return gain, segs
 
 
 def main() -> int:

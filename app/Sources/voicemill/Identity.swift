@@ -21,7 +21,7 @@ enum Identity {
     /// like an answer. sampleTempo applies to the sample of the setup, to the sample in the menu
     /// as long as no valid tempo has been read, and marks the default in the menu Tempo
     static let defaultVoice = "colleague"
-    static let sampleTempo = "1.1"
+    static let sampleTempo = "1.0"
     static let sampleLouder = "8"
 
     /// Choice in the menu Tempo; the core takes 0.5 to 2.0 (TEMPO_RANGE). Written the way set

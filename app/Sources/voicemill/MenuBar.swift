@@ -290,7 +290,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     private func symbolSet() {
-        item.button?.image = Symbol.organPipes(state.phase, mute: state.mute)
+        item.button?.image = Symbol.organPipes(state.phase, mute: state.mute,
+                                               failing: state.failing)
     }
 
     // MARK: Menu opens
@@ -642,7 +643,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     private static func equal(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 0.001 }
-    private static let defaultTempo = Double(Identity.sampleTempo) ?? 1.1
+    private static let defaultTempo = Double(Identity.sampleTempo) ?? 1.0
 
     /// Nine values from Identity.tempoValues; a value outside the list as an entry of its own
     /// below, not clickable (without an action NSMenu disables it)
@@ -698,13 +699,22 @@ final class MenuBar: NSObject, NSMenuDelegate {
            let busy = microphone["busy"] as? [String], !busy.isEmpty {
             phase = Texts.servicePaused(busy)
         }
+        // A failing audio output comes first: every reply that should play here stays silent. An
+        // older core does not know the field
+        var help = ""
+        if let output = status["output"] as? [String: Any], output["failing"] as? Bool == true {
+            let since = (output["since_ms"] as? Double)
+                .map { Date(timeIntervalSince1970: $0 / 1000) }
+            phase = Texts.outputFailing(since)
+            help = Texts.outputFailingHelp
+        }
         let version = status["version"] as? String ?? ""
         let fromApp = (status["core"] as? String ?? "").contains(".app/Contents/Resources/")
         // Visible only the state; version and origin of the core for troubleshooting in the tooltip
         statusLine.title = phase
-        statusLine.toolTip = [version, fromApp ? Texts.fromTheApp : Texts.fromTheClone]
+        coreState = [version, fromApp ? Texts.fromTheApp : Texts.fromTheClone]
             .filter { !$0.isEmpty }.joined(separator: " · ")
-        coreState = statusLine.toolTip ?? ""
+        statusLine.toolTip = [help, coreState].filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     /// Which core speaks: the one the hooks point to (check --json, hooks_core), else the

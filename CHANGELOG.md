@@ -5,6 +5,71 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-18: First sound sooner by streaming, answered questions fall silent, failing audio output reported
+
+Ported from Stimmwerk v0.44.0 to v0.47.0.
+
+### Added
+
+- **The speech service streams.** At tempo 1.0 it computes every sentence in blocks of about
+  0.32 s and plays the first one as soon as it is ready, instead of waiting for the whole first
+  sentence. Breath and limiter work over 3 s of context and hold back 0.6 s, so that a breath at a
+  block boundary is recognized whole. The service starts the player itself as soon as 0.5 s are
+  in the buffer, also after an underrun. A sentence whose sound grows longer than 0.13 s per
+  character plus 1.5 s counts as derailed and is aborted. Without streaming the service speaks
+  at any other tempo (the tempo change via ffmpeg would leave a seam at every block boundary),
+  for the first job after loading the model, for fixed announcements from
+  the stock, on Windows, with mlx-audio below 0.6.4 and when the median of the last ten jobs was
+  above 0.8 s of compute time per second of sound.
+- **An answered question no longer holds up the next answer.** The stop hook, `question`,
+  `approval` and `abort` pass the start of the hook to the service with `--supersede`. The
+  service then ends the questions and approvals of the same session that came earlier and are
+  still sounding or waiting. Ordinary answers of the same session play to the end, as does
+  everything from other sessions; `notification` supersedes nothing. Like `--priority`, it only
+  applies where the service plays itself, never over `--deliver`.
+- **`speak.sh --supersede MS`** (epoch milliseconds, only with `--source`), request field
+  `supersede` and end reason `superseded` in the log of the service.
+- **The service reads the device list anew when the audio output cannot be opened.** PortAudio
+  only knows the devices from the start of the service; when a device gets a new ID, say a USB
+  device switched off and on again, every answer the service plays itself failed until it
+  restarted. Now it restarts PortAudio once per job, sets the output device anew and tries
+  again. If Core Audio hangs for more than 5 s, the service leaves PortAudio alone until it
+  ends.
+- **A failing audio output is reported.** If no stream opens for two local jobs in a row,
+  `speak.sh --status` names the failure in the new field `output`, the state file carries
+  `output_failing`, and `check` reports an error under "Output" with the time. The Mac app shows
+  an exclamation mark at the symbol and "Audio output failing since …" in the status line. Jobs
+  the service delivers to other devices do not count and keep running. The first stream that
+  opens again clears the report.
+- **Logs with a limit.** `speech_service.log` and `playback.log` become `.1` from 2 MB on, the
+  older ones move up, three stay. `tools/chain.py` reads all generations and says so when
+  `--since` reaches back further than the logs.
+- **`tools/chain.py` shows the waiting time in the queue by cause**, over all receipts in the
+  service, also the delivered ones of other devices, and the rest of the own announcement at
+  the receipt of a job of the same session. It also shows the first chunk and the underruns
+  separately for streaming, and the gaps per job (new fields `first_streamed`, `stream_factor`,
+  `gaps_ms` in the line `Job:`).
+
+### Changed
+
+- **The default tempo of conversation mode is 1.0 instead of 1.1**, because only then does the
+  service stream: hook script, `/speak file`, the "Tempo" menu of the Mac app ("1.00 (default)")
+  and its listening test of the setup. Whoever set the tempo themselves, also via the menu,
+  keeps their value and then speaks without streaming. `speak.sh` without `--tempo` stays at
+  1.2.
+- **The silence before the first sound** is trimmed to 0.15 s in the first computed sentence of
+  a job, as for the fixed announcements. Later sentences keep their pause.
+- **mlx-audio 0.6.12 instead of 0.6.1**, in `requirements.txt`, `requirements-linux.txt` and in
+  the Mac app. Only from 0.6.4 on does streaming with a cloned voice sound like one piece in the
+  first half second (mlx-audio #1067). New in the app are requests, Jinja2 and certifi among
+  others, listed in `THIRD_PARTY_LICENSES.md`.
+
+### Fixed
+
+- **On a cold start the line `Received:` of the first job was often missing from the service
+  log.** sounddevice briefly redirects stderr to `/dev/null` on import, and the service wrote
+  the line exactly then. It now writes its log over a copy of stderr.
+
 ## [0.12.0] - 2026-12-17: Other sounds lowered with SoundSource too, weekly limit with its date
 
 Ported from Stimmwerk v0.43.0 to v0.44.0.
@@ -700,6 +765,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.13.0]: https://github.com/fidpa/voicemill/releases/tag/v0.13.0
 [0.12.0]: https://github.com/fidpa/voicemill/releases/tag/v0.12.0
 [0.11.0]: https://github.com/fidpa/voicemill/releases/tag/v0.11.0
 [0.10.0]: https://github.com/fidpa/voicemill/releases/tag/v0.10.0

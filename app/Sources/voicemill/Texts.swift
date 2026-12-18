@@ -22,6 +22,17 @@ enum Texts {
             : "Paused, microphone in use by \(programs.joined(separator: ", "))"
     }
     static let serviceError = "Service reports an error"
+    /// Status line while the service reports the audio output as failing (field output in the
+    /// status): "Audio output failing since 09:38, replies here stay silent"
+    static func outputFailing(_ since: Date?) -> String {
+        guard let since else { return "Audio output failing, replies here stay silent" }
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = Calendar.current.isDateInToday(since) ? "HH:mm" : "MM/dd HH:mm"
+        return "Audio output failing since \(format.string(from: since)), replies here stay silent"
+    }
+    static let outputFailingHelp = "With ⌥ \"Quit service\", the next reply starts it again"
+    static let symbolFailing = "voicemill, audio output failing"
     static let fromTheApp = "from the app"
     static let fromTheClone = "from the clone"
     static let mute = "Mute"
