@@ -113,6 +113,13 @@ class Evaluation(unittest.TestCase):
                          (1, 1))
         self.assertEqual(links["gaps|per job with a gap"]["median"], 420)
 
+    def test_device_choice_by_kind(self):
+        immediate = {**PLAY, "chain": "eeee0006", "choice": "immediate", "devices_ms": 90}
+        self._write([HOOK, PLAY, {**HOOK, "chain": "eeee0006"}, immediate], [])
+        links = self._evaluate()["links"]
+        self.assertEqual(links["device_choice|choice immediate"]["median"], 40)
+        self.assertEqual(links["device_choice|choice unknown"]["median"], 850)
+
     def test_queue_by_cause(self):
         self._write([HOOK, PLAY], [("Received", FOREIGN_RECEIVED), ("Received", RECEIVED),
                                    ("Job", FOREIGN_END), ("Job", END)])

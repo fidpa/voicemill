@@ -5,7 +5,7 @@
 # Usage:
 #   ./narrate.sh text.txt                  # -> text.mp3 next to it
 #   ./narrate.sh script.pdf                # PDF: first the read-aloud text script_readaloud.txt, then MP3
-#   ./narrate.sh -v lecturer text.txt      # another voice from voices/
+#   ./narrate.sh -v lecturer text.txt      # another voice from voices/ or the private folder
 #   ./narrate.sh -t 1.0 text.txt           # without speed-up
 #   ./narrate.sh chapter*.txt              # several files, one MP3 each
 #   ./narrate.sh -z text.json text.txt     # plus start and end of every chunk in seconds
@@ -26,6 +26,9 @@ fi
 readonly DIR
 readonly PY="${DIR}/${PY_REL}"
 readonly DEFAULT_VOICE="narrator"
+# Private voices outside the repo, like OWN_VOICES in tools/qwen.py
+OWN_VOICES="${VOICEMILL_VOICES:-${XDG_CONFIG_HOME:-${HOME}/.config}/voicemill/voices}"
+readonly OWN_VOICES
 # Qwen speaks about 125 words per minute; 1.20 gives about 150 (pitch stays the same)
 readonly DEFAULT_TEMPO="1.20"
 
@@ -50,7 +53,8 @@ Usage:
   ./narrate.sh [-v VOICE] [-t TEMPO] [-o OUTPUT.mp3] [-z TIMINGS.json] [--keep-breath] FILE [FILE ...]
 
 Options:
-  -v, --voice NAME    voice from voices/ (default: narrator; -l lists all)
+  -v, --voice NAME    voice from voices/ or the private folder (default: narrator;
+                      -l lists all)
   -t, --tempo FACTOR  speaking tempo, 0.5 to 2.0 (default: 1.20, about 150 words per minute)
   -o, --output FILE   output path (only with exactly one input file)
   -z, --timings FILE  start and end of every spoken chunk as JSON, in seconds
@@ -60,14 +64,19 @@ Options:
   -h, --help          this help
 
 Input: .txt directly | .md .docx .odt .epub via pandoc | .pdf via tools/readaloud.py
+
+Private folder: $VOICEMILL_VOICES, else ~/.config/voicemill/voices (NAME.wav and NAME.txt).
+With the same name, voices/ applies.
 EOF
 }
 
 voice_list() {
     local f
-    for f in "${DIR}"/voices/*.wav; do
+    # Without a match the pattern would stay and give the name "*"
+    for f in "${DIR}"/voices/*.wav "${OWN_VOICES}"/*.wav; do
+        [ -e "${f}" ] || continue
         basename "${f}" .wav
-    done
+    done | sort -u
 }
 
 # Input -> text file for qwen.py; path on stdout
@@ -148,7 +157,7 @@ main() {
     [[ -z "${timings}" || ${#inputs[@]} -eq 1 ]] || { error "-z works only with exactly one input file"; exit 1; }
     [[ -x "${PY}" ]] || { error "Environment missing, run ./setup.sh first"; exit 1; }
     command -v ffmpeg >/dev/null 2>&1 || { error "ffmpeg missing (brew install ffmpeg, on Linux apt install ffmpeg)"; exit 1; }
-    [[ -f "${DIR}/voices/${voice}.wav" ]] || { error "Voice '${voice}' missing; available: $(voice_list | tr '\n' ' ')"; exit 1; }
+    [[ -f "${DIR}/voices/${voice}.wav" || -f "${OWN_VOICES}/${voice}.wav" ]] || { error "Voice '${voice}' missing; available: $(voice_list | tr '\n' ' ')"; exit 1; }
     awk -v t="${tempo}" 'BEGIN { exit !(t+0 >= 0.5 && t+0 <= 2.0) }' || { error "Tempo ${tempo} is not between 0.5 and 2.0"; exit 1; }
 
     # Explicitly under TMPDIR: macOS mktemp puts -t under /var/folders and ignores

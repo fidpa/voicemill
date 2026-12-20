@@ -193,8 +193,9 @@ comes before the file (config_apply):
     SPEAK_PLAYER       player command that plays 16-bit PCM (24 kHz, mono) from stdin
                        (default: the first one from PLAYER)
     SPEAK_DEVICES      ssh targets or "here", separated by spaces; the sound plays on the
-                       one used last. The stop word reads the variable from the stop hook
-                       in settings.json if the prompt hook does not have it
+                       one used last, one with input at most 10 s ago applies immediately.
+                       The stop word reads the variable from the stop hook in settings.json if
+                       the prompt hook does not have it
     SPEAK_IDLE         seconds; if every device is unused for longer, the answer stays
                        silent (default: 1800)
     SPEECH_SERVICE_IDLE  seconds without a job after which the speech service on this device
@@ -325,6 +326,13 @@ MORE_QUESTIONS = {1: "There is one more question in the window.",
                   2: "There are two more questions in the window.",
                   3: "There are three more questions in the window."}
 RECOMMENDED = re.compile(r"\s*\((?:Recommended|Empfohlen)\)", re.IGNORECASE)
+# Marks for single and multiple choice at the end of the question; "You can choose several" says it
+CHOICE_MARK = re.compile(r"\s*\((?:SC|MC)\)\s*$")
+# Characters of the question up to which it sounds whole. Questions sounded from 2026-12-08 to
+# 2026-12-18 with a median of 29 s and held 40 % of the waiting time in the queue (measured on
+# Stimmwerk); a longer question only names its topic from the field header (QUESTION_TOPIC)
+QUESTION_WHOLE_MAX = 120
+QUESTION_TOPIC = "Claude asks about"
 QUESTION_MAX = 400  # characters; nobody hears a longer announcement to the end, it is in the window
 APPROVAL_REASON_MAX = 150  # characters of the description an approval announcement speaks along
 APPROVAL = "Claude is waiting for your approval"
@@ -497,6 +505,12 @@ WINDOWS_FLUENT = 1.3
 HERE = "here"
 IDLE_MAX = 1800
 DETECT_TIMEOUT = 6
+# A device that was used at most this many seconds ago applies immediately, without waiting
+# for the others (choose_device). Set, not measured: from 2026-12-08 to 2026-12-18 (measured on
+# Stimmwerk) two devices were never used within 60 s in 1954 choices, the data do not separate
+# 10 from 120. -1 turns it off, then the choice waits for all as before
+IDLE_IMMEDIATE = 10
+DETECT_TICK = 0.01  # seconds between two looks at the running queries
 # Seconds since the last input, as a shell command for the device itself. Over ssh the
 # session bus address is missing; with systemd sessions it lies under /run/user/<uid>/bus
 IDLE = (
@@ -546,7 +560,9 @@ FULL_DIR = "full"
 AUDIBLE_TABLE_MAX = 8  # rows without the header; larger tables it only names (a setting)
 AUDIBLE_WORDS_MAX = 600  # about four minutes, below LOCK_AGE (a setting)
 AUDIBLE_DURATION_FROM = 300  # words; from here a sentence in front announces the duration
-# Estimated, not measured: about 150 words per minute at tempo 1.2, the hook speaks with 1.1
+# Measured on Stimmwerk on 2026-12-18 with 342 streamed German answers at TEMPO 1.0 (history
+# against audio_s in the service log): median 138 words per minute including breath, from the
+# 10th to the 90th percentile 116 to 155
 AUDIBLE_WORDS_PER_MINUTE = 140
 AUDIBLE_CODE_BLOCK = "There is a code block in the text."
 AUDIBLE_TABLE_LARGE = "There is a table with {} rows in the text."
@@ -1470,38 +1486,129 @@ def _idle_command(device: str) -> list[str]:
     return [sys.executable, "-c", IDLE_WIN_PY] if WINDOWS else ["/bin/sh", "-c", IDLE]
 
 
+# The last choice of this process (choose_device): kind ("immediate", "all", "deadline"),
+# chosen device, its idle time, begin and deadline on the monotonic clock. _STRAGGLERS holds
+# after an immediate choice the queries that were not waited for; stragglers_collect clears them
+_CHOICE: dict = {}
+_STRAGGLERS: dict[str, subprocess.Popen] = {}
+
+
+def _idle_read(run: subprocess.Popen) -> int | None:
+    """Seconds from a finished query, None without a number (no ioreg, no GNOME, ssh
+    failed). Read with a deadline: a ControlMaster that ssh starts on the first call, or an
+    orphaned grandchild, can keep the pipe open even though the query itself ended."""
+    try:
+        out, _ = run.communicate(timeout=0.2)
+    except subprocess.TimeoutExpired:
+        _query_end(run)
+        return None
+    try:
+        return int(out.split()[0])
+    except (ValueError, IndexError):
+        return None
+
+
+def _query_end(run: subprocess.Popen) -> None:
+    """End a query without reading: after kill a grandchild could keep holding the pipe."""
+    try:
+        run.kill()
+    except OSError:
+        pass  # already ended
+    run.wait()
+    if run.stdout is not None:
+        run.stdout.close()
+
+
 def choose_device(candidates: list[str]) -> str | None:
     """The device with the shortest time since the last input; None if none answers or all
-    have been unused for longer than SPEAK_IDLE. The devices answer in parallel, a sleeping
-    one costs at most DETECT_TIMEOUT."""
-    runs = {}
-    for device in candidates:
-        try:
-            runs[device] = _popen(_idle_command(device), stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        except OSError as e:
-            log.error("Idle time of %s cannot be queried: %s", device, e)
-    values: dict[str, int] = {}
-    deadline = time.monotonic() + DETECT_TIMEOUT
-    for device, run in runs.items():
-        try:
-            out, _ = run.communicate(timeout=max(0.1, deadline - time.monotonic()))
-            values[device] = int(out.split()[0])
-        except subprocess.TimeoutExpired:
-            run.kill()
-            run.wait()
-        except (ValueError, IndexError):
-            pass  # no number: no ioreg, no GNOME, or ssh failed
+    have been unused for longer than SPEAK_IDLE. The devices answer in parallel. If one
+    reports at most IDLE_IMMEDIATE (and at most SPEAK_IDLE), it applies immediately, and the
+    other queries go on as stragglers. Otherwise the choice waits for all, a sleeping device
+    costs at most DETECT_TIMEOUT. The kind of the choice is in _CHOICE."""
+    _CHOICE.clear()
+    _STRAGGLERS.clear()
     try:
         limit = float(os.environ.get("SPEAK_IDLE", IDLE_MAX))
     except ValueError:
         limit = IDLE_MAX
+    immediate_upto = min(IDLE_IMMEDIATE, limit)
+    begin = time.monotonic()
+    deadline = begin + DETECT_TIMEOUT
+    pending: dict[str, subprocess.Popen] = {}
+    for device in candidates:
+        try:
+            pending[device] = _popen(_idle_command(device), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            log.error("Idle time of %s cannot be queried: %s", device, e)
+    values: dict[str, int] = {}
+    duration: dict[str, int] = {}  # ms until the answer, also without a number
+    kind = "all"
+    while pending:
+        for device, run in list(pending.items()):
+            if run.poll() is None:
+                continue
+            del pending[device]
+            duration[device] = round((time.monotonic() - begin) * 1000)
+            seconds = _idle_read(run)
+            if seconds is not None:
+                values[device] = seconds
+        if pending and any(s <= immediate_upto for s in values.values()):
+            kind = "immediate"
+            break
+        if pending and time.monotonic() >= deadline:
+            kind = "deadline"
+            for run in pending.values():
+                _query_end(run)
+            break
+        if pending:
+            time.sleep(DETECT_TICK)
+    parts = [f"{g} {values[g]} s ({duration[g]} ms)" if g in values else f"{g} no answer "
+             f"({duration[g]} ms)" for g in duration]
+    if kind == "deadline":
+        parts += [f"{g} no answer until the deadline" for g in pending]
+    elif kind == "immediate":
+        parts += ["immediate", *(f"{g} not waited for" for g in pending)]
+        _STRAGGLERS.update(pending)
+    _CHOICE.update(kind=kind, begin=begin, deadline=deadline, device=None, value=None)
     if not values:
-        log.info("Device choice: no device answers")
+        log.info("Device choice: no device answers%s", f" ({', '.join(parts)})" if parts else "")
         return None
     device, seconds = min(values.items(), key=lambda w: w[1])
-    log.info("Device choice: %s", ", ".join(f"{g} {s} s" for g, s in values.items()))
-    return device if seconds <= limit else None
+    log.info("Device choice: %s", ", ".join(parts))
+    chosen = device if seconds <= limit else None
+    _CHOICE.update(device=chosen, value=seconds)
+    return chosen
+
+
+def stragglers_collect() -> None:
+    """After an immediate choice collect and log the queries not waited for, until the
+    deadline of the choice; if a straggler reports a shorter time than the chosen device, the
+    old rule (wait for all) would have chosen it: line "missed"."""
+    deadline = _CHOICE.get("deadline", 0.0)
+    begin = _CHOICE.get("begin", 0.0)
+    chosen, value = _CHOICE.get("device"), _CHOICE.get("value")
+    while _STRAGGLERS:
+        for device, run in list(_STRAGGLERS.items()):
+            if run.poll() is None:
+                continue
+            del _STRAGGLERS[device]
+            ms = round((time.monotonic() - begin) * 1000)
+            seconds = _idle_read(run)
+            if seconds is None:
+                log.info("Device choice late: %s no answer (%d ms)", device, ms)
+                continue
+            log.info("Device choice late: %s %d s (%d ms)", device, seconds, ms)
+            if value is not None and seconds < value:
+                log.warning("Device choice immediate missed: %s %d s, chosen %s %d s", device,
+                            seconds, chosen, value)
+        if _STRAGGLERS and time.monotonic() >= deadline:
+            for device, run in _STRAGGLERS.items():
+                _query_end(run)
+                log.info("Device choice late: %s no answer until the deadline", device)
+            _STRAGGLERS.clear()
+        elif _STRAGGLERS:
+            time.sleep(DETECT_TICK)
 
 
 def state_dir() -> Path:
@@ -1701,7 +1808,7 @@ def play(job: dict) -> int:
         """The line of this process, once: right after the handover or at the exit."""
         if clock is not None and not clock.written:
             clock.written = True
-            clock.line("play", path=path, device=status.get("device"))
+            clock.line("play", path=path, device=status.get("device"), choice=status.get("choice"))
 
     if clock is not None and not WINDOWS:
         def ended(signum, frame):
@@ -1719,6 +1826,7 @@ def play(job: dict) -> int:
         if devices():
             device = choose_device(devices())
             status["device"] = device or "none"
+            status["choice"] = _CHOICE.get("kind")
             if clock is not None:
                 clock.mark("devices")
             if device is None:
@@ -1843,7 +1951,8 @@ def play(job: dict) -> int:
                     worker.join(timeout=2)
                 if clock is not None:
                     clock.mark("done")
-                    clock.line("done", outcome=outcome, device=status.get("device"))
+                    clock.line("done", outcome=outcome, device=status.get("device"),
+                               choice=status.get("choice"))
     finally:
         # An exit without its own line, such as an exception before the handover
         report("error")
@@ -1854,6 +1963,9 @@ def play(job: dict) -> int:
                     _playing_path().unlink()
             except OSError:
                 pass
+        # Last and without a mark: the sound is handed over or played, a stop word no longer
+        # needs this process. Waits at most until the deadline of the choice
+        stragglers_collect()
     return 0
 
 
@@ -3847,9 +3959,11 @@ def _with_period(text: str) -> str:
 
 
 def question_sentence(payload: dict) -> str:
-    """Announcement for the PreToolUse hook: for AskUserQuestion the first question with
-    numbered options, so that one can answer with the number key; for ExitPlanMode PLAN. Too
-    long or with suspected credentials: QUESTION. Empty for another tool."""
+    """Announcement for the PreToolUse hook: for AskUserQuestion the first question if it has
+    at most QUESTION_WHOLE_MAX characters, otherwise its topic (header) or without a topic
+    QUESTION; then the numbered options, so that one can answer with the number key. For
+    ExitPlanMode PLAN. Too long, without a question or with suspected credentials: QUESTION
+    alone. Empty for another tool."""
     tool = str(payload.get("tool_name") or "")
     if tool == "ExitPlanMode":
         return PLAN
@@ -3859,14 +3973,22 @@ def question_sentence(payload: dict) -> str:
     questions = values.get("questions") if isinstance(values, dict) else None
     first = questions[0] if isinstance(questions, list) and questions else None
     question = _speakable(first.get("question")) if isinstance(first, dict) else ""
+    question = CHOICE_MARK.sub("", question)
     if not question:
         return QUESTION
-    parts = [f"Claude asks: {_with_period(question)}"]
     options = first.get("options")
     options = options if isinstance(options, list) else []
     names = [RECOMMENDED.sub(", recommended", _speakable(o.get("label")))
              for o in options if isinstance(o, dict)]
-    if names and len(names) <= len(ORDINALS) and all(names):
+    readable = bool(names) and len(names) <= len(ORDINALS) and all(names)
+    if len(question) <= QUESTION_WHOLE_MAX:
+        parts = [f"Claude asks: {_with_period(question)}"]
+    else:
+        topic = _speakable(first.get("header")).rstrip(".:")
+        if not topic and not readable:
+            return QUESTION
+        parts = [f"{QUESTION_TOPIC} {topic}." if topic else QUESTION]
+    if readable:
         parts += [f"{ORDINALS[i]}: {_with_period(n)}" for i, n in enumerate(names)]
     else:
         parts.append("The options are in the window.")

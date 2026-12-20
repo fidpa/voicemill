@@ -71,6 +71,13 @@ class Key(unittest.TestCase):
             (dir / "narrator.txt").write_text("Another reference text.", encoding="utf-8")
             self.assertNotEqual(self.v.key(**self.args), previous)
 
+    def test_run_on_does_not_change_the_key(self):
+        # The speech service computes without run-on; the filler word of qwen.py must not make
+        # the stock compute anew
+        previous = self.v.key(**self.args)
+        with unittest.mock.patch.object(self.v.qwen, "RUN_ON", "Other."):
+            self.assertEqual(self.v.key(**self.args), previous)
+
     def test_without_mlx_audio_the_key_stays_computable(self):
         self.v.compute_path.cache_clear()
         self.addCleanup(self.v.compute_path.cache_clear)

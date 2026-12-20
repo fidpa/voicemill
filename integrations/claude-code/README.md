@@ -228,9 +228,14 @@ press postpones the deadline, in interfaces based on the Agent SDK not
 registered, it says "Claude has a question for you." for a question, without the question.
 
 **What the announcement contains.** `question` speaks the first question with numbered options,
-so that you can answer with the number key. With more than four options it names only the
-question and "The options are in the window.", for further questions their number. If the
-announcement is longer than 400 characters, it speaks "Claude has a question for you."
+so that you can answer with the number key. A question over 120 characters it does not speak,
+only its topic from the field `header`: "Claude asks about Color.", without a topic "Claude has a
+question for you." The marks "(SC)" and "(MC)" at the end of a question it does not speak. While
+a question sounds, the answers of other sessions wait; in Stimmwerk from 2026-12-08 to
+2026-12-18 questions sounded with a median of 29 s, and 40 % of the waiting time in the service
+lay behind them. With more than four options it says "The options are in the window." instead
+of them, for further questions their number. If the announcement is longer than 400 characters,
+it speaks "Claude has a question for you."
 `approval` names what the approval is for (command, file, web page, tool of an MCP server) and
 the description Claude passes along with the call, up to 150 characters. The command, a path or
 an address it never speaks.
@@ -520,7 +525,8 @@ the full path, the hook would not find `~/bin/player`.
 project speak with its voice, all others with `SPEAK_VOICE`. Project is the directory name that
 the announcement also names (last part of `CLAUDE_PROJECT_DIR`), in upper or lower case. Six
 voices come with the repo, `colleague`, `coworker`, `devotional`, `lecturer`, `narrator` and `marketing`; your own go
-into `voices/`. The announcement "From <Project>." stays unless `SPEAK_ANNOUNCE=0` turns it off.
+into `voices/`. Conversation mode does not know voices from the private folder
+(`~/.config/voicemill/voices/`, README, "Your own voice"). The announcement "From <Project>." stays unless `SPEAK_ANNOUNCE=0` turns it off.
 `check` reports a part without `=` or a voice that does not exist in `voices/` as an error; the
 hook then speaks with `SPEAK_VOICE` instead of staying silent. In remote mode neither of the two
 checks the voice, because it lies in `voices/` on the Mac from `SPEAK_REMOTE`. The line belongs
@@ -728,10 +734,14 @@ devices that may play it, as ssh targets; `here` stands for the device Claude Co
 
 Before every answer the hook asks the devices in parallel how long the last input at keyboard
 or mouse is ago (macOS: `ioreg`, Linux with GNOME: Mutter IdleMonitor via D-Bus, Windows only
-for `here`: GetLastInputInfo), and plays on the one used last. If all are unused for longer than `SPEAK_IDLE` seconds (default 1800), the
-answer stays silent: then someone works elsewhere, say on the phone, and no computer should
-speak into an empty room. A sleeping device does not answer and delays the answer by at most
-six seconds.
+for `here`: GetLastInputInfo), and plays on the one used last. If a device reports at most ten
+seconds since the last input, it applies immediately, without waiting for the others: whoever is
+typing right now sits there. In Stimmwerk from 2026-12-08 to 2026-12-18 this hit 63 % of the
+answers on the main device; the choice then took about 40 ms instead of a median of 220 ms, and
+never was a second device used within 60 s at the same time. If all are unused for longer than
+`SPEAK_IDLE` seconds (default 1800), the answer stays silent: then someone works elsewhere, say
+on the phone, and no computer should speak into an empty room. A sleeping device does not answer
+and delays the answer by at most six seconds, unless another device is in use right now.
 
 | Case | Setting |
 |---|---|
@@ -1093,9 +1103,9 @@ itself. The hook gives it an ID (environment `SPEAK_CHAIN`, to the service as th
 and writes moments in milliseconds:
 
 - **`playback.log`:** a line `Chain:` of the hook (stdin read, waiting for the transcript with
-  its outcome, handover), with device choice one of the background process (device choice,
-  waiting for `playback.lock`, call of `speak.sh`, path), on the way over another device one
-  more at the end. Text and values from `tool_input` do not go into it, only name and ID of the
+  its outcome, handover), with device choice one of the background process (device choice with
+  its kind `choice`: `immediate`, `all` or `deadline`, waiting for `playback.lock`, call of
+  `speak.sh`, path), on the way over another device one more at the end. Text and values from `tool_input` do not go into it, only name and ID of the
   tool call.
 - **`speech_service.log`:** per job a line `Received:` and exactly one end line `Job:` with
   `reason` (done, aborted, paused, silent, stopped, superseded, expired, error) and the moments
@@ -1147,7 +1157,7 @@ service on another device writes its own log without the ID of this hook.
 | The speech marker is visible in the window | the terminal does not hide HTML comments | display only; in apps like T3 Code it is invisible, except with `marker on` |
 | `marker on`, but no line with 🔊 in T3 Code | hook MessageDisplay missing, Claude Code older than 2.1.152, or the marker stands in a quote or after an open comment | `check` (line `Marker`), `register --display` |
 | Remote mode: no sound | Mac not reachable, ssh asks for a password, or no player found | read `playback.log`; `echo "This is a sentence from the Mac." \| ssh <MAC> '<REPO>/speak.sh --deliver -' \| <player>` by hand |
-| Device choice: sound on the wrong device or none | idle times other than expected, device does not answer, or all over `SPEAK_IDLE` | read the line `Device choice:` in `playback.log` |
+| Device choice: sound on the wrong device or none | idle times other than expected, device does not answer, all over `SPEAK_IDLE`, or two devices in use at the same time (then the one that answers first applies) | read the lines `Device choice:` in `playback.log`, with idle time and answer time per device; `Device choice immediate missed` names a device that was unused for less time than the one chosen immediately |
 | `playback.log`: `Playback on … aborted after … (upper limit)`, `Player ssh ended with 255` or `speak.sh on … did not end … after the player, ended` | The device fell asleep during playback, or the connection broke. ssh gives up after about 15 s, otherwise the playback ends at the latest at the upper limit (two minutes plus a quarter second per character) | nothing to do, the next answer plays again; if it happens often, check the sleep settings of the device |
 | Device choice: device chosen, but nothing to hear | The player takes the default output of the device, such as a monitor instead of the built-in speakers | switch the output on the device (macOS: System Settings > Sound > Output) |
 | The first sound does not come earlier, although mlx-audio 0.6.4 or later is installed | Tempo not 1.0, first job after loading, or the service last computed too slowly | `SPEAK_TEMPO=1.0`; the line `Job:` in the log of the service shows `first_streamed` and `stream_factor` |

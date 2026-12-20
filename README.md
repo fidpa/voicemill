@@ -34,7 +34,7 @@ voicemill combines a natural voice that runs entirely on the Mac with a read-alo
 - **Quieter breaths:** The synthetic voice breathes in audibly. A detection model trained on breathing finds the breaths and lowers them by 18 dB without cutting anything out.
 - **Check beforehand:** `tools/check.py` shows spots that usually need rework and estimates length and compute time.
 - **Resume after an abort:** Finished chunks are kept. The same call continues at the first missing chunk after an abort.
-- **Speak right away:** `speak.sh` speaks short texts straight out of the speaker, sentence by sentence, via a service that keeps the model loaded. With the tempo 1.0 of conversation mode it streams every sentence in blocks, and the first sound comes after about 0.8 seconds (measured in Stimmwerk) instead of after the whole first sentence. Meant for the answers of an AI assistant, see [Speak right away instead of narrating](#speak-right-away-instead-of-narrating); conversation mode is built on it.
+- **Speak right away:** `speak.sh` speaks short texts straight out of the speaker, sentence by sentence, via a service that keeps the model loaded. With the tempo 1.0 of conversation mode it streams every sentence in blocks, and the first sound comes after 0.7 to 0.9 seconds (measured in Stimmwerk) instead of after the whole first sentence. Meant for the answers of an AI assistant, see [Speak right away instead of narrating](#speak-right-away-instead-of-narrating); conversation mode is built on it.
 - **Setup with Claude:** If you use Claude Code, it can guide you through setup, a listening test and long runs. The guide for that is at the end of this file.
 
 ## Known limitations
@@ -115,7 +115,7 @@ The first call downloads the speech models and therefore takes a few minutes lon
 
 If a text file contains many abbreviations, send it through the read-aloud text first: `.venv/bin/python tools/readaloud.py text.txt`. The read-aloud text makes one paragraph of every numbered chapter ("1 Introduction"). If the text has no such headings, it becomes a single paragraph.
 
-**Duration** (measured with German text in Stimmwerk): on a Mac mini M4 Pro about 2.6 seconds of audio come out per second of compute time. Rule of thumb at tempo 1.2: audiobook minutes are about words divided by 150, compute minutes about words divided by 325. A MacBook Pro M1 with 16 GB was about three times slower. The English samples of the voices came out at similar rates (for example 26 s of audio in 10 s of compute time, Mac mini M4 Pro, 2026-11-28), but a long English text has not been timed yet.
+**Duration** (measured with German text in Stimmwerk): on a Mac mini M4 Pro about 2.6 seconds of audio come out per second of compute time. Rule of thumb at tempo 1.2: audiobook minutes are about words divided by 150, compute minutes about words divided by 325. A MacBook Pro M1 with 16 GB was about three times slower. The English samples of the voices came out at similar rates (for example 26 s of audio in 10 s of compute time, Mac mini M4 Pro, 2026-11-28), but a long English text has not been timed yet. All of this was measured before the [run-on at the sentence end](#what-happens-when-narrating), which in Stimmwerk costs about 15 % more compute time.
 
 Let long texts run overnight. `caffeinate -i ./narrate.sh long-text.txt` keeps the Mac from sleeping. With a MacBook connect the power adapter and leave the lid open.
 
@@ -134,7 +134,8 @@ Usage:
   ./narrate.sh [-v VOICE] [-t TEMPO] [-o OUTPUT.mp3] [-z TIMINGS.json] [--keep-breath] FILE [FILE ...]
 
 Options:
-  -v, --voice NAME    voice from voices/ (default: narrator; -l lists all)
+  -v, --voice NAME    voice from voices/ or the private folder (default: narrator;
+                      -l lists all)
   -t, --tempo FACTOR  speaking tempo, 0.5 to 2.0 (default: 1.20, about 150 words per minute)
   -o, --output FILE   output path (only with exactly one input file)
   -z, --timings FILE  start and end of every spoken chunk as JSON, in seconds
@@ -144,6 +145,9 @@ Options:
   -h, --help          this help
 
 Input: .txt directly | .md .docx .odt .epub via pandoc | .pdf via tools/readaloud.py
+
+Private folder: $VOICEMILL_VOICES, else ~/.config/voicemill/voices (NAME.wav and NAME.txt).
+With the same name, voices/ applies.
 ```
 
 ### Speak right away instead of narrating
@@ -187,6 +191,7 @@ From inside a macOS sandbox (such as the shell tool of an AI agent) the service 
 
 1. **Read-aloud text (PDF only):** `tools/readaloud.py` takes the running text from the PDF and prepares it as described under [Features](#features). The read-aloud text lands as `<name>_readaloud.txt` next to the PDF. **If this file is already there, `narrate.sh` uses it unchanged.** That way corrections by hand are kept. To regenerate it, delete the file.
 2. **Narration:** The voice reads the text in chunks of up to 450 characters, split at sentence ends. The model produces longer chunks unreliably. If the model finds no end for a chunk or delivers no audio, `qwen.py` tries the chunk a second time and otherwise stops with an error.
+   **Sentence end with a run-on:** At the end of a chunk the model cuts off the last sound; the sound falls to silence within 10 to 40 ms instead of 40 to 100 ms as between two sentences. Therefore it speaks the filler word "Yes." behind every chunk, and `qwen.py` cuts in the pause before it. If the pattern does not fit (filler word too short, too long or without a pause before it), two new attempts follow, then the way without the filler word; the summary at the end names these chunks. Stimmwerk measured this with German text and the filler word "Ja."; it costs about 15 % more compute time there (2026-12-19: 177 s instead of 153 s for 294 s of audio). With English text the filler word "Yes." has not been measured yet.
 3. **Lower the breaths:** `tools/breath.py` detects the breaths and makes them 18 dB quieter. The pauses stay just as long.
 4. **Tempo and MP3:** The German voices of Stimmwerk speak about 125 words per minute by themselves. `narrate.sh` speeds up to 1.2 times when converting to MP3, so about 150 words per minute, a common audiobook tempo. The pitch stays the same. The words per minute of the English voices are not measured yet.
 
@@ -210,7 +215,9 @@ Every voice consists of two files in `voices/`: a recording `<name>.wav` of 10 t
 
 - **Your own recording:** quiet room, even speech, no reverb, no music, a fully spoken word at the end. Mono, 24 kHz, for example with `ffmpeg -i raw.m4a -ac 1 -ar 24000 voices/myvoice.wav`.
 - **Someone else's voice only with permission** of that person.
+- **Private folder for voices that do not belong in the repo**, such as the clone of a real person: `~/.config/voicemill/voices/` (under `$XDG_CONFIG_HOME` if set), or a folder in `$VOICEMILL_VOICES`. It holds the same two files. `narrate.sh -v <name>` and `narrate.sh -l` find them, as does the speech service via `./speak.sh -v <name>`. If a name is in both folders, `voices/` applies, and the log warns. Private voices do not appear in the menu of the app or in conversation mode; both read only `voices/`.
 - **Do not edit the recording.** In Stimmwerk, replacing the breaths in the recording by silence gave audibly worse sentence endings. `breath.py` lowers the breaths later anyway.
+- **Exception: a recording with background noise**, such as the sound of a video. The cloned voice takes over the noise, and the run-on at the sentence end (see [What happens when narrating](#what-happens-when-narrating)) then finds no pause below −45 dB. Measured on Stimmwerk on 2026-12-20 with a 17-second excerpt from a lecture video and a sample text of 12 chunks: in the original recording the run-on applied in no chunk, denoised in 6, denoised with a noise gate in 10 (`ffmpeg -af "afftdn=nr=24:nf=-50:tn=1,agate=threshold=0.01:ratio=9:attack=5:release=120:range=0.003"`). The gate also dampens the breaths of the recording; the listener accepted the voice anyway. The summary of `narrate.sh` names the chunks without run-on; if there are many, it is usually the noise.
 
 The six voices that come with voicemill were made with the model `mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit` from a description, the first four on 2026-11-28, `colleague` and `coworker` on 2026-11-30; the text in `voices/<name>.txt` was spoken. Each description also contained "clear pronunciation in a neutral American accent"; the quotes below leave that phrase out. At least two valid candidates per voice were made, and the better one was chosen by ear.
 
@@ -354,6 +361,8 @@ If the user wants to hear answers spoken instead of producing an audiobook, the 
 | `ffmpeg missing` / `pandoc missing` | `brew install ffmpeg` or `pandoc`, on Linux `sudo apt install` |
 | `cudaMallocAsync … out of memory` (Linux) | The graphics card is full, usually the speech service still holds the model. `./speak.sh --quit`, then `narrate.sh` again |
 | `Voice '…' missing` | take a name from `narrate.sh -l` |
+| `Voice … is in … and …; voices/ applies` | The name is in `voices/` and in the private folder. Rename the private voice, otherwise the one from `voices/` speaks |
+| Many `chunks without run-on` in the summary | Usually the recording of the voice is noisy; see [Your own voice](#your-own-voice), "a recording with background noise". Without the run-on, sentence ends sound harder, and every such chunk costs up to four times the compute time |
 | `Token limit reached …` or `No audio for chunk …`, then `Chunk … failed after 2 attempts, stopping` | The model could not cope with a spot. The message shows the start of the chunk: rephrase the spot in the text (often garbled characters or a very long list; for PDFs in `<name>_readaloud.txt`), then repeat the same call. It takes over the finished chunks before it |
 | `Aborted, … chunks are finished` | The run was interrupted. The same call resumes at the first missing chunk |
 | Download error on the first run | check the internet connection, start again |
@@ -371,7 +380,9 @@ These ways were tested and dropped while building Stimmwerk. Do not suggest them
 - **Producing the voice from a description for every text chunk** (the VoiceDesign model directly): the voice changes from chunk to chunk, and whole sentences dropped out. That is why a fixed recording is cloned.
 - **Filtering breath by volume** (lowering or cutting quiet spots): sounded choppy and damaged quiet word endings. Hence the trained detection model and lowering only.
 - **Muting the breaths in the reference recording:** less breath, but worse sentence endings.
-- **Punctuation like "…" at the end of a chunk,** so that the last word fades out cleanly: made the ending shorter instead.
+- **Punctuation like "…" at the end of a chunk,** so that the last word fades out cleanly: made the ending shorter instead. A period instead of no punctuation does not change the cut-off either (2026-12-19).
+- **Producing chunks with a hard end again** and keeping the softest one (measured by the loudness of the last 60 ms): only halved the hard ends, the listener still noticed them. The cut-off is the rule, not the outlier. Hence the run-on with a filler word (2026-12-19).
+- **The breath attenuation as the cause of hard ends:** raw and attenuated end the same, `breath.py` does not touch the end.
 - **Livelier voice descriptions and a higher temperature** against the uniform delivery: no measurable gain.
 - **The Piper speech engine:** much faster, but wooden. voicemill does not contain the Piper branch of Stimmwerk.
 

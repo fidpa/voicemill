@@ -85,7 +85,7 @@ removes the line from the settings file. Another value stands as an entry of its
 invalid one without a check mark and with a pointer to "Check". The sample in the menu speaks
 with the voice and tempo that apply, and plays once after a tempo is chosen. The listening test
 of the setup speaks at 1.0. Only with 1.00 does the service stream, then the first sound comes
-after about 0.8 s (measured in Stimmwerk) instead of after the whole first sentence
+after 0.7 to 0.9 s (measured in Stimmwerk) instead of after the whole first sentence
 (`integrations/claude-code/README.md`, "Streaming").
 
 Limits: what is changed in the terminal with `set` shows in the menu only after the app restarts.

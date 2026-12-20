@@ -71,9 +71,9 @@ def key(text: str, voice: str, tempo: float, louder: float, keep_breath: bool,
     """Checksum over everything that determines the sound of a recording. qwen.sound_key hashes
     model, WAV and text of the voice on every call; a replaced voice so gives new recordings.
     tempo_path: ffmpeg, wsola or none; breath_ident: state of the breath detection, if lowered."""
-    wav = qwen.VOICES_DIR / f"{voice}.wav"
-    ref_text = (qwen.VOICES_DIR / f"{voice}.txt").read_text(encoding="utf-8").strip()
-    parts = (FORMAT, qwen.sound_key(wav, ref_text, keep_breath), compute_path(),
+    wav = qwen.voice_path(voice)
+    ref_text = wav.with_suffix(".txt").read_text(encoding="utf-8").strip()
+    parts = (FORMAT, qwen.sound_key(wav, ref_text, keep_breath, run_on=False), compute_path(),
              "" if keep_breath else breath_ident, f"{tempo:.2f}", f"{louder:.1f}", tempo_path,
              text)
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()

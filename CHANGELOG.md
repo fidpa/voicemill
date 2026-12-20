@@ -5,6 +5,52 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-20: Private voices, softer sentence ends, device choice without waiting
+
+Ported from Stimmwerk v0.47.0 to v0.50.0.
+
+### Added
+
+- **Private folder for voices outside the repo.** Voices that do not belong in a public repo,
+  such as the clone of a real person with their permission, go into
+  `~/.config/voicemill/voices/` (under `$XDG_CONFIG_HOME` if set) or into a folder from
+  `$VOICEMILL_VOICES`. `narrate.sh`, `qwen.py`, the stock and the speech service find them via
+  `qwen.voice_path` and `qwen.voices`. If a name is in both folders, `voices/` applies, and the
+  log warns once. The menu of the app and conversation mode keep reading only `voices/`.
+  `narrate.sh -l` shows no "*" for an empty or missing folder.
+
+### Changed
+
+- **Sentence end with a run-on when narrating.** At the end of a chunk the model cut off the
+  last sound, which sounded choppy. Now it speaks the filler word "Yes." behind every chunk, and
+  `qwen.py` cuts in the pause before it; the last 20 ms of every chunk are faded out. If the
+  pattern does not fit, two new attempts follow, then the way without the filler word. The
+  summary names these chunks. In Stimmwerk this costs about 15 % more compute time; with English
+  text it has not been measured yet. A folder `*.chunks/` from before is not taken over but
+  computed anew. The speech service stays without the run-on, there the time until the first
+  sound counts.
+- **A device that is being typed on applies at once in the device choice.** With
+  `SPEAK_DEVICES` the hook asks all devices for the time since the last input before every
+  answer and used to wait until all had answered. In Stimmwerk that cost about 220 ms even when
+  the choice fell on the own device anyway, and 4 s while another device slept. Now a device that reports at most 10 s plays at once, without waiting for the others (at most
+  `SPEAK_IDLE`, if smaller). The queries not waited for are collected by the background process
+  after the handover and written to `playback.log`; if one of these devices was unused for less
+  time than the chosen one, the line says "Device choice immediate missed". Whoever uses two
+  devices at the same time hears the answer on the one that answers first, usually the own one.
+- **The line "Device choice:" names the answer time per device in milliseconds**, the chain the
+  field `choice` (`immediate`, `all` or `deadline`), and `tools/chain.py` splits the device
+  choice by it.
+- **A long question names only its topic.** The hook `question` used to speak every question in
+  full before announcing the options. Now a question sounds in full only up to 120 characters.
+  For a longer one it says "Claude asks about" and the topic from the field `header` of the
+  question, without a topic "Claude has a question for you." The options follow as before. The
+  marks "(SC)" and "(MC)" at the end of a question are no longer spoken.
+- **Before a question the speech marker has at most one short sentence** (`speak.md`), and the
+  topic of a question should name the matter in one or two words. While a question sounds, the
+  answers of other sessions wait.
+- **The figures for the first sound when streaming are unified** to the measured range of 0.7 to
+  0.9 s.
+
 ## [0.13.0] - 2026-12-18: First sound sooner by streaming, answered questions fall silent, failing audio output reported
 
 Ported from Stimmwerk v0.44.0 to v0.47.0.
@@ -765,6 +811,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.14.0]: https://github.com/fidpa/voicemill/releases/tag/v0.14.0
 [0.13.0]: https://github.com/fidpa/voicemill/releases/tag/v0.13.0
 [0.12.0]: https://github.com/fidpa/voicemill/releases/tag/v0.12.0
 [0.11.0]: https://github.com/fidpa/voicemill/releases/tag/v0.11.0

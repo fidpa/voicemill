@@ -286,6 +286,9 @@ def evaluate(hooks: list[dict], received: list[dict], ends: list[dict],
         if play is not None and "device_choice" in links:
             series.setdefault(("device_choice", f"device {play.get('device')}"), []).append(
                 links["device_choice"])
+            # Kind of choice since v0.14.0: immediate, all or deadline; older lines carry no field
+            series.setdefault(("device_choice", f"choice {play.get('choice') or 'unknown'}"),
+                              []).append(links["device_choice"])
         if end is not None and "first_chunk" in links:
             chars = _number(end, "first_chars") or 0
             bucket = ("stock" if end.get("first_stock") else

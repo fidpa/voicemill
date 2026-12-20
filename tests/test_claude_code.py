@@ -30,7 +30,13 @@ sys.path.insert(0, str(SCRIPT.parent))
 # kept running this way for 20 minutes each). The class Prestart turns it on again for itself
 os.environ["SPEAK_PRESTART"] = "0"
 
-from claude_speak import announcement, audible, secret_suspected, spoken_text  # noqa: E402
+from claude_speak import (  # noqa: E402
+    QUESTION_WHOLE_MAX,
+    announcement,
+    audible,
+    secret_suspected,
+    spoken_text,
+)
 
 # How the context of the SessionStart hook stands in the transcript of a session
 START = {"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [
@@ -990,6 +996,43 @@ class Hook(unittest.TestCase):
         self.assertEqual(self._wait("question", "AskUserQuestion", values),
                          "Claude asks: Which color? First: Red, recommended. Second: Blue. "
                          "You can choose several. There are two more questions in the window.")
+
+    def test_long_question_names_its_topic(self):
+        # Up to QUESTION_WHOLE_MAX characters the question sounds whole, above it only the field
+        # header; the marks (SC) and (MC) never sound along and do not count toward the length
+        values = json.loads(json.dumps(COLOR))
+        limit = QUESTION_WHOLE_MAX
+        values["questions"][0]["question"] = "x" * (limit - 1) + "? (SC)"
+        self.assertEqual(self._wait("question", "AskUserQuestion", values),
+                         f"Claude asks: {'x' * (limit - 1)}? First: Red, recommended. "
+                         "Second: Blue.")
+        values["questions"][0]["question"] = "x" * limit + "? (MC)"
+        values["questions"][0]["multiSelect"] = True
+        self.assertEqual(self._wait("question", "AskUserQuestion", values),
+                         "Claude asks about Color. First: Red, recommended. Second: Blue. "
+                         "You can choose several.")
+
+    def test_long_question_without_topic(self):
+        values = json.loads(json.dumps(COLOR))
+        values["questions"][0]["question"] = "Long " * 30
+        del values["questions"][0]["header"]
+        self.assertEqual(self._wait("question", "AskUserQuestion", values),
+                         "Claude has a question for you. First: Red, recommended. Second: Blue.")
+        # Without a topic and without readable options only the fixed sentence remains
+        values["questions"][0]["options"] = []
+        self.assertEqual(self._wait("question", "AskUserQuestion", values),
+                         "Claude has a question for you.")
+
+    def test_limit_of_the_question_as_in_speak_md(self):
+        text = (SCRIPT.parent / "speak.md").read_text(encoding="utf-8")
+        self.assertIn(f"longer than {QUESTION_WHOLE_MAX} characters", text)
+
+    def test_topic_with_credentials_speaks_fixed_sentence(self):
+        values = json.loads(json.dumps(COLOR))
+        values["questions"][0]["question"] = "Long " * 30
+        values["questions"][0]["header"] = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        self.assertEqual(self._wait("question", "AskUserQuestion", values),
+                         "Claude has a question for you.")
 
     def test_question_without_readable_options_names_the_window(self):
         values = {"questions": [{"question": "Which `file`?",
@@ -3305,9 +3348,10 @@ class SessionStart(unittest.TestCase):
 
 
 class DeviceChoice(unittest.TestCase):
-    """SPEAK_DEVICES: a fake ssh reports per device the idle time from IDLE_<device>
-    and writes what a player there would get to sound.<device>; a fake ioreg reports the
-    idle time of this device, a fake speak.sh computes here."""
+    """SPEAK_DEVICES: a fake ssh reports per device the idle time from IDLE_<device>,
+    after SLEEP_<device> seconds, and writes what a player there would get to sound.<device>;
+    a fake ioreg reports the idle time of this device, a fake speak.sh computes
+    here."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="devices"))
@@ -3320,7 +3364,9 @@ class DeviceChoice(unittest.TestCase):
                        'second_last=""; last=""\n'
                        'for a; do second_last="$last"; last="$a"; done\n'
                        'case "$last" in\n'
-                       '  *HIDIdleTime*) eval "printf \'%s\' \\"\\${IDLE_$second_last:-}\\"";;\n'
+                       '  *HIDIdleTime*) eval "delay=\\"\\${SLEEP_$second_last:-}\\""\n'
+                       '    if [ -n "$delay" ]; then sleep "$delay"; fi\n'
+                       '    eval "printf \'%s\' \\"\\${IDLE_$second_last:-}\\"";;\n'
                        '  *--deliver*) cat > /dev/null; printf PCM;;\n'
                        '  *ffplay*) cat > "$SOUND.$second_last";;\n'
                        'esac\n',
@@ -3419,13 +3465,16 @@ class DeviceChoice(unittest.TestCase):
 
     def test_chain_when_delivering(self):
         chain_file = self.tmp / "chain.txt"
-        self._stop(SPEAK_DEVICES="here office", IOREG_NS="100000000000", IDLE_office="3",
+        # office 30 s, not fresh: otherwise the order of the answers would decide on immediate
+        self._stop(SPEAK_DEVICES="here office", IOREG_NS="100000000000", IDLE_office="30",
                    CHAIN_FILE=str(chain_file))
         self.assertTrue(self._wait(lambda: self._part("done")))
         [hook], [line], [done] = (self._part("hook"), self._part("play"),
                                   self._part("done"))
         self.assertEqual((line["path"], line["device"], done["outcome"]),
                          ("deliver", "office", "done"))
+        # None freshly used: waited for all
+        self.assertEqual((line["choice"], done["choice"]), ("all", "all"))
         self.assertEqual({line["chain"], done["chain"]}, {hook["chain"]})
         self.assertLessEqual(line["lock_ms"], line["call_ms"])
         self.assertEqual(chain_file.read_text(encoding="utf-8").split()[0], hook["chain"])
@@ -3499,6 +3548,85 @@ class DeviceChoice(unittest.TestCase):
         import claude_speak
         with mock.patch.dict(os.environ, self.env):
             self.assertIsNone(claude_speak.choose_device(["asleep"]))
+
+    # --- Choose immediately whoever is in use right now ----------------------------------
+
+    def _choose(self, **env: str) -> tuple[str | None, float, list[str]]:
+        """choose_device(["here", "office"]) in this process: result, duration in s and the
+        lines of the log, stragglers collected."""
+        import claude_speak
+        with mock.patch.dict(os.environ, {**self.env, **env}), \
+                self.assertLogs("claude_speak", level="INFO") as log:
+            begin = time.monotonic()
+            device = claude_speak.choose_device(["here", "office"])
+            duration = time.monotonic() - begin
+            claude_speak.stragglers_collect()
+        return device, duration, log.output
+
+    def test_freshly_used_applies_immediately(self):
+        import claude_speak
+        device, duration, lines = self._choose(IOREG_NS="2000000000", IDLE_office="3",
+                                               SLEEP_office="2")
+        self.assertEqual(device, "here")
+        self.assertLess(duration, 1.5)
+        self.assertEqual(claude_speak._CHOICE["kind"], "immediate")
+        text = "\n".join(lines)
+        self.assertIn("immediate, office not waited for", text)
+        self.assertIn("Device choice late: office 3 s", text)
+        self.assertNotIn("missed", text)
+        self.assertEqual(claude_speak._STRAGGLERS, {})
+
+    def test_without_fresh_input_waits_for_all(self):
+        import claude_speak
+        device, duration, lines = self._choose(IOREG_NS="100000000000", IDLE_office="3",
+                                               SLEEP_office="0.5")
+        self.assertEqual(device, "office")
+        self.assertGreaterEqual(duration, 0.5)
+        self.assertEqual(claude_speak._CHOICE["kind"], "all")
+        self.assertNotIn("Device choice late", "\n".join(lines))
+
+    def test_missed_if_the_straggler_is_unused_for_less_time(self):
+        device, _, lines = self._choose(IOREG_NS="5000000000", IDLE_office="0",
+                                        SLEEP_office="1")
+        self.assertEqual(device, "here")
+        self.assertIn("Device choice immediate missed: office 0 s, chosen here 5 s",
+                      "\n".join(lines))
+
+    def test_speak_idle_also_limits_the_shortcut(self):
+        import claude_speak
+        device, _, _ = self._choose(IOREG_NS="7000000000", IDLE_office="5000",
+                                    SPEAK_IDLE="5")
+        self.assertIsNone(device)
+        self.assertEqual(claude_speak._CHOICE["kind"], "all")
+
+    def test_turned_off_waits_for_all(self):
+        import claude_speak
+        with mock.patch.object(claude_speak, "IDLE_IMMEDIATE", -1):
+            device, duration, _ = self._choose(IOREG_NS="2000000000", IDLE_office="300",
+                                               SLEEP_office="0.5")
+        self.assertEqual(device, "here")
+        self.assertGreaterEqual(duration, 0.5)
+        self.assertEqual(claude_speak._CHOICE["kind"], "all")
+
+    def test_deadline_ends_what_does_not_answer(self):
+        import claude_speak
+        with mock.patch.object(claude_speak, "DETECT_TIMEOUT", 0.5):
+            device, duration, lines = self._choose(IOREG_NS="100000000000", IDLE_office="3",
+                                                   SLEEP_office="3")
+        self.assertEqual(device, "here")
+        self.assertLess(duration, 2)
+        self.assertEqual(claude_speak._CHOICE["kind"], "deadline")
+        self.assertIn("office no answer until the deadline", "\n".join(lines))
+
+    def test_chain_names_the_kind_of_choice(self):
+        self._stop(SPEAK_DEVICES="here office", IOREG_NS="2000000000", IDLE_office="300",
+                   SLEEP_office="2")
+        # play collects the straggler after the handover; only then is it done
+        self.assertTrue(self._wait(lambda: self.log.exists() and "Device choice late"
+                                   in self.log.read_text(encoding="utf-8")))
+        [line] = self._part("play")
+        self.assertEqual((line["device"], line["choice"]), ("here", "immediate"))
+        self.assertLess(line["devices_ms"] - line["begin_ms"], 1000)
 
 
 class Check(unittest.TestCase):

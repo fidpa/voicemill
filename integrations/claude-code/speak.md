@@ -171,8 +171,13 @@ The listener should know without a look at the text whether they have to do some
   in between, interim messages get no marker.
 - **Before a question** (AskUserQuestion) the marker stands at the end of the text right
   before the call. The hook speaks it as soon as the question appears and then announces the
-  question with its options itself. The marker therefore does not repeat the question, it says
-  what to know before it. The answer after the question gets a marker of its own again.
+  question with its options itself. The marker therefore does not repeat the question. There it
+  has **at most one short sentence** that says what to know before it; everything else is in the
+  text. While the question sounds, the answers of other sessions wait. The answer after the
+  question gets a marker of its own again.
+- **The topic of a question** (field `header`) names the matter in English in one or two words,
+  without identifiers and numbers like "B15". If the question is longer than 120 characters,
+  the hook only says "Claude asks about" and the topic instead of it.
 
 Confirm turning it on with exactly this answer, without further explanation:
 

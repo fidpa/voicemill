@@ -54,7 +54,7 @@ Design:
       otherwise the output sounds choppy. Synthesis, check per chunk and voice clone
       come from qwen.py, so that there is only one Qwen path.
     - Streaming (BlockStream, from mlx-audio 0.6.4 on, not on Windows, only at tempo 1): Every
-      sentence comes in blocks of 0.32 s, the first sound after about 0.9 s instead of after
+      sentence comes in blocks of 0.32 s, the first sound after 0.7 to 0.9 s instead of after
       the whole first sentence. Breath and limiter compute over a window, the service starts
       the player itself, also after an underrun. Without streaming it stays for the first job
       after loading, for fixed sentences and when the service computed too slowly last
@@ -294,7 +294,7 @@ SHORT_ALONE = 20
 DUCK = "duck"
 DUCK_LEAD_IN = 0.6  # seconds of silence before a sound from the stock at the start of a job
 # Streaming (BlockStream, qwen.synthesize_stream): a chunk in blocks, the first sound comes after
-# about 0.8 s instead of after the whole chunk. Only from this version of mlx-audio on, before
+# 0.7 to 0.9 s instead of after the whole chunk. Only from this version of mlx-audio on, before
 # it the first block sounds different (mlx-audio #1067)
 STREAM_FROM = (0, 6, 4)
 # Seconds at the end that go out only with the next block, and seconds of audio already put
@@ -846,7 +846,7 @@ def plan_with_announcement(job: "Job", last_source: str, fixed_chunk=None) -> li
 
 
 def voices() -> list[str]:
-    return sorted(f.stem for f in qwen.VOICES_DIR.glob("*.wav"))
+    return qwen.voices()
 
 
 def filter_chain(tempo: float) -> str:
@@ -3408,7 +3408,8 @@ def main() -> int:
     parser.add_argument("text", nargs="?", help="text to speak; if it is missing or -, it "
                                                 "comes from stdin")
     parser.add_argument("-v", "--voice", default=qwen.DEFAULT_VOICE,
-                        help=f"voice from voices/ (default: {qwen.DEFAULT_VOICE})")
+                        help=f"voice from voices/ or {qwen.OWN_VOICES} "
+                             f"(default: {qwen.DEFAULT_VOICE})")
     parser.add_argument("-t", "--tempo", type=float, default=DEFAULT_TEMPO,
                         help=f"speaking tempo 0.5 to 2.0 (default: {DEFAULT_TEMPO})")
     # No short form: -l means --list in narrate.sh
