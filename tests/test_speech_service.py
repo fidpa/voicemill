@@ -122,6 +122,28 @@ class Postprocessing(unittest.TestCase):
         self.assertLessEqual(np.max(np.abs(loud)), 10 ** (self.s.LIMIT_DB / 20) + 1e-6)
         self.assertAlmostEqual(float(loud[rate]), 0.1 * 10 ** (6 / 20), places=4)
 
+    def test_negative_makes_quieter(self):
+        import numpy as np
+        sound = np.full(1000, 0.5, np.float32)
+        self.assertTrue(np.allclose(self.s.amplify(sound, -6.0), 0.5 * 10 ** (-6 / 20)))
+
+    def test_loudness_after_ebu_r128(self):
+        # A sine of 997 Hz at full scale has -3.01 LUFS in mono (ITU-R BS.1770)
+        import numpy as np
+        for rate in (24000, 48000):
+            sine = np.sin(2 * np.pi * 997 * np.arange(2 * rate) / rate)
+            for db in (0, -20):
+                value = self.s.loudness((sine * 10 ** (db / 20)).astype(np.float32), rate)
+                self.assertAlmostEqual(value, db - 3.01, delta=0.1)
+            # Silence does not count, a low hum hardly does
+            with_silence = np.concatenate([sine * 0.1, np.zeros(3 * rate)])
+            self.assertAlmostEqual(self.s.loudness(with_silence, rate), -23.0, delta=0.6)
+            hum = np.sin(2 * np.pi * 20 * np.arange(2 * rate) / rate)
+            self.assertLess(self.s.loudness(hum, rate), -12)
+        self.assertIsNone(self.s.loudness(np.zeros(24000, np.float32)))
+        self.assertIsNone(self.s.loudness(np.zeros(0, np.float32)))
+        self.assertIsNotNone(self.s.loudness(np.full(2400, 0.5, np.float32)))
+
     def test_tempo_without_ffmpeg_via_wsola_and_reports_it(self):
         import numpy as np
         sound = np.zeros(2400, dtype=np.float32)
@@ -1556,7 +1578,7 @@ class Supersede(unittest.TestCase):
         for x in (answer, foreign):
             self.assertFalse(x.superseded or x.over(self.service.round))
         self.assertEqual(player.buffered_samples(), 0)  # the running one is silent
-        self.assertIn("3 priority job(s)", "\n".join(log.output))
+        self.assertIn("3 job(s)", "\n".join(log.output))
 
     def test_no_flush_without_own_running_job(self):
         # Another session is playing right now: its audio stays, even if queued ones are superseded
@@ -1682,6 +1704,104 @@ class Supersede(unittest.TestCase):
         with self.assertLogs("speech_service", "INFO") as log:
             self.service._end(question, "done")
         self.assertEqual(self._end_lines(log)[0]["reason"], "done")
+
+    def _interim(self, source: str = "a", moment: int = 0, **extra):
+        return self.s.Job(text="I am taking a look.", voice="narrator", tempo=1.0,
+                          keep_breath=True, round=self.service.round, source=source,
+                          received_ms=self.T + 60_000, interim_ms=self.T + moment, **extra)
+
+    def test_interim_dropped_when_the_session_has_moved_on(self):
+        waiting, foreign = self._interim(), self._interim("b")
+        for x in (waiting, foreign):
+            self.service.jobs.put(x)
+        # Taken, but still without audio: it is dropped too
+        computing = self.service.current = self._interim(moment=1)
+        self.service._supersede(self._job(moment=10))
+        for x in (waiting, computing):
+            self.assertTrue(x.superseded and x.over(self.service.round))
+        self.assertFalse(foreign.over(self.service.round))
+        # One that the stop has overtaken ends at the take
+        late = self._interim(moment=5)
+        with self.assertLogs("speech_service", "INFO") as log:
+            self.assertFalse(self.service._take(late))
+        self.assertEqual(self._end_lines(log)[0]["reason"], "superseded")
+
+    def test_sounding_interim_plays_to_the_end(self):
+        sounding = self.service.current = self._interim()
+        sounding.times["enqueued"] = time.monotonic()
+        player = self.service.player = BufferPlayer()
+        player.queue_audio(self.np.ones(10, self.np.float32))
+        self.service._supersede(self._job(moment=10))
+        self.assertFalse(sounding.over(self.service.round))
+        self.assertEqual(player.buffered_samples(), 10)
+
+    def test_younger_interim_replaces_only_interim_sentences(self):
+        old, question, answer = (self._interim(), self._job(priority=True),
+                                 self._job(moment=1))
+        for x in (old, question, answer):
+            self.service.jobs.put(x)
+        self.service._supersede(self._interim(moment=10))
+        self.assertTrue(old.over(self.service.round))
+        for x in (question, answer):
+            self.assertFalse(x.over(self.service.round))
+        self.assertTrue(self.service._take(question))  # no boundary for later questions
+
+    def test_interim_expires(self):
+        for age, taken in ((1, True), (self.s.INTERIM_MAX + 1, False)):
+            with self.subTest(age=age), \
+                    unittest.mock.patch.object(self.s, "_ms_epoch",
+                                               return_value=self.T + age * 1000), \
+                    self.assertLogs("speech_service", "INFO") as log:
+                self.s.log.info("so that assertLogs has something without an end line too")
+                self.assertEqual(self.service._take(self._interim()), taken)
+                self.assertEqual([z["reason"] for z in self._end_lines(log)],
+                                 [] if taken else ["expired"])
+        # The same while waiting for the player of another computer
+        self.service.device_lock = unittest.mock.Mock()
+        self.service.device_lock.take.return_value = (False, "")
+        sentence = self._interim()  # T is long ago
+        self.assertFalse(self.service._lock_take(sentence))
+        self.assertTrue(sentence.abort.is_set())
+
+    def test_interim_in_the_protocol(self):
+        request = {"cmd": "speak", "text": "I am taking a look.", "source": "a",
+                   "voice": self.s.qwen.DEFAULT_VOICE}
+        for value in ("1", True, -1):
+            self.assertFalse(self.service._handle({**request, "interim": value})["ok"], value)
+        with self.assertLogs("speech_service", "INFO") as log:
+            self.assertTrue(self.service._handle({**request, "interim": self.T})["ok"])
+        self.assertIn('"interim": true', "\n".join(log.output))
+        self.service._handle({**request, "source": "", "interim": self.T})
+        self.assertEqual([(a.interim_ms, a.level_match) for a in self._order()],
+                         [(self.T, True), (0, False)])
+
+    def test_delivered_interim_is_only_level_matched(self):
+        # Whether it still applies is decided by the hook script; the service does not supersede it
+        jobs = []
+        with unittest.mock.patch.object(self.service, "_deliver",
+                                        side_effect=lambda a, conn: jobs.append(a)):
+            self.service._handle({"cmd": "speak", "text": "I am taking a look.", "source": "a",
+                                  "voice": self.s.qwen.DEFAULT_VOICE, "deliver": True,
+                                  "interim": self.T}, unittest.mock.Mock())
+        self.assertEqual([(a.interim_ms, a.level_match) for a in jobs], [(0, True)])
+
+    def test_moment_from_the_environment_only_with_deliver(self):
+        def request(*args, value="1797000000000"):
+            with unittest.mock.patch.object(self.s, "service_start", return_value=True), \
+                    unittest.mock.patch.object(self.s, "note_foreign_job",
+                                               return_value=""), \
+                    unittest.mock.patch.object(self.s, "receive", return_value=0) as deliver, \
+                    unittest.mock.patch.object(self.s, "send",
+                                               return_value={"ok": True}) as play, \
+                    unittest.mock.patch.dict(os.environ, {self.s.INTERIM_VARIABLE: value}), \
+                    unittest.mock.patch.object(sys, "argv", ["speech_service.py", *args,
+                                                             "I am taking a look."]):
+                self.s.main()
+            return (deliver if deliver.called else play).call_args.args[0]
+
+        self.assertEqual(request("--source", "a", "--deliver")["interim"], 1797000000000)
+        self.assertNotIn("interim", request("--source", "a"))
+        self.assertNotIn("interim", request("--source", "a", "--deliver", value="tomorrow"))
 
 
 class Query:
@@ -2512,6 +2632,163 @@ class ProjectMuted(ForeignHistory):
         self.assertFalse(self.file.exists())
 
 
+class Solo(ForeignHistory):
+    """Solo: a call with a project (SPEAK_ORIGIN, from a hook without solo SPEAK_PROJECT) that is
+    not in the list stays silent before the service starts; the service drops a queued job when
+    taking it, and a silent priority job pauses nothing. Inherits environment and history from
+    ForeignHistory, not its tests."""
+
+    def setUp(self):
+        super().setUp()
+        self.file = self.tmp / ".cache" / "voicemill" / self.s.SOLO_PROJECTS
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        self.file.write_text(f"{int(time.time()) + 600}\tDta agent\n", encoding="utf-8")
+        patch = unittest.mock.patch.object(self.s, "LAST_PCM", self.file.with_name("last.pcm"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    # The inherited tests would otherwise run twice
+    test_job_of_another_device = None
+    test_only_over_ssh_with_source_and_not_from_own_hook = None
+    test_replay_from_the_history_no_new_entry = None
+    test_missing_hook_script_costs_only_the_entry = None
+    test_deliver_writes_before_the_audio = None
+
+    def _main(self, *argv: str, **environment: str):
+        with unittest.mock.patch.object(sys, "argv", ["speech_service.py", *argv]), \
+                unittest.mock.patch.dict(os.environ, environment), \
+                unittest.mock.patch.object(self.s, "service_start", return_value=True) as start, \
+                unittest.mock.patch.object(self.s, "receive", return_value=0) as receive:
+            return self.s.main(), start, receive
+
+    def _job(self, service, **fields):
+        return self.s.Job(text="Hello.", voice="narrator", tempo=1.0, keep_breath=True,
+                          round=service.round, source="abc", **fields)
+
+    def test_constants_as_in_the_hook_script(self):
+        hook = self.s._hook_module()
+        self.assertEqual((hook.SOLO_PROJECTS, hook.ORIGIN_VARIABLE, hook.SOLO_RC,
+                          hook.SILENT_SOLO),
+                         (self.s.SOLO_PROJECTS, self.s.ORIGIN_VARIABLE, self.s.SOLO_RC,
+                          self.s.SILENT_SOLO))
+        # The same rule: latest deadline, key as with the project
+        now = int(time.time())
+        self.file.write_text(f"{now - 5}\ta\n{now + 600}\tDta agent\n", encoding="utf-8")
+        for name in ("a", "dta-agent", "b", ""):
+            self.assertEqual(self.s._solo_silences(name), hook.solo_silences(name), name)
+
+    def test_origin_outside_over_ssh(self):
+        rc, start, receive = self._main("--deliver", "--source", "abc", "--announce", "From B.",
+                                        "Which color?", SPEAK_ORIGIN="b")
+        self.assertEqual(rc, self.s.SOLO_RC)
+        start.assert_not_called()
+        receive.assert_not_called()
+        [entry] = self._entries()
+        self.assertEqual((entry["project"], entry["silent"], entry["text"]),
+                         ("b", "solo", "Which color?"))
+
+    def test_hook_without_solo_gets_the_known_code(self):
+        # Only the mark of a finished answer: silent, but with MUTED_PROJECT_RC
+        rc, start, _ = self._main("--deliver", "--source", "abc", "Hello.", SPEAK_PROJECT="b")
+        self.assertEqual(rc, self.s.MUTED_PROJECT_RC)
+        start.assert_not_called()
+        self.assertEqual(self._entries()[0]["silent"], "solo")
+
+    def test_in_the_solo_without_project_or_expired_normal(self):
+        for environment in ({"SPEAK_ORIGIN": "dta-agent"}, {}, {"SPEAK_ORIGIN": ""}):
+            rc, start, receive = self._main("--deliver", "--source", "abc", "Hello.",
+                                            **environment)
+            self.assertEqual(rc, 0, environment)
+            start.assert_called_once()
+            self.assertEqual(receive.call_args.args[0].get("origin"),
+                             environment.get("SPEAK_ORIGIN") or None, environment)
+        self.file.write_text(f"{int(time.time()) - 1}\tDta agent\n", encoding="utf-8")
+        rc, start, _ = self._main("--deliver", "--source", "abc", "Hello.", SPEAK_ORIGIN="b")
+        self.assertEqual(rc, 0)
+
+    def test_dropped_in_the_queue(self):
+        def dropped(request, output, counted):
+            self.file.write_text(f"{int(time.time()) + 600}\tDta agent\n", encoding="utf-8")
+            return 0
+
+        self.file.write_text("", encoding="utf-8")
+        argv = ["speech_service.py", "--deliver", "--source", "abc", "Hello."]
+        with unittest.mock.patch.object(sys, "argv", argv), \
+                unittest.mock.patch.dict(os.environ, {self.s.ORIGIN_VARIABLE: "b"}), \
+                unittest.mock.patch.object(self.s, "service_start", return_value=True), \
+                unittest.mock.patch.object(self.s, "receive", side_effect=dropped):
+            self.assertEqual(self.s.main(), self.s.SOLO_RC)
+        [entry] = self._entries()
+        self.assertEqual(entry["silent"], "solo")
+
+    def test_service_drops_a_continuation_too(self):
+        service = self.s.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+        job = self._job(service, origin="b")
+        self.assertTrue(service._project_silent(job))
+        self.assertTrue(job.result["aborted"])
+        self.assertFalse(service._project_silent(self._job(service, origin="dta-agent")))
+        self.assertFalse(service._project_silent(self._job(service)))
+        # An older hook: only the mark of a finished answer
+        self.assertTrue(service._project_silent(self._job(service, project="b")))
+        # The continuation of a paused answer keeps the origin
+        original = self._job(service, origin="b")
+        with unittest.mock.patch.object(service, "jobs") as jobs, \
+                unittest.mock.patch.object(service, "_priority_waiting", return_value=True):
+            jobs.mutex = threading.Lock()
+            jobs.queue = []
+            self.assertTrue(service._pause(original, [("Two.", False)], []))
+        continuation = jobs.put.call_args.args[0]
+        self.assertEqual(continuation.origin, "b")
+
+    def test_silent_priority_pauses_nothing(self):
+        service = self.s.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+        running = self._job(service, origin="dta-agent")
+        waiting = self._job(service, origin="b", priority=True)
+        waiting.source = "xyz"
+        service.jobs.put(waiting)
+        self.assertFalse(service._priority_waiting(running))
+        self.file.unlink()
+        self.assertTrue(service._priority_waiting(running))
+
+    def test_status_names_the_origin(self):
+        service = self.s.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+        service.current = self._job(service, origin="dta-agent")
+        service.speaking = True
+        self.assertEqual(service._speaking_project(), "Dta agent")
+
+    def test_service_starts_without_origin(self):
+        with unittest.mock.patch.dict(os.environ, {self.s.ORIGIN_VARIABLE: "b"}), \
+                unittest.mock.patch.object(self.s.subprocess, "Popen") as popen:
+            self.s._service_process(None)
+        self.assertNotIn(self.s.ORIGIN_VARIABLE, popen.call_args.kwargs["env"])
+
+    def test_options_for_the_hook_script(self):
+        def call(*argv: str):
+            with unittest.mock.patch.object(sys, "argv", ["speech_service.py", *argv]), \
+                    unittest.mock.patch("builtins.print") as output:
+                rc = self.s.main()
+            return rc, output.call_args.args[0] if output.call_args else ""
+
+        deadline = int(time.time()) + 900
+        rc, sentence = call("--project-solo", "notes", str(deadline))
+        self.assertEqual(rc, 0)
+        self.assertIn("solo for Dta agent and Notes", sentence)
+        rc, _ = call("--project-solo", "b")
+        self.assertEqual(rc, 0)
+        self.assertEqual({z.split("\t")[0] for z in
+                          self.file.read_text(encoding="utf-8").splitlines()}, {str(deadline)})
+        self.assertEqual(call("--project-solo", "b", "soon")[0], 1)
+        self.assertEqual(call("--project-solo", "b", "1", "2")[0], 1)
+        self.assertEqual(call("--project-solo-off", "b")[0], 0)
+        self.assertNotIn("\tb\n", self.file.read_text(encoding="utf-8"))
+        rc, entries = call("--projects")
+        self.assertEqual(json.loads(entries)["solo_until"], deadline)
+        rc, sentence = call("--solo-off")
+        self.assertEqual((rc, sentence), (0, "Conversation mode: solo ended, all projects speak "
+                                             "again."))
+        self.assertFalse(self.file.exists())
+
+
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
 class File(unittest.TestCase):
     """--file: the delivered sound lands as MP3 (via soundfile, without MP3 there as WAV) in the
@@ -2621,6 +2898,52 @@ class Deliver(unittest.TestCase):
         self.assertEqual(int(values[-1]), 0)  # pause at the end
         self.assertTrue(job.result["delivered"])
         self.assertFalse(job.result["aborted"])
+
+    def _references(self, job) -> list[str]:
+        """Output the job with additional references; the ref_audio per computed chunk."""
+        def read():
+            while self.caller.recv(65536):
+                pass
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        manners = {"asking": ("A", "a"), "narrating": ("N", "n"),
+                   "thoughtful": ("T", "t")}
+        sound = self.np.zeros(self.rate // 10, self.np.float32)
+        with unittest.mock.patch.object(self.s.qwen, "synthesize_chunk",
+                                        return_value=sound) as chunk:
+            self.service._speak(None, job, "B", "b", None, manners)
+        self.service_end.shutdown(2)  # SHUT_RDWR: the reader then sees the end
+        reader.join(timeout=5)
+        for call in chunk.call_args_list:
+            self.assertEqual(call.args[3], call.args[2].lower())
+        return [call.args[2] for call in chunk.call_args_list]
+
+    MANNERS_TEXT = ("This is the first sentence, long enough for a chunk. And here comes a second "
+                    "one, a sentence just as long. Does tomorrow suit you, or rather early on the "
+                    "day after? Then I will put it into my calendar right away.")
+
+    def test_reference_per_chunk(self):
+        job = self._job(self.MANNERS_TEXT)
+        self.assertEqual(self._references(job), ["B", "N", "A", "T"])
+        self.assertEqual(job.measurement["manners"],
+                         {"recording": 1, "narrating": 1, "asking": 1, "thoughtful": 1})
+
+    def test_interim_with_the_base_recording(self):
+        job = self._job(self.MANNERS_TEXT)
+        job.level_match = True
+        self.assertEqual(self._references(job), ["B"] * 4)
+        self.assertNotIn("manners", job.measurement)
+
+    def test_fixed_chunk_with_the_base_recording(self):
+        # Its audio goes into the stock, whose key hashes the recording of the voice; the other
+        # chunks keep their choice
+        job = self._job(self.MANNERS_TEXT)
+        job.fixed = {"And here comes a second one, a sentence just as long.": "key"}
+        with self.assertLogs("speech_service", "INFO"):
+            self.assertEqual(self._references(job), ["B", "B", "A", "T"])
+        self.assertEqual(job.measurement["manners"],
+                         {"recording": 2, "asking": 1, "thoughtful": 1})
 
     def test_closed_caller_aborts_the_job(self):
         self.caller.close()
@@ -3336,6 +3659,39 @@ class Streaming(unittest.TestCase):
         loud = np.flatnonzero(np.abs(enqueued[0]) > self.s.SOUND_THRESHOLD)[0]
         self.assertGreaterEqual(len(enqueued[0]) - loud, self.s.STREAM_LEAD_IN * 24000)
         self.assertAlmostEqual(line["silence_ms"], 150, delta=20)
+
+    def test_interim_in_one_piece_and_as_loud_as_the_voice(self):
+        np, s = self.np, self.s
+        sine = np.sin(2 * np.pi * 440 * np.arange(48000) / 24000).astype(np.float32)
+        target = -23.0 + s.LEVEL_MATCH_OFFSET
+        self.service._voice_lufs["narrator"] = -23.0
+        for off, rest in ((0, 0), (-4, 0), (4, 0), (-10, -10 + s.LEVEL_MATCH_MAX),
+                          (10, 10 - s.LEVEL_MATCH_MAX)):
+            for louder in (0.0, 8.0):
+                with self.subTest(off=off, louder=louder):
+                    sound = sine * 10 ** ((target + off - s.loudness(sine)) / 20)
+                    enqueued, line = self._speak(
+                        self._job(level_match=True, interim_ms=1, louder=louder),
+                        lambda sentence: self.fail("streamed"), sound)
+                    # louder is added as with every answer
+                    self.assertAlmostEqual(s.loudness(enqueued[0][:48000]), target + rest + louder,
+                                           delta=0.2)
+                    self.assertAlmostEqual(line["level_match_db"][0], rest - off, delta=0.1)
+        # An answer stays as it is
+        enqueued, line = self._speak(self._job(), lambda sentence: self._gen(sine * 0.05))
+        self.assertAlmostEqual(float(np.abs(np.concatenate(enqueued)).max()), 0.05, places=3)
+        self.assertNotIn("level_match_db", line)
+
+    def test_level_match_without_a_measurable_level(self):
+        np, s = self.np, self.s
+        with self.assertLogs("speech_service", "WARNING"):
+            self.assertEqual(self.service._level_match(self._sound(), "nosuchvoice"), 0.0)
+        self.service._voice_lufs["narrator"] = -23.0
+        self.assertEqual(self.service._level_match(np.zeros(24000, np.float32), "narrator"), 0.0)
+        # The recording of every voice in the repo can be measured
+        for voice in sorted(p.stem for p in s.qwen.VOICES_DIR.glob("*.wav")):
+            self.service._level_match(self._sound(), voice)
+            self.assertTrue(-30 < self.service._voice_lufs[voice] < -14, voice)
 
     def test_last_output_and_audio_as_enqueued(self):
         sound = self._sound()

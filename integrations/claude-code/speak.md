@@ -1,6 +1,6 @@
 ---
 description: "Conversation mode on or off: Claude adds a spoken version to every answer, which the stop hook reads aloud via the speech service (Qwen3-TTS), or with file as an embedded audio file; with full the last answer once in detail."
-argument-hint: "[off | file | full | mute [project] [DURATION] | unmute [project]]"
+argument-hint: "[off | file | full | mute [project] [DURATION] | unmute [project] | solo [DURATION | off]]"
 disable-model-invocation: true
 ---
 
@@ -53,10 +53,11 @@ Confirm with exactly this answer, without a file:
 Conversation mode is on, the spoken version comes as a file.
 ```
 
-## With `mute` or `unmute`
+## With `mute`, `unmute` or `solo`
 
-The prompt hook flips the mute switch for all sessions, and with `project` the one for the
-project of this session, before this instruction arrives.
+The prompt hook flips the mute switch for all sessions, with `project` the one for the project of
+this session, and with `solo` the list of the projects that speak alone, before this instruction
+arrives.
 If it arrives anyway, the hook did not catch the input. Do not change the mode of this session and
 only answer: "The prompt hook flips the mute switch. It did not catch this input, `check` in
 the terminal shows what is missing."
@@ -168,7 +169,7 @@ The listener should know without a look at the text whether they have to do some
   brevity.
 - **No `-->` in the text**, it ends the marker early.
 - **Only at the end of the finished answer.** If Claude works with tools for a longer time
-  in between, interim messages get no marker.
+  in between, interim messages get no speech marker.
 - **Before a question** (AskUserQuestion) the marker stands at the end of the text right
   before the call. The hook speaks it as soon as the question appears and then announces the
   question with its options itself. The marker therefore does not repeat the question. There it
@@ -178,6 +179,26 @@ The listener should know without a look at the text whether they have to do some
 - **The topic of a question** (field `header`) names the matter in English in one or two words,
   without identifiers and numbers like "B15". If the question is longer than 120 characters,
   the hook only says "Claude asks about" and the topic instead of it.
+
+### Interim
+
+If longer work with tools is about to begin, a short sentence may sound right before it. It stands
+as a marker of its own on a single line, directly before the first tool call:
+
+```
+<!-- interim: Let me take a quick look at what you already tried there. -->
+```
+
+- **Best is the marker on its own**, without text before it. Together with text the message stays
+  under 200 characters: longer text before a tool arrives only as a summary, without the marker,
+  and the sentence stays silent.
+- **Only before longer work**, from about half a minute, and usually once per answer. Not before
+  every tool and not before a quick look into a file. A second sentence only if the direction
+  changes or something unexpected turns up.
+- **At most one short sentence** that says what Claude is doing now. No result and no question: the
+  sentence is dropped if its turn does not come soon.
+- **The speech marker at the end stays mandatory.** One message never carries both markers, and
+  before a question stands the speech marker.
 
 Confirm turning it on with exactly this answer, without further explanation:
 
@@ -189,5 +210,6 @@ Conversation mode is on.
 
 The hooks Stop and UserPromptSubmit in the settings are required; StopFailure announces an
 abort by an error, SessionStart, the announcement while waiting (Notification, PreToolUse,
-PermissionRequest) and the speech marker as a quote line in apps (MessageDisplay) are optional.
+PermissionRequest) and MessageDisplay are optional. Without MessageDisplay the marker under
+"Interim" stays silent, and apps do not show the speech marker as a quote line.
 Setup and limits: `integrations/claude-code/README.md` in voicemill.

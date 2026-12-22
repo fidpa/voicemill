@@ -48,7 +48,7 @@ struct Core: Equatable {
         let own = ProcessInfo.processInfo.environment
         var env = ["PATH": Identity.path, "LANG": own["LANG"] ?? "en_US.UTF-8"]
         for name in ["HOME", "USER", "LOGNAME", "TMPDIR", "SSH_AUTH_SOCK", "CLAUDE_CONFIG_DIR",
-                     "XDG_CONFIG_HOME", "HF_HOME"] {
+                     "XDG_CONFIG_HOME", "HF_HOME", "VOICEMILL_VOICES"] {
             if let value = own[name] { env[name] = value }
         }
         return env

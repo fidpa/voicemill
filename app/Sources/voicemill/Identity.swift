@@ -38,6 +38,9 @@ enum Identity {
     /// Note in the history when an answer stayed silent because its project is muted
     /// (SILENT_PROJECT in the hook script)
     static let silentProject = "project"
+    /// Note in the history and field silent in projects --json when a project is silent because
+    /// of solo (SILENT_SOLO in the hook script)
+    static let silentSolo = "solo"
 
     /// SF Symbols of the menu entries, all present since macOS 13 (minimum macOS is 15)
     static let symbolStatus = "waveform"
@@ -78,6 +81,8 @@ enum Identity {
     /// Directory of the mute switch (player_lock in claude_speak.py)
     static let muteDir = home.appendingPathComponent(".cache/voicemill")
     static let muteFile = "mute"
+    /// Solo list in the same directory (SOLO_PROJECTS in claude_speak.py)
+    static let soloFile = "solo-projects"
     /// Volume of this device in percent, in the same directory (VOLUME in claude_speak.py)
     static let volumeFile = "volume"
     /// Switch of the pause while the microphone is busy, in the same directory (MICROPHONE in

@@ -33,6 +33,7 @@ enum Texts {
     }
     static let outputFailingHelp = "With ⌥ \"Quit service\", the next reply starts it again"
     static let symbolFailing = "voicemill, audio output failing"
+    static let symbolSolo = "voicemill, solo"
     static let fromTheApp = "from the app"
     static let fromTheClone = "from the clone"
     static let mute = "Mute"
@@ -54,13 +55,32 @@ enum Texts {
         if minutes % 60 != 0 { return "\(minutes) minutes" }
         return minutes == 60 ? "1 hour" : "\(minutes / 60) hours"
     }
-    /// Projects muted for a while: "Projects", with muted ones "Projects (1 muted)"
+    /// Projects muted for a while: "Projects", with muted ones "Projects (1 muted)", with solo
+    /// "Projects (solo until 17:30)"
     static let projects = "Projects"
-    static func projectsTitle(muted: Int) -> String {
-        muted == 0 ? projects : "\(projects) (\(muted) muted)"
+    static func projectsTitle(muted: Int, soloUntil: Date? = nil) -> String {
+        if let soloUntil { return "\(projects) (solo \(projectUntil(soloUntil)))" }
+        return muted == 0 ? projects : "\(projects) (\(muted) muted)"
     }
     /// Head of the menu "Projects": what a click does, and the choice of the duration
     static let projectsNotice = "A click mutes for"
+    static let projectsNoticeTip = "With ⌥ a click means solo: then only projects in solo speak, "
+        + "all others stay silent entirely, including questions."
+    /// Solo: entry with ⌥, right column, end
+    static func soloEntry(_ name: String, off: Bool) -> String {
+        off ? "Solo off: \(name)" : "Solo: \(name)"
+    }
+    static let projectSolo = "solo"
+    static func projectSilent(_ last: String) -> String {
+        last.isEmpty ? "silent" : "silent · \(last)"
+    }
+    static let soloEnd = "End solo"
+    static func soloTipAdd(_ minutes: Int, running: Bool) -> String {
+        running ? "Adds the project to solo, the deadline stays"
+            : "Solo for \(muteDuration(minutes)): only this project speaks, all others "
+                + "stay silent entirely, including questions"
+    }
+    static let soloTipOff = "Takes the project out of solo; with the last one solo ends"
     static func projectsDuration(_ minutes: Int) -> String { "Duration: \(muteDuration(minutes))" }
     /// Right column per project: "until 15:40" (muted), "speaking", "4 min. ago" (unmuted)
     static func projectUntil(_ until: Date) -> String {
@@ -98,6 +118,7 @@ enum Texts {
     static let historyGap = "   "
     static let notPlayed = "(not played)"
     static let projectMuted = "(project muted)"
+    static let projectNotInSolo = "(solo)"
     /// With ⌥ every entry becomes the whole reply (replay --full); without it only the short
     /// version is in the history (older entry, job of another device)
     static let readInFull = "(read in full)"
@@ -291,8 +312,8 @@ enum Texts {
     static let announceWaiting = "Announcement when Claude asks or waits for an approval"
     static let display = "Allow showing the speech marker in apps"
     static let displayNotice = "For apps such as T3 Code; the switch for it is under "
-        + "Conversation mode afterwards. In the terminal every line then waits briefly for "
-        + "voicemill, about 0.06 s."
+        + "Conversation mode afterwards. With it Claude also speaks a short sentence before "
+        + "longer work. In the terminal every line then waits briefly for voicemill, about 0.06 s."
     static let showChange = "Show change"
     static let register = "Register"
     static let otherInstallation = "Claude Code already speaks through another installation of "

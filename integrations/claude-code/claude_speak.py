@@ -43,6 +43,10 @@ Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this
     python3 integrations/claude-code/claude_speak.py project-mute NAME DURATION   project muted
         with a deadline (30m, 2h, until 17:30); exit 2 if DURATION is not a duration
     python3 integrations/claude-code/claude_speak.py project-unmute NAME | --all
+    python3 integrations/claude-code/claude_speak.py project-solo NAME [DURATION]   project into
+        the solo list; without DURATION the running deadline applies, if solo is off the default
+        deadline; exit 2 if DURATION is not a duration
+    python3 integrations/claude-code/claude_speak.py project-solo-off NAME | --all
     python3 integrations/claude-code/claude_speak.py volume [PERCENT] [--json]
         read or set the volume of this device, 0 to 100
     python3 integrations/claude-code/claude_speak.py microphone [on|off] [--json]
@@ -116,10 +120,11 @@ together is in README.md next to this file; here only what is needed to read the
   player.lock and LAST_PCM next to it, where the service runs also on its own playback.
 - The Stop and Notification hooks write the text of every speech marker into the history
   (HISTORY_DIR) before a device is chosen; fixed sentences not, except the fallback sentence of
-  the Stop hook. The Stop hook adds the whole answer (field reply), except in the turn of
-  /speak full. If the answer stays silent, the entry notes that. replay N and replay
-  --id render an entry anew, through the device choice like an answer, with --full the
-  whole answer (audible); history lists and deletes. The Mac app shows it in the menu.
+  the Stop hook and a sentence that stays silent because of solo. The Stop hook adds the whole
+  answer (field reply), except in the turn of /speak full. If the answer stays silent, the
+  entry notes that. replay N and replay --id render an entry anew, through the device choice
+  like an answer, with --full the whole answer (audible); history lists and deletes. The Mac
+  app shows it in the menu.
 - /speak full goes to Claude (speak.md, "With full") and does not change the mode; the
   prompt hook catches it where nobody heard the answer (full_block).
 - /speak mute and /speak unmute (or key-mute) create or delete the file MUTE next to
@@ -139,6 +144,14 @@ together is in README.md next to this file; here only what is needed to read the
   speech_service.py before the start of the service (MUTED_PROJECT_RC, play notes it in the
   history) and in the service when it takes a waiting job. What already plays when the switch
   is set plays to the end.
+- Solo (/speak solo [DURATION], project-solo, menu "Projects" of the app) is the file
+  SOLO_PROJECTS on the device that computes: until the deadline only the projects in it speak.
+  From every other project everything stays silent, including questions, approvals and aborts.
+  For this speak_out gives every announcement the mark ORIGIN_VARIABLE, over ssh as env in
+  front. It is checked at the same three places as with the muted project, after it (muted
+  wins); speech_service.py then ends with SOLO_RC. An announcement that stayed silent goes into
+  the history with its whole text, a fixed sentence too (SILENT_SOLO). Without a project a job
+  always plays.
 - volume (slider of the Mac app) creates the file VOLUME next to player.lock on this device
   only. The service that plays itself (speech_service.py) and the holder of the lock (LOCK_PY)
   make it quieter, both while playing; what is recorded or delivered stays unchanged.
@@ -161,6 +174,12 @@ together is in README.md next to this file; here only what is needed to read the
   final). That is how Claude Code delivers it through the Agent SDK to apps like T3 Code, which
   otherwise make HTML comments invisible. In the terminal every line comes on its own, there
   the marker stays raw.
+- An interim sentence before longer work stands in a marker of its own, "<!-- interim: … -->"
+  (INTERIM_MARKER). The hook display sees it before the first tool runs and starts a process of
+  its own for it (subcommand interim, internal); marker on and off change nothing about that.
+  For the Stop hook it is not a speech marker. While it does not sound yet, the sentence is
+  dropped as soon as the session has moved on or it is older than INTERIM_MAX: in the service
+  through --interim, on the way to other devices in play (interim_outdated).
 - On Windows (WINDOWS) without LOCK_PY: playback is always in the background process with
   ffplay, whether the sound comes from remote mode or from the service here (after setup.sh,
   Vulkan card; it only delivers, core_command). The background process locks with msvcrt,
@@ -171,10 +190,14 @@ together is in README.md next to this file; here only what is needed to read the
 Settings via environment variables or per device in ~/.config/voicemill/speak.conf
 (XDG_CONFIG_HOME, one line NAME=VALUE per variable, except SPEAK_OFF); the environment
 comes before the file (config_apply):
-    SPEAK_VOICE      voice from voices/ (default: colleague, a matter-of-fact conversational tone)
+    SPEAK_VOICE      voice from voices/ or the private folder (own_voices_dir; default:
+                     colleague, a matter-of-fact conversational tone)
     SPEAK_VOICES     a voice per project, pairs project=voice separated by spaces
                      ("voicemill=lecturer notes=narrator"); project is the directory name as
-                     in the announcement, without a pair SPEAK_VOICE applies (project_voice)
+                     in the announcement, without a pair SPEAK_VOICE applies (project_voice);
+                     several voices with commas ("notes=narrator,lecturer"): the first one
+                     speaks, a marker such as <!-- speak lecturer: … --> chooses one of the
+                     others
     SPEAK_ANNOUNCE   0: no "From <Project>." when the session changes (default: announcement on)
     SPEAK_TEMPO      speaking tempo 0.5 to 2.0 (default: 1.0, only then the service streams);
                      the menu of the app offers a choice from it (Identity.tempoValues)
@@ -183,6 +206,7 @@ comes before the file (config_apply):
                      music on streaming services, so that they stay audible next to it.
     SPEAK_INTERRUPT  1: every new input aborts the running output (up to Stimmwerk v0.6.1
                      the behavior without a setting)
+    SPEAK_INTERIM    0: no interim sentences before longer work (interim)
     SPEAK_OFF        1: all hooks do nothing, for services that start Claude without a user
                      (bots, scheduled runs) and load the user's settings while doing so.
                      No mode from the start, no sound, no stop word; the input goes
@@ -433,9 +457,21 @@ LOG_KEEP = 3
 # these hooks reads it there everywhere, and Claude then often adopts it (measured in the
 # opposite direction on 2026-11-29: 20 of 52).
 # No "<!--" in the content: a mentioned marker without an end would otherwise swallow the text
-# up to the end of the real one. Which marker counts, marker_find decides
-MARKER = re.compile(r"<!--\s*(?:speak|sprechen)\s*:((?:(?!<!--).)*?)-->",
-                    re.DOTALL | re.IGNORECASE)
+# up to the end of the real one. Which marker counts, marker_find decides. In front of the colon
+# a voice may stand ("<!-- speak lecturer: … -->"), it applies only if SPEAK_VOICES allows it to
+# the project (project_voice)
+MARKER = re.compile(r"<!--\s*(?:speak|sprechen)(?:[ \t]+(?P<voice>[\w.-]+))?\s*:"
+                    r"(?P<content>(?:(?!<!--).)*?)-->", re.DOTALL | re.IGNORECASE)
+# Interim sentence before longer work, "<!-- interim: … -->", built like MARKER. A word of its
+# own: that way no hook takes it for the marker at the end of the answer, and MARKER never hits
+# it. It is spoken from the hook display (interim_launch), not from the Stop hook
+INTERIM_MARKER = re.compile(MARKER.pattern.replace("speak|sprechen", "interim"), MARKER.flags)
+# Older than this an interim sentence no longer starts to sound, say behind the long answer of
+# another session: it says what Claude is about to do. Set, not measured; as in the service
+# (speech_service.py), a test keeps both equal
+INTERIM_MAX = 20  # seconds from the start of the hook
+INTERIM_OFF = "SPEAK_INTERIM"  # 0: no interim sentences
+INTERIM_SECTION = "### Interim"  # heading in speak.md, last part of the rules
 # Fence of a code block as in CommonMark (``` or ~~~), only indented at will, so that a block in
 # a list counts too; with backticks without a backtick in the info line
 FENCE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)", re.DOTALL)
@@ -591,11 +627,28 @@ MUTED_PROJECTS_LOCK = "muted-projects.lock"
 # aborts never carry it, older hooks neither: then it plays. Over ssh it comes along as env in
 # front of the command (remote_command), older versions there pass over it
 PROJECT_VARIABLE = "SPEAK_PROJECT"
+# Mark of an interim sentence whose sound comes over --deliver, with its point in time: the
+# service then brings it to the level of the answers. Only play sets it; as environment instead of
+# as an option, because an older speak.sh on another device would abort at --interim
+INTERIM_VARIABLE = "SPEAK_INTERIM_SENTENCE"
 MUTED_PROJECT_RC = 76  # speak.sh did not take the job, the project is muted
 PROJECT_MUTE_DEFAULT = 3600  # seconds, without a duration and without SPEAK_MUTE_DURATION
 PROJECTS_PERIOD = 24 * 3600  # seconds of the history from which projects builds the list
 PROJECTS_MAX = 20  # projects in the list; measured on 2026-12-04 up to 17 a day
 PROJECT_WORD = "project"  # /speak mute project [DURATION], /speak unmute project
+# Solo (solo_add): one line DEADLINE<TAB>NAME per project in SOLO_PROJECTS next to MUTED_PROJECTS,
+# all with the same deadline; the reader takes the latest one. Without the file, unreadable or
+# expired, solo is off. A file of its own, because an older core (say in the bundle of the app)
+# drops every line it does not understand when it rewrites MUTED_PROJECTS
+SOLO_PROJECTS = "solo-projects"
+SOLO_LOCK = "solo-projects.lock"
+# Mark of every announcement from a session with its project, also question, approval and abort
+# (speak_out). Only solo checks it; over ssh as env in front like PROJECT_VARIABLE
+ORIGIN_VARIABLE = "SPEAK_ORIGIN"
+SOLO_RC = 77  # speak.sh did not take the job, its project is not in solo
+SILENT_SOLO = "solo"
+SOLO_WORD = "solo"  # /speak solo [DURATION], /speak solo off
+SOLO_OFF = "off"
 PLAYER_CHOICE = (
     "if command -v paplay >/dev/null 2>&1; then "
     "exec paplay --raw --rate=24000 --channels=1 --format=s16le; "
@@ -843,13 +896,14 @@ HOOKS_BASE = (*HOOKS_REQUIRED, "StopFailure")
 # The announcement while waiting (register --announce-waiting): three hooks that deduplicate
 # each other
 HOOKS_WAITING = ("Notification", "PreToolUse", "PermissionRequest")
-# Show the speech marker in apps (register --display, switch marker). Not in the base set:
+# Speak interim sentences and show the speech marker in apps (register --display, switches
+# SPEAK_INTERIM and marker). Not in the base set:
 # Claude Code waits for the hook at every batch of lines in the terminal, about 0.06 s per line
 HOOKS_DISPLAY = ("MessageDisplay",)
 # What may stand in the settings file per device (config_path); SPEAK_OFF not, it applies
 # to a service, not to the device
 CONFIG_NAMES = ("SPEAK_VOICE", "SPEAK_VOICES", "SPEAK_ANNOUNCE", "SPEAK_TEMPO",
-                "SPEAK_LOUDER", "SPEAK_INTERRUPT",
+                "SPEAK_LOUDER", "SPEAK_INTERRUPT", INTERIM_OFF,
                 "SPEAK_REMOTE", "SPEAK_REMOTE_REPO", "SPEAK_PLAYER",
                 "SPEAK_DEVICES", "SPEAK_IDLE", "SPEECH_SERVICE_IDLE",
                 "SPEAK_OUTPUT", MUTE_DURATION, MICROPHONE_IGNORE)
@@ -901,40 +955,54 @@ def _without_code_blocks(text: str) -> str:
     return "".join(parts)
 
 
-def marker_locate(reply: str) -> tuple[int, int, str] | None:
-    """Start, end and content of the last speech marker that counts, in the text of the answer;
-    content with collapsed whitespace, None without a marker. A marker counts outside a code
-    block that begins a line or is followed only by whitespace. A marker in backticks, in a
-    quote or in the middle of the text is an example, say when Claude works on this script.
-    Measured on 2026-12-02 on about 1 000 answers with a marker (in Stimmwerk): no real one
-    stood otherwise."""
+def _marker_match(reply: str, pattern: re.Pattern = MARKER) -> re.Match | None:
+    """The last speech marker that counts, in the text of the answer; None without a marker. A
+    marker counts outside a code block that begins a line or is followed only by whitespace. A
+    marker in backticks, in a quote or in the middle of the text is an example, say when Claude
+    works on this script. Measured on 2026-12-02 on about 1 000 answers with a marker (in
+    Stimmwerk): no real one stood otherwise. With pattern INTERIM_MARKER the same applies to the
+    interim sentence."""
     text = _without_code_blocks(reply or "")
     last = None
-    for hit in MARKER.finditer(text):
+    for hit in pattern.finditer(text):
         before = text[text.rfind("\n", 0, hit.start()) + 1:hit.start()]
         line_start = not before.strip() and len(before.expandtabs(4)) <= MARKER_INDENT
         if line_start or not text[hit.end():].strip():
             last = hit
+    return last
+
+
+def marker_locate(reply: str, pattern: re.Pattern = MARKER) -> tuple[int, int, str] | None:
+    """Start, end and content of the last speech marker that counts (_marker_match); content with
+    collapsed whitespace, None without a marker."""
+    last = _marker_match(reply, pattern)
     if not last:
         return None
-    return last.start(), last.end(), " ".join(last.group(1).split())
+    return last.start(), last.end(), " ".join(last.group("content").split())
 
 
-def marker_find(reply: str) -> str | None:
+def marker_voice(reply: str, pattern: re.Pattern = MARKER) -> str:
+    """The voice that the last speech marker that counts names in front of the colon; empty
+    without one. Whether it applies, project_voice decides."""
+    last = _marker_match(reply, pattern)
+    return (last.group("voice") or "") if last else ""
+
+
+def marker_find(reply: str, pattern: re.Pattern = MARKER) -> str | None:
     """Content of the last speech marker that counts (marker_locate); None without a marker,
     empty for an empty one."""
-    position = marker_locate(reply)
+    position = marker_locate(reply, pattern)
     return position[2] if position else None
 
 
-def marker_as_quote(reply: str) -> str | None:
+def marker_as_quote(reply: str, pattern: re.Pattern = MARKER) -> str | None:
     """The answer with the last speech marker as a visible quote line ("> 🔊 content"), for
     the MessageDisplay hook (display); None if there is nothing to reshape. Unchanged stay an
     empty marker, one in a quote and one after an open comment at the start of a line: the HTML
     block that ended at the close of the marker would otherwise swallow the quote line. If text
     stands before or after it, a blank line separates it, so that it does not slip into the
     quote."""
-    position = marker_locate(reply)
+    position = marker_locate(reply, pattern)
     if not position or not position[2]:
         return None
     start, end, content = position
@@ -1308,40 +1376,64 @@ def announcement(payload: dict) -> str:
     return f"From {name}." if name else ""
 
 
-def voice_pairs(value: str) -> tuple[dict[str, str], list[str]]:
-    """SPEAK_VOICES as project (lower case) to voice, plus the parts that are not a pair
-    project=voice."""
-    pairs: dict[str, str] = {}
+def voice_pairs(value: str) -> tuple[dict[str, tuple[str, ...]], list[str]]:
+    """SPEAK_VOICES as project (lower case) to its voices, plus the parts that are not a pair
+    project=voice. Several voices are separated by commas (project=voice,voice); the first one
+    speaks, a speech marker may choose the others."""
+    pairs: dict[str, tuple[str, ...]] = {}
     invalid = []
     for part in value.split():
-        name, equals, voice = part.partition("=")
-        if name and equals and voice:
-            pairs[name.casefold()] = voice
+        name, equals, rest = part.partition("=")
+        voices = tuple(v for v in rest.split(",") if v)
+        if name and equals and voices:
+            pairs[name.casefold()] = voices
         else:
             invalid.append(part)
     return pairs, invalid
 
 
+def own_voices_dir() -> Path:
+    """Folder of the private voices like OWN_VOICES in tools/qwen.py: $VOICEMILL_VOICES,
+    otherwise voicemill/voices under $XDG_CONFIG_HOME (default ~/.config). The hook script does
+    not import qwen.py and reads the environment only when called."""
+    return Path(os.environ.get("VOICEMILL_VOICES")
+                or Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+                / "voicemill" / "voices")
+
+
 def available_voices() -> set[str]:
-    """Names of the voices in voices/ of this clone; empty if the directory is missing. Empty
-    in remote mode as well: then the Mac from SPEAK_REMOTE computes with its own voices/, and
-    a voice that lies only there would otherwise fall back to SPEAK_VOICE here."""
+    """Names of the voices in voices/ of this clone and in the private folder (own_voices_dir),
+    which the speech service knows just as well (qwen.voices). Empty if voices/ is missing or
+    empty: then nobody checks the voice. Empty in remote mode as well: then the Mac from
+    SPEAK_REMOTE computes with its own folders, and a voice that lies only there would otherwise
+    fall back to SPEAK_VOICE here."""
     if os.environ.get("SPEAK_REMOTE"):
         return set()
-    dir = speak_sh().parent / "voices"
-    try:
-        return {p.stem for p in dir.glob("*.wav")}
-    except OSError:
-        return set()
+    names: list[set[str]] = []
+    for dir in (speak_sh().parent / "voices", own_voices_dir()):
+        try:
+            names.append({p.stem for p in dir.glob("*.wav")})
+        except OSError:
+            names.append(set())
+    return names[0] | names[1] if names[0] else set()
 
 
-def project_voice(payload: dict) -> str:
-    """Voice for the project of the session from SPEAK_VOICES, otherwise SPEAK_VOICE. The
-    service would reject a voice that does not exist in voices/, and the answer would stay
-    silent; then SPEAK_VOICE applies as well."""
+def project_voice(payload: dict, requested: str = "") -> str:
+    """Voice for the project of the session from SPEAK_VOICES, otherwise SPEAK_VOICE. requested
+    is the voice from the speech marker (marker_voice); it applies only if SPEAK_VOICES assigns it
+    to the project, otherwise the project's first one speaks. That way no marker in another
+    project draws a private voice. The service would reject a voice that exists neither in
+    voices/ nor in the private folder, and the answer would stay silent; then SPEAK_VOICE
+    applies as well."""
     default = os.environ.get("SPEAK_VOICE", VOICE)
     pairs, _ = voice_pairs(os.environ.get("SPEAK_VOICES", ""))
-    voice = pairs.get(project(payload).casefold(), default)
+    allowed = pairs.get(project(payload).casefold(), ())
+    if requested and requested in allowed:
+        voice = requested
+    else:
+        if requested:
+            log.info("Voice %s from the marker does not belong to the project", requested)
+        voice = allowed[0] if allowed else default
     available = available_voices()
     if voice != default and available and voice not in available:
         log.error("SPEAK_VOICES: there is no voice %s, %s speaks", voice, default)
@@ -1419,7 +1511,7 @@ def invoke(args: list[str], text: str | None = None) -> int:
     except (OSError, subprocess.TimeoutExpired) as e:
         log.error("speak.sh failed: %s", e)
         return 1
-    if run.returncode not in (0, MUTED_PROJECT_RC):
+    if run.returncode not in (0, MUTED_PROJECT_RC, SOLO_RC):
         log.error("speak.sh: %s", run.stderr.strip())
     return run.returncode
 
@@ -1429,11 +1521,14 @@ def invoke(args: list[str], text: str | None = None) -> int:
 def remote_command(target: str, args: list[str]) -> list[str]:
     """ssh call of speak.sh on the Mac. ssh joins the arguments into one line for the shell
     there, therefore each is quoted on its own; ~ becomes "$HOME", so that it is resolved
-    there and not here. If this process carries the mark PROJECT_VARIABLE (stop branch), it
-    stands in front as env: ssh passes on no environment."""
-    project_name = os.environ.get(PROJECT_VARIABLE)
-    front = (["env", shlex.quote(f"{PROJECT_VARIABLE}={project_name}")]
-             if project_name else [])
+    there and not here. If this process carries the mark PROJECT_VARIABLE (stop branch),
+    ORIGIN_VARIABLE (speak_out) or INTERIM_VARIABLE (play), it stands in front as env: ssh passes
+    on no environment."""
+    front = [shlex.quote(f"{name}={os.environ[name]}")
+             for name in (PROJECT_VARIABLE, ORIGIN_VARIABLE, INTERIM_VARIABLE)
+             if os.environ.get(name)]
+    if front:
+        front.insert(0, "env")
     return ["ssh", *SSH_OPTIONS, target,
             " ".join([*front, _remote_path("speak.sh"), *map(shlex.quote, args)])]
 
@@ -1759,11 +1854,12 @@ def _ident(source: str) -> str:
 
 
 def playback_start(args: list[str], text: str, source: str, entry_id: str = "",
-                   priority: bool = False, fixed: str = "", supersede: int = 0) -> None:
+                   priority: bool = False, fixed: str = "", supersede: int = 0,
+                   interim: int = 0) -> None:
     """Hand the playback to a process of its own in a session of its own and return: a hook
     that ran until the end of the output would run into the time limit of Claude Code.
     entry_id names the entry in the history in which the process notes a silent answer.
-    play appends priority, fixed and supersede only where it calls the speak.sh of this
+    play appends priority, fixed, supersede and interim only where it calls the speak.sh of this
     device."""
     log_path = playback_log()
     if _CLOCK is not None:
@@ -1774,11 +1870,27 @@ def playback_start(args: list[str], text: str, source: str, entry_id: str = "",
                                  stderr=log_file, **_background())
     child.stdin.write(json.dumps({"args": args, "text": text, "source": source,
                                   "entry_id": entry_id, "priority": priority, "fixed": fixed,
-                                  "supersede": supersede,
+                                  "supersede": supersede, "interim": interim,
                                   "chain": _CLOCK.chain if _CLOCK is not None else ""}).encode())
     child.stdin.close()
     if _CLOCK is not None:
         _CLOCK.mark("handover")
+
+
+def interim_outdated(job: dict) -> bool:
+    """Whether job is an interim sentence that should no longer sound: older than INTERIM_MAX, or
+    another hook has spoken a marker of this session since (spoken_record), so Claude has moved
+    on. Where the service here plays, it checks that in its own queue (--interim); this applies to
+    the way there and to other devices."""
+    ms = job.get("interim")
+    if not isinstance(ms, int) or isinstance(ms, bool) or ms <= 0:
+        return False
+    if time.time() * 1000 - ms > INTERIM_MAX * 1000:
+        return True
+    try:
+        return _spoken_path(str(job.get("source") or "")).stat().st_mtime * 1000 > ms
+    except OSError:
+        return False
 
 
 def play(job: dict) -> int:
@@ -1840,6 +1952,10 @@ def play(job: dict) -> int:
             history_silent(str(job.get("entry_id") or ""), SILENT_MUTE)
             report("silent")
             return 0
+        if interim_outdated(job):
+            log.info("Interim sentence outdated, it is dropped")
+            report("outdated")
+            return 0
         if device == HERE and not target and not WINDOWS:
             # If this device computes and plays, the service plays itself as without device choice.
             # On Windows the service never plays itself; there it delivers to the player below
@@ -1849,17 +1965,20 @@ def play(job: dict) -> int:
             ms = job.get("supersede")
             supersede = (["--supersede", str(ms)] if isinstance(ms, int)
                          and not isinstance(ms, bool) and ms > 0 else [])
+            interim = (["--interim", str(job["interim"])] if job.get("interim")
+                       else [])
             if clock is not None:
                 clock.mark("call")
-            rc = invoke([*job["args"], *priority, *supersede, *fixed, "-"], job["text"])
+            rc = invoke([*job["args"], *priority, *supersede, *interim, *fixed, "-"],
+                        job["text"])
             if clock is not None:
                 clock.mark("accepted")
             if rc == 0:
                 log.info("handed to the service here")
                 report("here")
-            elif rc == MUTED_PROJECT_RC:
+            elif rc in (MUTED_PROJECT_RC, SOLO_RC):
                 report("silent")
-                _project_silent_note(str(job.get("entry_id") or ""))
+                _project_silent_note(str(job.get("entry_id") or ""), rc)
                 return 0
             else:
                 report("error")
@@ -1883,11 +2002,18 @@ def play(job: dict) -> int:
             _lock(lock)
             if clock is not None:
                 clock.mark("lock")
+            if interim_outdated(job):  # waiting for the lock often takes longest
+                log.info("Interim sentence outdated, it is dropped")
+                report("outdated")
+                return 0
             if WINDOWS:
                 _playing_path().write_text(_me(), encoding="utf-8")
             log.info("Playback on %s, computed on %s", device or HERE, target or HERE)
             # Without SPEAK_REMOTE compute_command calls the speak.sh of this device; only there
             # the ID of the chain goes, a service on another device logs there
+            os.environ.pop(INTERIM_VARIABLE, None)
+            if job.get("interim"):
+                os.environ[INTERIM_VARIABLE] = str(job["interim"])
             if clock is not None:
                 clock.mark("call")
             ssh = _popen(compute_command([*job["args"], *([] if target else fixed),
@@ -1929,11 +2055,11 @@ def play(job: dict) -> int:
                               target or HERE, RUN_ON)
                     return 0
                 # If the player ends early, ssh dies of SIGPIPE; no error of the Mac. A muted
-                # project first: then no sound came, and a player that fails on empty input is
-                # no error
-                if ssh.returncode == MUTED_PROJECT_RC:
+                # project and solo first: then no sound came, and a player that fails on empty
+                # input is no error
+                if ssh.returncode in (MUTED_PROJECT_RC, SOLO_RC):
                     outcome = "silent"
-                    _project_silent_note(str(job.get("entry_id") or ""))
+                    _project_silent_note(str(job.get("entry_id") or ""), ssh.returncode)
                 elif player_proc.returncode == MUTE_RC:
                     outcome = "muted"
                     log.info("%s is muted, the answer stays silent", device or HERE)
@@ -2676,9 +2802,13 @@ def projects_list(now: float | None = None) -> dict:
     project, even if it is missing there. The name is the one from the announcement
     (project_display), so directory names and jobs of other devices look the same; last is the
     time of its latest answer in the history (null without). more counts what dropped out beyond
-    PROJECTS_MAX. A history that is not readable is OSError."""
+    PROJECTS_MAX. With solo: solo_until is its deadline (null without), every project of the solo
+    list is in the list, solo says whether it belongs to it, and silent why finished answers stay
+    silent ("muted" before "solo", null if they play); so the app need not derive anything
+    itself. A history that is not readable is OSError."""
     now = time.time() if now is None else now
     muted = muted_projects_read(now)
+    solo_until, solo = solo_read(now)
     seen: dict[str, tuple[str, float]] = {}
     for entry in history_read():
         if entry["time"] < now - PROJECTS_PERIOD:
@@ -2688,20 +2818,33 @@ def projects_list(now: float | None = None) -> dict:
         if key and key not in seen:
             seen[key] = (name, entry["time"])
     shown = list(seen)[:PROJECTS_MAX]
-    shown += [k for k in muted if k not in shown]
+    shown += [k for k in [*solo, *muted] if k not in shown]
+
+    def name_of(k: str) -> str:
+        if k in seen:
+            return seen[k][0]
+        return project_display(muted[k][1] if k in muted else solo[k])
+
+    def silent_of(k: str) -> str | None:
+        if k in muted:
+            return SILENT_MUTE
+        return SILENT_SOLO if solo_until is not None and k not in solo else None
+
     return {"ok": True,
-            "projects": [{"name": seen[k][0] if k in seen
-                          else project_display(muted[k][1]),
+            "projects": [{"name": name_of(k),
                           "muted_until": muted[k][0] if k in muted else None,
-                          "last": int(seen[k][1]) if k in seen else None}
+                          "last": int(seen[k][1]) if k in seen else None,
+                          "solo": k in solo,
+                          "silent": silent_of(k)}
                          for k in shown],
-            "more": sum(1 for k in seen if k not in shown)}
+            "more": sum(1 for k in seen if k not in shown),
+            "solo_until": solo_until}
 
 
-def _projects_remote(args: list[str]) -> tuple[int, str, str]:
+def _projects_remote(args: list[str], what: str = "muted projects") -> tuple[int, str, str]:
     """speak.sh with args on the computer from SPEAK_REMOTE, where the file lies: exit code,
-    stdout, message. A version there that does not know the options ends with 2; empty output
-    and a computer not reached are errors as well, never success."""
+    stdout, message. A version there that does not know the options ends with 2 (the message names
+    what); empty output and a computer not reached are errors as well, never success."""
     target = os.environ.get("SPEAK_REMOTE", "")
     rc, out, error = _run(remote_command(target, args), STOP_TIMEOUT)
     if rc == 0 and out.strip():
@@ -2709,7 +2852,7 @@ def _projects_remote(args: list[str]) -> tuple[int, str, str]:
     if rc == 255 or rc == 124:
         return 1, "", f"{target} not reached: {error or 'no answer'}"
     if rc == 2 and "unrecognized arguments" in error:
-        return 1, "", f"The version on {target} does not know muted projects yet; update it there"
+        return 1, "", f"The version on {target} does not know {what} yet; update it there"
     # --projects reports its error as JSON on stdout; otherwise the last line of stderr, without
     # the time with which speech_service.py begins its messages
     try:
@@ -2757,11 +2900,185 @@ def project_switch_from_input(prompt: str, now: float | None = None,
     return switch, deadline, not_understood
 
 
-def _project_silent_note(entry_id: str) -> None:
-    """speak.sh did not take the answer because its project is muted (MUTED_PROJECT_RC)."""
+def _project_silent_note(entry_id: str, rc: int = MUTED_PROJECT_RC) -> None:
+    """speak.sh did not take the answer because its project is muted (MUTED_PROJECT_RC) or not in
+    solo (SOLO_RC)."""
+    if rc == SOLO_RC:
+        log.info("Project %s is not in solo, the announcement stays silent",
+                 os.environ.get(ORIGIN_VARIABLE, ""))
+        history_silent(entry_id, SILENT_SOLO)
+        return
     log.info("Project %s is muted, the answer stays silent",
              os.environ.get(PROJECT_VARIABLE, ""))
     history_silent(entry_id, SILENT_PROJECT)
+
+
+# --- Solo --------------------------------------------------------------------------------
+# Until the deadline only the projects in SOLO_PROJECTS speak; from every other one each
+# announcement with a project stays silent (ORIGIN_VARIABLE, with hooks without solo
+# PROJECT_VARIABLE). Like MUTED_PROJECTS the file lies on the device that computes; it is checked
+# at the same places, after the list of muted projects. speech_service.py reads the file by the
+# same rules (_solo_silences)
+
+def _solo_path() -> Path:
+    return player_lock().with_name(SOLO_PROJECTS)
+
+
+def solo_read(now: float | None = None,
+              strict: bool = False) -> tuple[int | None, dict[str, str]]:
+    """(deadline, key to name) of the solo list. The deadline is the latest of the lines and
+    applies to all; if it is over, the file is missing or not readable, solo is off: (None, {}).
+    A broken additional switch must not silence everything. With strict a read error goes to the
+    caller as OSError (check, writing)."""
+    try:
+        content = _solo_path().read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, NotADirectoryError):
+        return None, {}
+    except OSError:
+        if strict:
+            raise
+        return None, {}
+    lines = _projects_lines(content)
+    deadline = max((d for d, _ in lines.values()), default=0)
+    if deadline <= (time.time() if now is None else now):
+        return None, {}
+    return deadline, {k: n for k, (_, n) in lines.items()}
+
+
+def solo_silences(name: str, now: float | None = None) -> bool:
+    """Whether an announcement from this project stays silent because of solo; never without a
+    project."""
+    if not name.strip():
+        return False
+    deadline, projects = solo_read(now)
+    return deadline is not None and project_key(name) not in projects
+
+
+def _solo_write(name: str | None, add: bool, deadline: int | None,
+                now: float) -> tuple[int | None, list[str]]:
+    """Change the solo list under SOLO_LOCK: add name (with deadline for all, without it with the
+    running one, if solo is off with the default deadline) or remove it; name None ends solo.
+    Returns deadline and names afterwards, (None, []) if solo is off. OSError goes to the
+    caller."""
+    path = _solo_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(SOLO_LOCK), "w") as lock:
+        _lock(lock)
+        # Ending does not need the content: so it also clears away a file that is not readable
+        until, projects = (None, {}) if name is None else solo_read(now, strict=True)
+        if name is not None and add:
+            projects[project_key(name)] = " ".join(name.split())
+            if deadline is not None:
+                until = deadline
+            elif until is None:
+                until = mute_default(now) or int(now) + PROJECT_MUTE_DEFAULT
+        elif name is not None:
+            projects.pop(project_key(name), None)
+        if not projects or until is None:
+            path.unlink(missing_ok=True)
+            return None, []
+        names = sorted(projects.values(), key=str.casefold)
+        content = "".join(f"{until}\t{n}\n" for n in names)
+        try:
+            _replace(path, content.encode("utf-8"))
+        except PermissionError:
+            if not WINDOWS:
+                raise
+            # On Windows replacing fails while a reader has the file open
+            path.write_text(content, encoding="utf-8")
+        return until, names
+
+
+def solo_add(name: str, deadline: int | None = None,
+             now: float | None = None) -> tuple[int | None, list[str]]:
+    """Project into the solo list and out of the list of muted projects (nobody switches both at
+    once). deadline then applies to all; without it the running one applies, if solo is off
+    SPEAK_MUTE_DURATION or PROJECT_MUTE_DEFAULT. Solo is never without a deadline."""
+    result = _solo_write(name, True, deadline, time.time() if now is None else now)
+    project_mute_set(name, None)
+    return result
+
+
+def solo_remove(name: str, now: float | None = None) -> tuple[int | None, list[str]]:
+    """Project out of the solo list; with the last one solo ends."""
+    return _solo_write(name, False, None, time.time() if now is None else now)
+
+
+def solo_end() -> None:
+    _solo_write(None, False, None, time.time())
+
+
+def _names_text(names: list[str]) -> str:
+    """"A", "A and B", "A, B and C", names as in the announcement."""
+    names = [project_display(n) for n in names]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def solo_sentence(deadline: int | None, names: list[str]) -> str:
+    """Sentence for the user after switching solo."""
+    if deadline is None or not names:
+        return "Conversation mode: solo ended, all projects speak again."
+    return (f"Conversation mode: solo for {_names_text(names)} {_until_text(deadline)}. Other "
+            "projects stay silent entirely, including questions. /speak solo off ends it.")
+
+
+def solo_notice(name: str) -> str:
+    """Addition to sentences in a session whose project stays silent because of solo; otherwise
+    empty. Empty in remote mode, the file lies on the computer there."""
+    if os.environ.get("SPEAK_REMOTE") or not solo_silences(name):
+        return ""
+    deadline, projects = solo_read()
+    if deadline is None:
+        return ""
+    return (f" Solo applies {_until_text(deadline)} for {_names_text(list(projects.values()))}, "
+            "this project stays silent; /speak solo adds it.")
+
+
+def solo_set(name: str | None, add: bool, deadline: int | None = None) -> tuple[int, str]:
+    """Switch solo where the file lies: here or on the computer from SPEAK_REMOTE. Add name
+    (deadline as with solo_add) or remove it; name None ends solo. Returns exit code and sentence
+    for the user."""
+    if os.environ.get("SPEAK_REMOTE"):
+        if name is None:
+            args = ["--solo-off"]
+        elif add:
+            args = ["--project-solo", name, *([str(int(deadline))] if deadline is not None else [])]
+        else:
+            args = ["--project-solo-off", name]
+        rc, out, error = _projects_remote(args, "solo")
+        return (0, out.strip()) if rc == 0 else (rc, f"Conversation mode: {error}.")
+    try:
+        if name is None:
+            solo_end()
+            until, names = None, []
+        elif add:
+            until, names = solo_add(name, deadline)
+        else:
+            until, names = solo_remove(name)
+    except OSError as e:
+        return 1, f"Conversation mode: solo not writable ({e})."
+    sentence = solo_sentence(until, names)
+    log_line(sentence)
+    return 0, sentence
+
+
+def solo_from_input(prompt: str, now: float | None = None,
+                    ) -> tuple[str | None, int | None, str]:
+    """For /speak solo [DURATION] and /speak solo off: ("add", deadline or None, notice) or
+    ("off", None, ""), otherwise (None, None, ""). Without a duration None: then the running
+    deadline applies (solo_add). A duration the hook does not understand counts as none; the
+    notice names it."""
+    hits = SPEAK_INPUT.match(prompt or "")
+    parts = (hits.group(1) or "").split(None, 1) if hits else []
+    if not parts or _first_word(parts[0]) != SOLO_WORD:
+        return None, None, ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if rest and _first_word(rest) == SOLO_OFF and len(rest.split()) == 1:
+        return "off", None, ""
+    if not rest:
+        return "add", None, ""
+    deadline, not_understood = mute_duration(rest, time.time() if now is None else now)
+    return "add", deadline, not_understood
 
 
 def projects_command(arguments: list[str]) -> int:
@@ -2789,12 +3106,46 @@ def projects_command(arguments: list[str]) -> int:
     elif not listing.get("ok"):
         log.error("%s", listing.get("error"))
     else:
+        solo_until = listing.get("solo_until")
+        if solo_until:
+            print(f"Solo {_until_text(int(solo_until))}")
         for entry in listing.get("projects") or []:
             until = entry.get("muted_until")
-            print(f"{entry.get('name')}" + (f"  muted {_until_text(int(until))}" if until else ""))
+            suffix = (f"  muted {_until_text(int(until))}" if until
+                      else "  solo" if entry.get("solo")
+                      else "  silent" if entry.get("silent") else "")
+            print(f"{entry.get('name')}{suffix}")
         if listing.get("more"):
             print(f"and {listing['more']} more")
     return 0 if listing.get("ok") else 1
+
+
+def solo_command(arguments: list[str], add: bool) -> int:
+    """project-solo NAME [DURATION] and project-solo-off NAME | --all for menu and terminal.
+    Without DURATION the running deadline applies (solo_add). The sentence goes to stdout; exit 0,
+    1 if not switched, 2 on a wrong call or a DURATION that is not a duration."""
+    if not arguments or not arguments[0].strip():
+        print("Usage: project-solo NAME [DURATION] (30m, 2h, until 17:30) | "
+              "project-solo-off NAME | --all", file=sys.stderr)
+        return 2
+    if add:
+        deadline = None
+        if len(arguments) > 1:
+            deadline, not_understood = mute_duration(" ".join(arguments[1:]), time.time())
+            if deadline is None:
+                print(f"project-solo: \"{not_understood}\" is not a duration (30m, 2h, until "
+                      "17:30)", file=sys.stderr)
+                return 2
+        rc, sentence = solo_set(arguments[0], True, deadline)
+    elif arguments == ["--all"]:
+        rc, sentence = solo_set(None, False)
+    elif len(arguments) == 1:
+        rc, sentence = solo_set(arguments[0], False)
+    else:
+        print("Usage: project-solo-off NAME | --all", file=sys.stderr)
+        return 2
+    print(sentence, file=sys.stdout if rc == 0 else sys.stderr)
+    return rc
 
 
 def project_switch_command(arguments: list[str], mute: bool) -> int:
@@ -2900,12 +3251,13 @@ def display(payload: dict) -> str | None:
     delta = payload.get("delta")
     if not isinstance(delta, str) or not marker_show_on():
         return None
-    return marker_as_quote(delta)
+    return marker_as_quote(delta) or marker_as_quote(delta, INTERIM_MARKER)
 
 
 def display_command() -> int:
     """Hook MessageDisplay (register --display). Prints nothing if there is nothing to reshape;
-    always ends with 0, so that Claude Code shows the original on any error."""
+    always ends with 0, so that Claude Code shows the original on any error. An interim sentence
+    it hands afterwards to a process of its own (interim_launch)."""
     try:
         payload = json.load(sys.stdin)
     except ValueError:
@@ -2920,7 +3272,12 @@ def display_command() -> int:
         return 0
     if text is not None:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "MessageDisplay",
-                                                 "displayContent": text}}))
+                                                 "displayContent": text}}), flush=True)
+    try:
+        interim_launch(payload)
+    # Broad as above: the display comes first, an interim sentence may be missing
+    except Exception as e:
+        log.error("Interim sentence not launched: %s", e)
     return 0
 
 
@@ -3262,20 +3619,36 @@ def fixed_part(text: str) -> str:
 
 
 def speak_out(payload: dict, text: str, marker: str = "", priority: bool = False,
-              reply: str = "", supersede: int = 0) -> None:
+              reply: str = "", supersede: int = 0, requested: str = "",
+              interim: int = 0) -> None:
     """Text with voice, session and announcement to the service. marker is the part of the text
     that comes from a speech marker; only it goes into the history, fixed sentences not, except
     the fallback sentence of the stop branch. reply is the whole answer there for replay
-    --full. supersede (start of the hook in epoch ms) see render."""
+    --full. supersede and interim (start of the hook in epoch ms) see render. requested is the
+    voice from the marker (project_voice).
+    Every announcement carries its project as ORIGIN_VARIABLE. If it stays silent because of solo
+    and this device computes itself, it does not reach the service at all; the history then holds
+    the marker or, without a marker, the fixed sentence, with SILENT_SOLO: it is the only hint
+    that a silent project is waiting. The marker first, so that history_complete finds it there."""
     session = str(payload.get("session_id") or "")
     name = announcement(payload) if session and os.environ.get("SPEAK_ANNOUNCE") != "0" else ""
-    voice = project_voice(payload)
-    entry_id = history_note(payload, marker, voice, reply=reply) if marker else ""
-    render(text, voice, session, name, entry_id, priority, fixed_part(text), supersede)
+    voice = project_voice(payload, requested)
+    origin = project(payload)
+    if origin:
+        os.environ[ORIGIN_VARIABLE] = origin
+    if origin and not os.environ.get("SPEAK_REMOTE") and solo_silences(origin):
+        history_note(payload, marker or text, voice, silent=SILENT_SOLO, reply=reply,
+                     interim=interim > 0)
+        log.info("Project %s is not in solo, the announcement stays silent", origin)
+        return
+    entry_id = (history_note(payload, marker, voice, reply=reply, interim=interim > 0)
+                if marker else "")
+    render(text, voice, session, name, entry_id, priority, fixed_part(text), supersede, interim)
 
 
 def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "",
-           priority: bool = False, fixed: str = "", supersede: int = 0) -> int:
+           priority: bool = False, fixed: str = "", supersede: int = 0,
+           interim: int = 0) -> int:
     """Text to the service, via device choice or remote mode in a background process, otherwise
     directly. entry_id names the entry in the history that a silent answer notes. priority
     applies only where this device lets its own service play: on the way over --deliver the
@@ -3283,8 +3656,9 @@ def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "
     would break off at the option. fixed (the fixed part for the stock) goes only to the
     speak.sh of this device, for the same reason never over ssh. supersede (start of the hook in
     epoch ms, 0 without) lets the service end older questions and approvals of the same session
-    (speech_service.py --supersede); likewise only to the speak.sh of this device. Exit code: 0
-    handed over or silent, otherwise 1."""
+    (speech_service.py --supersede); likewise only to the speak.sh of this device, as is interim
+    (start of the hook in epoch ms, 0 without), which marks the job as an interim sentence. Exit
+    code: 0 handed over or silent, otherwise 1."""
     if WINDOWS:
         fixed = ""  # the service there only delivers, it has no stock
     speak = ["-v", voice,
@@ -3299,7 +3673,7 @@ def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "
         # On Windows also without remote mode: the service there only delivers, playback is in
         # the background process with ffplay as in remote mode
         try:
-            playback_start(speak, text, source, entry_id, priority, fixed, supersede)
+            playback_start(speak, text, source, entry_id, priority, fixed, supersede, interim)
         except OSError as e:
             log.error("Playback cannot be started: %s", e)
             return 1
@@ -3312,11 +3686,12 @@ def render(text: str, voice: str, source: str, name: str = "", entry_id: str = "
         _CLOCK.mark("before_popen")
     rc = invoke([*speak, *(["--priority"] if priority else []),
                  *(["--supersede", str(supersede)] if supersede > 0 and source else []),
+                 *(["--interim", str(interim)] if interim > 0 and source else []),
                  *(["--fixed", fixed] if fixed else []), "-"], text)
     if _CLOCK is not None:
         _CLOCK.mark("handover")
-    if rc == MUTED_PROJECT_RC:
-        _project_silent_note(entry_id)
+    if rc in (MUTED_PROJECT_RC, SOLO_RC):
+        _project_silent_note(entry_id, rc)
         return 0
     return 0 if rc == 0 else 1
 
@@ -3357,20 +3732,23 @@ def _history_clean(dir: Path) -> None:
 
 
 def history_note(payload: dict, text: str, voice: str, project_name: str | None = None,
-                 silent: str = "", *, reply: str = "") -> str:
+                 silent: str = "", *, reply: str = "", interim: bool = False) -> str:
     """Text of a speech marker into the history before a device is chosen: so it also lists
     what stayed silent. Returns the ID, empty if nothing was written. An error does not hold
     up the answer. project_name replaces the project from the payload; this is how
     speech_service.py calls it for jobs of other devices (note_foreign_job), with positions,
     which is why reply stands behind them only as a keyword. silent notes at once that the
     answer stays silent (SILENT_PROJECT). reply is the whole answer (only from the stop
-    branch), unfiltered as in the transcript; audible filters per paragraph when reading out."""
+    branch), unfiltered as in the transcript; audible filters per paragraph when reading out.
+    interim marks an interim sentence, so that replay --full without N passes over it."""
     entry_id = f"{time.time_ns()}-{os.getpid()}"
     name = project(payload) if project_name is None else project_name
     entry = {"time": time.time(), "project": name, "voice": voice,
              "source": str(payload.get("session_id") or ""), "text": text, "silent": silent}
     if reply:
         entry["reply"] = reply[:REPLY_MAX]
+    if interim:
+        entry["interim"] = True
     dir = history_dir()
     try:
         dir.mkdir(parents=True, exist_ok=True)
@@ -3475,6 +3853,9 @@ def full_block(prompt: str, session: str, payload: dict) -> str:
             return (f"Conversation mode: this project is muted until "
                     f"{time.strftime('%H:%M', time.localtime(until))}, /speak unmute project "
                     "lifts it.")
+    notice_solo = solo_notice(name) if name else ""
+    if notice_solo:
+        return "Conversation mode: the answer stays silent." + notice_solo
     return ""
 
 
@@ -3875,7 +4256,8 @@ def history_play(entry: dict, text: str | None = None) -> int:
 def replay_command(arguments: list[str]) -> int:
     """replay: without an argument the last output of this device (last.pcm), with N or
     --id an entry of the history, rendered anew; with --full the whole answer of the entry
-    (without N the newest), prepared with audible. Exit 0, 1 error, 2 wrong call."""
+    (without N the newest that is not an interim sentence), prepared with audible. Exit 0, 1
+    error, 2 wrong call."""
     parser = argparse.ArgumentParser(prog="claude_speak.py replay",
                                      description="an earlier answer once more")
     group = parser.add_mutually_exclusive_group()
@@ -3886,7 +4268,8 @@ def replay_command(arguments: list[str]) -> int:
                         help="the whole answer instead of the speech marker, without code, at "
                              f"most about {AUDIBLE_WORDS_MAX} words")
     args = parser.parse_args(arguments)
-    if args.number is None and args.id is None:
+    newest = args.number is None and args.id is None
+    if newest:
         if not args.full:
             return replay()
         args.number = 1
@@ -3900,6 +4283,11 @@ def replay_command(arguments: list[str]) -> int:
     except OSError as e:
         log.error("History not readable: %s", e)
         return 1
+    if newest:
+        # Without a number the newest answer that could be heard: no interim sentence and nothing
+        # that stayed silent because of solo (that would mostly hit another project)
+        entries = [e for e in entries
+                   if not e.get("interim") and e.get("silent") != SILENT_SOLO]
     if args.id is not None:
         entry = next((e for e in entries if e["id"] == args.id), None)
     else:
@@ -4225,18 +4613,20 @@ def _turn_backwards(transcript: str, window: int = TURN_WINDOW):
             yield [b for b in content if isinstance(b, dict)]
 
 
-def marker_in_turn(transcript: str) -> str:
-    """Content of the last speech marker in Claude's texts since the last input; empty without
-    a marker. Before a question the marker stands in the text right before it."""
+def marker_in_turn(transcript: str) -> tuple[str, str]:
+    """Content of the last speech marker in Claude's texts since the last input and the voice it
+    names (marker_voice); both empty without a marker. Before a question the marker stands in the
+    text right before it."""
     for blocks in _turn_backwards(transcript):
         # Each block on its own: an open code block in one would otherwise hide the marker in the
         # next
         for b in reversed(blocks):
             if b.get("type") == "text":
-                text = spoken_text(str(b.get("text", "")))
+                block = str(b.get("text", ""))
+                text = spoken_text(block)
                 if text:
-                    return text
-    return ""
+                    return text, marker_voice(block)
+    return "", ""
 
 
 def tool_in_turn(transcript: str, payload: dict, window: int = TURN_WINDOW) -> bool:
@@ -4360,28 +4750,132 @@ def spoken_by(session: str, text: str) -> str:
     return source if value == hashlib.sha256(text.encode()).hexdigest() else ""
 
 
-def open_marker(payload: dict) -> str:
+def open_marker(payload: dict) -> tuple[str, str]:
     """For notification, question, approval and abort: the marker in the running turn that no
-    hook has spoken yet. If Claude writes the answer with its marker before a question, the turn
-    ends only after the user's answer, and the stop hook would come too late or never see the
-    marker; after an abort by an error it does not come at all."""
+    hook has spoken yet, and the voice it names; both empty without one. If Claude writes the
+    answer with its marker before a question, the turn ends only after the user's answer, and the
+    stop hook would come too late or never see the marker; after an abort by an error it does not
+    come at all."""
     transcript = str(payload.get("transcript_path") or "")
     session = str(payload.get("session_id") or "")
     if not transcript:
-        return ""
+        return "", ""
     try:
-        text = marker_in_turn(transcript)
+        text, requested = marker_in_turn(transcript)
     except (OSError, ValueError) as e:  # ValueError: null byte in the path
         log.error("Transcript not readable: %s", e)
-        return ""
+        return "", ""
     if not text or spoken_by(session, text):
-        return ""
+        return "", ""
     spoken_record(session, text, SPOKEN_NOTICE)
     if secret_suspected(text):
         # Recorded as spoken: the stop hook does not speak it afterwards either
         log_line(f"{SUSPECT_MARKER} ({_ident(session)})")
-        return ""
-    return text
+        return "", ""
+    return text, requested
+
+
+# --- Interim sentence --------------------------------------------------------------------
+
+def interim_possible() -> bool:
+    """Whether interim sentences can sound here: not switched off with INTERIM_OFF=0, and the hook
+    MessageDisplay is registered. Otherwise the SessionStart hook leaves out the section from
+    speak.md, and Claude writes no marker that nobody speaks."""
+    if os.environ.get(INTERIM_OFF) == "0":
+        return False
+    try:
+        registered = hooks_read(settings_read()[0])[1]
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    return HOOKS["MessageDisplay"] in registered.get("MessageDisplay", [])
+
+
+def interim_launch(payload: dict) -> None:
+    """From the hook display: if an interim marker stands in the shown text, a process of its own
+    takes over (interim), so that the display does not wait. Whether the marker counts and may
+    sound, only that process checks. Text of a subagent does not trigger MessageDisplay (measured
+    on Stimmwerk on 2026-12-22 with Claude Code 2.1.353); agent_id catches a version that changes
+    that."""
+    delta = payload.get("delta")
+    if not isinstance(delta, str) or payload.get("agent_id") or not INTERIM_MARKER.search(delta):
+        return
+    with open(playback_log(), "a", encoding="utf-8") as log_file:
+        child = subprocess.Popen([sys.executable, str(SCRIPT), "interim"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                 stderr=log_file, **_background())
+    child.stdin.write(json.dumps({**payload, "interim": _STARTED[0]}).encode())
+    child.stdin.close()
+
+
+def _text_block_with(transcript: str, content: str) -> str:
+    """The latest text block of this turn whose interim marker carries content; empty without."""
+    for blocks in _turn_backwards(transcript):
+        for b in reversed(blocks):
+            if b.get("type") == "text":
+                block = str(b.get("text", ""))
+                if marker_find(block, INTERIM_MARKER) == content:
+                    return block
+    return ""
+
+
+def interim_sentence(payload: dict) -> tuple[str, str]:
+    """The interim sentence of a message and the voice it names; both empty if none counts. Through
+    the Agent SDK (T3 Code) the message comes at once. The terminal sends it line by line, and a
+    line does not reveal whether it stands in a code block; but the whole text is already in the
+    transcript then (measured on Stimmwerk on 2026-12-22). If the message also carries a speech
+    marker, it is the finished answer or stands before a question, and only the speech marker
+    sounds."""
+    text = str(payload.get("delta") or "")
+    content = marker_find(text, INTERIM_MARKER)
+    if not content:
+        return "", ""
+    if payload.get("index") != 0 or payload.get("final") is not True:
+        transcript = str(payload.get("transcript_path") or "")
+        text = ""
+        deadline = time.monotonic() + TRANSCRIPT_WAIT
+        while transcript and not text:
+            try:
+                text = _text_block_with(transcript, content)
+            except (OSError, ValueError) as e:  # ValueError: null byte in the path
+                log.error("Transcript not readable: %s", e)
+                break
+            if not text and time.monotonic() >= deadline:
+                log.info("Interim sentence not in the transcript, it stays silent")
+                break
+            if not text:
+                time.sleep(0.1)
+    if not text or marker_find(text) is not None:
+        return "", ""
+    return content, marker_voice(text, INTERIM_MARKER)
+
+
+def interim(payload: dict) -> None:
+    """In the process that interim_launch starts: speak the interim sentence, with voice, device
+    choice, history and mute switches like an answer. It does not count as a spoken marker
+    (spoken_record): the stop hook speaks afterwards as always."""
+    session = str(payload.get("session_id") or "")
+    if (os.environ.get("SPEAK_OFF") == "1" or os.environ.get(INTERIM_OFF) == "0"
+            or mode_read(session) in ("off", "file")):
+        return
+    text, requested = interim_sentence(payload)
+    if not text:
+        return
+    if secret_suspected(text):
+        log_line(f"{SUSPECT_MARKER} ({_ident(session)})")
+        return
+    # Like a finished answer: a muted project lets only questions and approvals through
+    name = project(payload)
+    if name and not os.environ.get("SPEAK_REMOTE") and project_muted_until(name) is not None:
+        history_note(payload, text, project_voice(payload, requested), silent=SILENT_PROJECT,
+                     interim=True)
+        return
+    if name:
+        os.environ[PROJECT_VARIABLE] = name
+    ms = payload.get("interim")
+    speak_out(payload, text, text, requested=requested,
+              interim=ms if isinstance(ms, int) else _STARTED[0])
+    if _CLOCK is not None and "handover" in _CLOCK.marks:
+        chain_report(_CLOCK, "interim", session, payload, "")
 
 
 # --- Settings per device ------------------------------------------------------------------
@@ -4843,10 +5337,12 @@ def check(as_json: bool = False) -> int:
     available = available_voices()
     for part in invalid:
         report("Voice", f"SPEAK_VOICES: {part} is not a pair project=voice", True)
-    for name, voice in pairs.items():
-        if available and voice not in available:
-            report("Voice", f"SPEAK_VOICES: there is no {voice} for {name} "
-                   f"({', '.join(sorted(available))}), SPEAK_VOICE speaks there", True)
+    for name, voices in pairs.items():
+        for voice in voices:
+            if available and voice not in available:
+                report("Voice", f"SPEAK_VOICES: there is no {voice} for {name} "
+                       f"({', '.join(sorted(available))}), SPEAK_VOICE speaks instead of it",
+                       True)
 
     if WINDOWS and link_state()[0] == "outdated":
         report("Command", f"{command_link()} is an older copy; register renews it", True)
@@ -4961,6 +5457,15 @@ def check(as_json: bool = False) -> int:
                        "through; project-unmute lifts it earlier", notice=True)
         except OSError as e:
             report("Mute", f"{MUTED_PROJECTS} not readable ({e}); no project is muted",
+                   problem=True)
+        try:
+            solo_until, solo = solo_read(strict=True)
+            if solo_until is not None:
+                report("Mute", f"Solo {_until_text(solo_until)}: "
+                       f"{', '.join(sorted(solo.values(), key=str.casefold))}; other projects "
+                       "stay silent entirely, project-solo-off --all ends it", notice=True)
+        except OSError as e:
+            report("Mute", f"{SOLO_PROJECTS} not readable ({e}); solo does not apply",
                    problem=True)
     # At 0 % nothing plays, and unlike mute that shows no symbol in the menu bar
     volume = volume_read()
@@ -5511,8 +6016,9 @@ def setup(command: str, arguments: list[str]) -> int:
                             help="hooks Notification, PreToolUse and PermissionRequest: notice "
                             "when Claude asks or waits for an approval")
         parser.add_argument("--display", action="store_true",
-                            help="hook MessageDisplay: be able to show the speech marker in apps "
-                            "like T3 Code (switch: marker on)")
+                            help="hook MessageDisplay: speak interim sentences before longer work "
+                            "and be able to show the speech marker in apps like T3 Code (switch: "
+                            "marker on)")
         parser.add_argument("--switch", action="store_true",
                             help="switch entries of another installation to this one")
     parser.add_argument("--apply", nargs="?", const="", default=None, metavar="CHECK_VALUE",
@@ -5744,9 +6250,11 @@ def main() -> int:
     os.environ[HISTORY_NOTED] = "1"
     # Only the stop branch sets the mark of a finished answer. A value from settings.json or
     # from the environment of Claude Code would otherwise make questions silent; play inherits it
-    # from the Stop hook and needs it
+    # from the Stop hook and needs it. The same goes for the mark for solo, which only speak_out
+    # sets
     if sys.argv[1:2] != ["play"]:
         os.environ.pop(PROJECT_VARIABLE, None)
+        os.environ.pop(ORIGIN_VARIABLE, None)
     if sys.argv[1:2] == ["file"]:
         # A command with its own options and text, not a hook
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
@@ -5778,6 +6286,20 @@ def main() -> int:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format=LOG_FORMAT,
                             datefmt=LOG_TIME)
         return display_command()
+    # Internal like play: the process that display starts for an interim sentence. Variables in
+    # front of the stop hook in settings.json (remote mode, device choice) are missing in display
+    if sys.argv[1:2] == ["interim"]:
+        global _CLOCK
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format=LOG_FORMAT,
+                            datefmt=LOG_TIME)
+        config_apply()
+        _from_settings()
+        _CLOCK = Stopwatch()
+        try:
+            interim(json.load(sys.stdin))
+        except (OSError, ValueError, AttributeError) as e:
+            log.error("Interim sentence failed: %s", e)
+        return 0
     if sys.argv[1:2] in (["duck"], ["duck-level"]):
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         if sys.argv[1] == "duck":
@@ -5792,11 +6314,14 @@ def main() -> int:
         return replay_command(sys.argv[2:])
     # Projects muted for a while: before argparse, because an older version passes over unknown
     # events quietly with exit 0 and the app could not tell that from success
-    if sys.argv[1:2] in (["projects"], ["project-mute"], ["project-unmute"]):
+    if sys.argv[1:2] in (["projects"], ["project-mute"], ["project-unmute"], ["project-solo"],
+                         ["project-solo-off"]):
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         config_apply(report=False)
         if sys.argv[1] == "projects":
             return projects_command(sys.argv[2:])
+        if sys.argv[1] in ("project-solo", "project-solo-off"):
+            return solo_command(sys.argv[2:], sys.argv[1] == "project-solo")
         return project_switch_command(sys.argv[2:], sys.argv[1] == "project-mute")
     if sys.argv[1:3] == ["check", "--json"]:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
@@ -5830,7 +6355,6 @@ def main() -> int:
         return key_stop()
     if args.event == "key-mute":
         return key_mute()
-    global _CLOCK
     if args.event in CHAIN_EVENTS:
         _CLOCK = Stopwatch()
 
@@ -5880,6 +6404,8 @@ def main() -> int:
                 part = f"{file}\n\n{BRIEF}\n\n{style}" if file and style else ""
             else:
                 part = rules()
+                if not interim_possible():
+                    part = part.partition(INTERIM_SECTION)[0].rstrip()
         except OSError as e:
             log.error("speak.md not readable: %s", e)
             return 0
@@ -5904,6 +6430,22 @@ def main() -> int:
 
     if args.event == "prompt":
         prompt = str(payload.get("prompt", ""))
+        solo, deadline, not_understood = solo_from_input(prompt)
+        if solo:
+            # As with /speak mute the input does not reach Claude. solo off ends solo entirely, so
+            # that it also works from a silent session
+            project_name = project(payload)
+            if solo == "off":
+                sentence = solo_set(None, False)[1]
+            elif not project_name:
+                sentence = "Conversation mode: the project of this session cannot be determined."
+            else:
+                sentence = solo_set(project_name, True, deadline)[1]
+                if not_understood:
+                    sentence += (f" I did not understand the duration \"{not_understood}\", the "
+                                 "running deadline or the default deadline applies.")
+            print(json.dumps({"decision": "block", "reason": sentence}, ensure_ascii=False))
+            return 0
         switch, deadline, not_understood = project_switch_from_input(prompt)
         if switch:
             # As with /speak mute the input does not reach Claude
@@ -5915,6 +6457,8 @@ def main() -> int:
                 if not_understood:
                     sentence += (f" I did not understand the duration \"{not_understood}\", the "
                                  "default deadline applies.")
+                if switch == "unmute":
+                    sentence += solo_notice(project_name)
             print(json.dumps({"decision": "block", "reason": sentence}, ensure_ascii=False))
             return 0
         switch, deadline, not_understood = mute_from_input(prompt)
@@ -5924,9 +6468,10 @@ def main() -> int:
             # duration the default deadline applies, otherwise muted without a deadline
             if switch == "mute" and deadline is None:
                 deadline = mute_default()
-            print(json.dumps({"decision": "block",
-                              "reason": mute_set(switch == "mute", deadline, not_understood)},
-                             ensure_ascii=False))
+            sentence = mute_set(switch == "mute", deadline, not_understood)
+            if switch == "unmute":
+                sentence += solo_notice(project(payload))
+            print(json.dumps({"decision": "block", "reason": sentence}, ensure_ascii=False))
             return 0
         # /speak full goes to Claude (speak.md, "With full"), unless nobody heard the answer
         full = full_from_input(prompt)
@@ -5963,6 +6508,8 @@ def main() -> int:
 
     # Only text from a speech marker goes into the history, no fixed sentences
     marker = ""
+    # Voice the marker names (marker_voice); whether it applies, project_voice decides
+    requested = ""
     # Priority in the service (speech_service.py --priority): whoever waits for you to answer
     # comes before queued answers of other sessions. Only with a fixed sentence, a marker alone is
     # an ordinary answer
@@ -5974,7 +6521,7 @@ def main() -> int:
     if args.event == "notification":
         text = notice(payload)
         # First the answer, then the sentence why Claude is waiting; notice checks the mode
-        marker = open_marker(payload) if text else ""
+        marker, requested = open_marker(payload) if text else ("", "")
         if (text and payload.get("notification_type") == "permission_prompt"
                 and recently_announced(session)):
             # question or approval has announced already. A marker that was not yet in the
@@ -5993,7 +6540,7 @@ def main() -> int:
             transcript = transcript_await(payload)
             if _CLOCK is not None:
                 _CLOCK.mark("transcript")
-            marker = open_marker(payload)
+            marker, requested = open_marker(payload)
             if marker:
                 text = f"{marker} {text}"
     elif args.event == "abort":
@@ -6002,7 +6549,7 @@ def main() -> int:
         # finished answer. last_assistant_message is the error text here
         text = abort_announcement(payload)
         if text:
-            marker = open_marker(payload)
+            marker, requested = open_marker(payload)
             if marker:
                 text = f"{marker} {text}"
     elif mode_read(session) in ("off", "file"):
@@ -6016,6 +6563,7 @@ def main() -> int:
             for_history = reply
         found = marker_find(reply)
         text = found or ""
+        requested = marker_voice(reply)
         if text and spoken_by(session, text) == SPOKEN_NOTICE:
             # The marker stood before a question and has already sounded; no new text came
             # afterwards. No fallback: it would say "Done" although the answer is already spoken.
@@ -6038,8 +6586,8 @@ def main() -> int:
             # that it can be heard later, a fallback sentence does not play either. In remote
             # mode the computer there checks (PROJECT_VARIABLE)
             if marker:
-                history_note(payload, marker, project_voice(payload), silent=SILENT_PROJECT,
-                             reply=for_history)
+                history_note(payload, marker, project_voice(payload, requested),
+                             silent=SILENT_PROJECT, reply=for_history)
             log.info("Project %s is muted, the answer stays silent", project_name)
             return 0
         if project_name:
@@ -6062,7 +6610,8 @@ def main() -> int:
         # question or approval is answered then, the service ends it (--supersede). Notification
         # does not, it carries the marker of an open question
         supersede = _STARTED[0] if args.event in SUPERSEDE_EVENTS else 0
-        speak_out(payload, text, marker, priority, reply=for_history, supersede=supersede)
+        speak_out(payload, text, marker, priority, reply=for_history, supersede=supersede,
+                  requested=requested)
         if _CLOCK is not None and "handover" in _CLOCK.marks:
             chain_report(_CLOCK, args.event, session, payload, transcript)
     return 0

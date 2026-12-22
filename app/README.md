@@ -58,7 +58,8 @@ of the setup calls a command of the core and reads its JSON:
 | Menu "Tempo" | `claude_speak.py set SPEAK_TEMPO=… --json` |
 | Menu "Mute", "Stop", "Replay" | `claude_speak.py key-mute`, `key-stop`, `replay` |
 | Menu "Mute for" | `claude_speak.py key-mute 5m` to `key-mute 360m` |
-| Menu "Projects" | `claude_speak.py projects --json`; a click on a project `project-mute NAME 60m` (duration from the head of the menu, 5m to 360m) or `project-unmute NAME`, "Unmute all" `project-unmute --all`; the project in the status line from the status of the service (field `project`) |
+| Menu "Projects" | `claude_speak.py projects --json`; a click on a project `project-mute NAME 60m` (duration from the head of the menu, 5m to 360m) or `project-unmute NAME`, "Unmute all" `project-unmute --all`; with ⌥ `project-solo NAME 60m`, without a duration if solo already applies (field `solo_until`), or `project-solo-off NAME`, "End solo" `project-solo-off --all`; right column from the fields `solo` and `silent`; the project in the status line from the status of the service (field `project`) |
+| Symbol during solo | the file `solo-projects` under `~/.cache/voicemill`, watched like `mute`; only the tallest pipe stays strong while the latest deadline in it is not over |
 | Slider "Volume" | `claude_speak.py volume 0` to `volume 100`, each with `--json` |
 | Menu "Pause for microphone" | `claude_speak.py microphone on --json`, `microphone off --json` |
 | Menu "Lower other sounds" | `claude_speak.py duck on --json`, `duck off --json`; while on, `duck watch` runs from the bundle |

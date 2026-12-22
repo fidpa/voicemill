@@ -9,11 +9,12 @@ an abort).
 Usage:
     .venv/bin/python tools/speech_service.py [-v VOICE] [-t TEMPO] [--louder DB] [--keep-breath]
         [--wait | --deliver | --file] [--source ID [--announce TEXT]] [--priority]
-        [--supersede MS] [--fixed PART] [TEXT | -]
+        [--supersede MS] [--interim MS] [--fixed PART] [TEXT | -]
     .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]] | --status
     .venv/bin/python tools/speech_service.py --quit | --prestart
     .venv/bin/python tools/speech_service.py --projects | --project-mute NAME DEADLINE
-        | --project-unmute NAME | --projects-unmute
+        | --project-unmute NAME | --projects-unmute | --project-solo NAME [DEADLINE]
+        | --project-solo-off NAME | --solo-off
 
 Design:
     - A service keeps the model loaded and listens on a Unix socket
@@ -45,6 +46,10 @@ Design:
       later ends when it is taken (_take). Ordinary answers and delivered jobs stay. Measured
       2026-12-08 to 2026-12-17 on Stimmwerk: questions sound for 29 s in the median, and in 49
       cases the next job of the same session came while its announcement was still sounding.
+    - --interim MS marks an interim sentence of the hook script ("I am taking a quick look", MS as
+      with --supersede). It waits like an answer and has no priority. As long as it is not
+      sounding, a job with --supersede and a younger interim sentence of the same source end it,
+      and after INTERIM_MAX it expires; once it is sounding, it plays to the end.
     - --fixed names a fixed part of the text, such as "Claude is waiting for your approval for
       a command:". The service computes it once, checks the recording and stores it in the
       stock under STOCK_DIR; after that it plays it without computing (stock.py,
@@ -95,14 +100,24 @@ Design:
       before the service starts; over ssh it notes it in the history. In the service the job
       carries the project (field project), and a queued job whose project has become muted
       meanwhile ends when it is taken (_project_silent); what is sounding already plays to the
-      end. --projects, --project-mute, --project-unmute and --projects-unmute read and switch
-      the file for another device whose hook script lets this one compute.
+      end.
+      Solo (file SOLO_PROJECTS next to it, the same lines, one deadline for all): A call with the
+      mark ORIGIN_VARIABLE (every announcement of a session, also questions and approvals) or,
+      from a hook without solo, PROJECT_VARIABLE, whose project is not in the list, is after the
+      mute list likewise not accepted and ends with SOLO_RC, without ORIGIN_VARIABLE with
+      MUTED_PROJECT_RC, which an older hook knows. In the service the job carries the field
+      origin, _project_silent drops it likewise when it is taken, and a queued silent job pauses
+      no answer (_priority_waiting).
+      --projects, --project-mute, --project-unmute, --projects-unmute, --project-solo,
+      --project-solo-off and --solo-off read and switch the files for another device whose hook
+      script lets this one compute.
       Timing points of the chain from the hook to the first sound: the hook script gives each
       job an ID (environment CHAIN_VARIABLE, "<8 hex> <epoch ms>"), the call passes it on as
       the field chain. The service writes one line "Received: {...}" per job and exactly one
       end line "Job: {...}" with reason (done, aborted, paused, silent, stopped, superseded,
       expired, error) and points in time in ms from receipt, up to the first audible sound at the DAC
-      (field sound_ms); also without an ID. Evaluated by chain.py.
+      (field sound_ms); also without an ID. Evaluated by chain.py. If the voice has additional
+      references (qwen.load_manners), the field manners counts the chunks per recording.
       The volume of this device (file VOLUME next to it, 0 to 100 percent) it applies when
       playing (with_volume) and reads again while it plays; audio for --deliver, --file and
       LAST_PCM stays unchanged.
@@ -132,8 +147,8 @@ Design:
 Protocol: one JSON line per connection, one JSON line as the reply.
     {"cmd": "speak", "text": "...", "voice": "narrator", "tempo": 1.2, "louder": 0,
      "source": "", "announce": "", "keep_breath": false, "wait": false, "priority": false,
-     "project": "", "fixed": "", "supersede": 0, "chain": "", "chain_send_ms": 0,
-     "chain_service_started": false}
+     "project": "", "origin": "", "fixed": "", "supersede": 0, "interim": 0, "chain": "",
+     "chain_send_ms": 0, "chain_service_started": false}
     {"cmd": "stop", "source": "", "else_current": false} | {"cmd": "status"} | {"cmd": "quit"}
     chain and the two fields after it only serve the log; a chain that does not follow the
     pattern "<8 hex> <13 digits>" the service skips without rejecting the job.
@@ -155,8 +170,12 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     continuation and names its values. The service ignores "priority" with "deliver".
     "supersede" is a whole number (epoch ms, 0 off) and only acts with "source": priority jobs
     of the same source that are older end with reason superseded. Older means: earlier by
-    supersede, else by the clock time from chain, else by the receipt; a value after the
-    receipt counts as the receipt.
+    supersede or interim, else by the clock time from chain, else by the receipt; a value after
+    the receipt counts as the receipt. "interim" (epoch ms, 0 off) likewise only acts with
+    "source": the job is an interim sentence (--interim) and ends with reason superseded or
+    expired if it does not sound in time; with "deliver" the caller decides about that. It is
+    computed in one piece and brought to the level of the answers (_level_match), the correction
+    per chunk stands as level_match_db in the end line.
     On Windows every request also carries "token" from the address file.
     Next to the socket, as long as the service runs, lies speech_service.state with one JSON
     line {"state": "loading" | "ready" | "speaking" | "error", "pid": ..., "version": ...,
@@ -336,7 +355,15 @@ MUTED_PROJECTS = "muted-projects"
 PROJECT_VARIABLE = "SPEAK_PROJECT"  # as in the hook script
 MUTED_PROJECT_RC = 76  # as in the hook script: job not accepted, the project is muted
 SILENT_PROJECT = "project"  # note in the history, as in the hook script
-_projects_state: tuple = (None, {})  # (identity of the file, key to deadline), _muted_projects
+# Solo (solo_add in the hook script): lines as in MUTED_PROJECTS, one deadline for all. A job
+# with a project (ORIGIN_VARIABLE, else PROJECT_VARIABLE) stays silent if it is not in the
+# list; without a project it sounds
+SOLO_PROJECTS = "solo-projects"
+ORIGIN_VARIABLE = "SPEAK_ORIGIN"  # as in the hook script
+SOLO_RC = 77  # as in the hook script: job not accepted, the project is not in the solo
+SILENT_SOLO = "solo"  # note in the history, as in the hook script
+# File name to (identity of the file, key to deadline), _deadlines
+_deadlines_state: dict[str, tuple] = {}
 # Timing points of the chain from the hook to the first sound: ID per job from the hook script,
 # "<8 hex> <epoch ms of the call>", as in the hook script. The service writes one line Received
 # and one end line Job per job into the log; a value that does not fit stays empty
@@ -364,17 +391,17 @@ def _project_display(name: str) -> str:
     return f"{name[:1].upper()}{name[1:]}"
 
 
-def _muted_projects() -> dict:
-    """Key to deadline from MUTED_PROJECTS, by the rules of muted_projects_read in the hook
-    script: without a file or unreadable none. Read again only when the file changed; the
-    service asks with every job."""
-    global _projects_state
-    path = LAST_PCM.with_name(MUTED_PROJECTS)
+def _deadlines(file: str) -> dict:
+    """Key to deadline from MUTED_PROJECTS or SOLO_PROJECTS, by the rules of _projects_lines in
+    the hook script: without a file or unreadable empty. Read again only when the file changed;
+    the service asks with every job."""
+    path = LAST_PCM.with_name(file)
     try:
         info = path.stat()
         ident = (info.st_ino, info.st_mtime_ns, info.st_size)
-        if ident == _projects_state[0]:
-            return _projects_state[1]
+        state = _deadlines_state.get(file)
+        if state is not None and ident == state[0]:
+            return state[1]
         content = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return {}
@@ -383,14 +410,24 @@ def _muted_projects() -> dict:
         deadline, tab, name = line.partition("\t")
         if tab and name.strip() and deadline and not deadline.strip("0123456789"):
             projects[_project_key(name)] = int(deadline)
-    _projects_state = (ident, projects)
+    _deadlines_state[file] = (ident, projects)
     return projects
 
 
 def _project_muted(name: str) -> bool:
     """Whether the project is muted right now; an empty name never."""
-    deadline = _muted_projects().get(_project_key(name)) if name.strip() else None
+    deadline = _deadlines(MUTED_PROJECTS).get(_project_key(name)) if name.strip() else None
     return deadline is not None and deadline > time.time()
+
+
+def _solo_silences(name: str) -> bool:
+    """Whether a job from this project stays silent because of solo, as solo_silences in the hook
+    script: solo applies until the latest deadline of the list; an empty name never."""
+    if not name.strip():
+        return False
+    solo = _deadlines(SOLO_PROJECTS)
+    return (max(solo.values(), default=0) > time.time()
+            and _project_key(name) not in solo)
 
 
 def _muted() -> bool:
@@ -598,6 +635,18 @@ MICROPHONE_DEBOUNCE = 0.5  # second hit at the earliest after this; only two in 
 MICROPHONE_RUN_ON = 3.0  # this long without a hit before the service speaks on
 MICROPHONE_MAX = 300.0  # this long a job waits in the pause, then it expires
 MICROPHONE_MAX_PRIORITY = 1800.0  # the same for questions, the youngest per source
+# This old an interim sentence may be (field interim) when its turn comes; after that it
+# expires. As in the hook script, a test keeps both the same
+INTERIM_MAX = 20
+# Level of an interim sentence (_level_match): target in dB against the loudness of the recording
+# of the voice, and the largest correction up and down. Measured on Stimmwerk on 2026-12-22 on
+# nine voices with 16 short sentences and five answers each, after 8 dB of gain: distance to the
+# answers before the correction -2.6 to +5.4 dB
+LEVEL_MATCH_OFFSET = -0.5
+LEVEL_MATCH_MAX = 6.0
+# If the audio comes via --deliver, the call carries the moment in this variable instead of as an
+# option (as in the hook script): an older speak.sh on another device would abort at --interim
+INTERIM_VARIABLE = "SPEAK_INTERIM_SENTENCE"
 # This long after the last job the watch still asks: delivered audio runs on for up to about
 # 40 s from the buffers of ssh
 MICROPHONE_AWAKE = 60.0
@@ -861,8 +910,9 @@ def amplify(audio: np.ndarray, db: float) -> np.ndarray:
     each sample the needed attenuation in dB is determined; the maximum over a window of
     twice LIMIT_LOOKAHEAD, averaged over LIMIT_LOOKAHEAD, starts the attenuation before the
     peak and is never below the needed value. Afterwards it goes back by LIMIT_RELEASE dB
-    per second, like the release of alimiter. Without gain the audio stays unchanged."""
-    if db <= 0 or not len(audio):
+    per second, like the release of alimiter. With 0 dB the audio stays unchanged; negative makes
+    it quieter (Service._level_match)."""
+    if db == 0 or not len(audio):
         return audio
     # A NaN or Inf would otherwise run through cummax and cumsum into the whole rest of the chunk
     x = np.nan_to_num(audio.astype(np.float32), nan=0.0, posinf=1.0, neginf=-1.0)
@@ -884,6 +934,54 @@ def amplify(audio: np.ndarray, db: float) -> np.ndarray:
     n = np.arange(len(x))
     mean = (total[n + lookahead] - total[n]) / lookahead
     return (x * (10 ** (-mean / 20))).astype(np.float32)
+
+
+def _k_weighting(freq: np.ndarray, rate: int) -> np.ndarray:
+    """Magnitude of the K-weighting from ITU-R BS.1770 per frequency: high shelf and high-pass,
+    from the analog corner values for any sample rate (the standard names coefficients only for
+    48 kHz)."""
+    z = np.exp(-2j * np.pi * freq / rate)
+
+    def filter_(b, f0: float, q: float) -> np.ndarray:
+        k = math.tan(math.pi * f0 / rate)
+        denominator = (1 + k / q + k * k) + 2 * (k * k - 1) * z + (1 - k / q + k * k) * z ** 2
+        numerator = b(k, q)
+        return (numerator[0] + numerator[1] * z + numerator[2] * z ** 2) / denominator
+
+    high = 10 ** (3.999843853973347 / 20)
+    band = high ** 0.4996667741545416
+    shelf = filter_(lambda k, q: (high + band * k / q + k * k, 2 * (k * k - high),
+                                  high - band * k / q + k * k),
+                    1681.974450955533, 0.7071752369554196)
+    # The high-pass is not normalized to 1, as in the standard, hence the factor of the denominator
+    high_pass = filter_(lambda k, q: [(1 + k / q + k * k) * c for c in (1.0, -2.0, 1.0)],
+                        38.13547087602444, 0.5003270373238773)
+    return np.abs(shelf * high_pass)
+
+
+def loudness(audio: np.ndarray, rate: int = qwen.SAMPLE_RATE) -> float | None:
+    """Integrated loudness in LUFS after EBU R 128 (mono), like ffmpeg ebur128: K-weighting,
+    blocks of 0.4 s every 0.1 s, gates at -70 LUFS and 10 dB below the mean. None without
+    speech. A sound under 0.4 s counts as one block, padded with silence."""
+    if not len(audio):
+        return None
+    x = np.nan_to_num(np.asarray(audio, np.float64), nan=0.0, posinf=1.0, neginf=-1.0)
+    n = len(x) + rate // 2  # room for the ringing out, the convolution via the FFT is cyclic
+    spectrum = np.fft.rfft(x, n) * _k_weighting(np.fft.rfftfreq(n, 1 / rate), rate)
+    block, step = int(0.4 * rate), int(0.1 * rate)
+    y = np.fft.irfft(spectrum, n)[:max(len(x), block)]
+    total = np.concatenate([[0.0], np.cumsum(y * y)])
+    begin = np.arange(0, len(y) - block + 1, step)
+    power = np.maximum((total[begin + block] - total[begin]) / block, 1e-20)
+
+    def lufs(value):
+        return -0.691 + 10 * np.log10(value)
+
+    power = power[lufs(power) > -70]
+    if not len(power):
+        return None
+    power = power[lufs(power) > lufs(power.mean()) - 10]
+    return float(lufs(power.mean()))
 
 
 def wsola(audio: np.ndarray, tempo: float) -> np.ndarray:
@@ -1152,6 +1250,9 @@ class Job:
     # when the job is taken, the job stays silent (Service._project_silent); empty, it always
     # sounds
     project: str = ""
+    # Project of every announcement of a session (ORIGIN_VARIABLE, else the mark above): if it is
+    # not in the solo list when the job is taken, the job stays silent (Service._project_silent)
+    origin: str = ""
     # Rest of a paused answer: sentences as (sentence, paragraph_end) instead of text, so that
     # the paragraph pauses stay; shares done, abort and result with the original
     continuation: bool = False
@@ -1185,6 +1286,13 @@ class Job:
     # this hit, and its end line then carries the reason superseded
     supersede_ms: int = 0
     superseded: bool = False
+    # Field interim of the request (start of the hook in epoch ms, 0 without): an interim sentence
+    # before longer work. As long as it is not sounding, every job with supersede and every
+    # younger interim sentence of its source ends it, and after INTERIM_MAX it expires
+    interim_ms: int = 0
+    # Interim sentence, also a delivered one (there interim_ms stays 0): compute in one piece and
+    # bring to the level of the answers (Service._level_match)
+    level_match: bool = False
 
     def over(self, round: int) -> bool:
         return self.round != round or self.abort.is_set()
@@ -1194,7 +1302,8 @@ class Job:
         """When the job came into being, for "older" when superseding: the start of the hook,
         else the clock time of the call from chain, else the receipt; never after the receipt.
         A continuation inherits the values of its original."""
-        return min(self.supersede_ms or self.chain_call_ms or self.received_ms, self.received_ms)
+        return min(self.supersede_ms or self.interim_ms or self.chain_call_ms
+                   or self.received_ms, self.received_ms)
 
 
 class JobQueue(queue.Queue):
@@ -1284,6 +1393,7 @@ class Service:
         self.stock = stock.Stock(STOCK_DIR, STOCK_SWITCH)
         # State of the breath detection for the key in the stock, set with attenuate
         self.breath_ident = ""
+        self._voice_lufs: dict[str, float | None] = {}  # loudness of the recording, _level_match
         self.model = None  # set by the speaker thread after loading
         # Streaming (BlockStream): determined after loading (stream_possible), else off, also in
         # tests that create the service without a model. breath_gains is breath.gains, set with
@@ -1524,13 +1634,15 @@ class Service:
             deliver = _field(request, "deliver", bool, False)
             priority = _field(request, "priority", bool, False)
             project = _field(request, "project", str, "").strip()
+            origin = _field(request, "origin", str, "").strip()
             # Empty or not in the text: the job runs as without, it is not rejected
             fixed = _field(request, "fixed", str, "").strip()
             supersede = _field(request, "supersede", int, 0)
+            interim = _field(request, "interim", int, 0)
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": str(e)}
-        if supersede < 0:
-            return {"ok": False, "error": "supersede must not be negative"}
+        if supersede < 0 or interim < 0:
+            return {"ok": False, "error": "supersede and interim must not be negative"}
         if deliver and (wait or conn is None):
             return {"ok": False, "error": "deliver does not work together with wait"}
         if WINDOWS and not deliver:
@@ -1553,10 +1665,12 @@ class Service:
         job = Job(text=text, voice=voice, tempo=tempo, keep_breath=keep_breath,
                   round=self.round, louder=louder, source=source, announce=announce,
                   target=conn if deliver else None, priority=priority and not deliver,
-                  project=project, fixed_text=fixed,
-                  supersede_ms=supersede if source else 0)
+                  project=project, origin=origin, fixed_text=fixed,
+                  supersede_ms=supersede if source else 0,
+                  interim_ms=interim if source and not deliver else 0,
+                  level_match=bool(interim and source))
         self._received_report(job, request)
-        if job.supersede_ms:
+        if job.supersede_ms or job.interim_ms:
             # Before queueing: the new job thus does not stand among the hit ones
             self._supersede(job)
         if deliver:
@@ -1601,6 +1715,8 @@ class Service:
                   "mono_ms": round(job.received * 1000)}
         if job.supersede_ms:
             values["supersede"] = True
+        if job.interim_ms:
+            values["interim"] = True
         if job.chain:
             values["chain"] = job.chain
             values["client_ms"] = job.received_ms - job.chain_call_ms
@@ -1764,9 +1880,13 @@ class Service:
         then under the player lock, like the stop per source, the queued ones, the fetched one
         and the one that is playing right now. Only then flush empties the buffer, else another
         answer would sound there. A delivered job never has priority and stays; a continuation
-        shares abort with its original."""
+        shares abort with its original.
+        Older interim sentences of the source end likewise, but only as long as they are not
+        sounding: the short sentence would otherwise end in the middle of a word. If new is an
+        interim sentence itself, it hits only older interim sentences; an open question stays."""
         source, moment = new.source, new.created_ms
-        if moment > self._superseded.get(source, 0):
+        only_interim = not new.supersede_ms
+        if not only_interim and moment > self._superseded.get(source, 0):
             self._superseded[source] = moment
         hit = 0
         with self._player_lock:
@@ -1775,8 +1895,13 @@ class Service:
             current = self.current
             for job in {id(j): j for j in (*candidates, self.in_progress, current)
                         if j is not None}.values():
-                if (job is new or not job.priority or job.source != source
+                if (job is new or job.source != source
                         or job.created_ms >= moment or job.over(self.round)):
+                    continue
+                if job.interim_ms:
+                    if "enqueued" in job.times:
+                        continue  # sounding already; set under the player lock
+                elif only_interim or not job.priority:
                     continue
                 job.superseded = True
                 job.abort.set()
@@ -1784,27 +1909,48 @@ class Service:
                 if job is current and job.target is None and self.player is not None:
                     self.player.flush()
         if hit:
-            log.info("%d priority job(s) of the same source superseded", hit)
+            log.info("%d job(s) of the same source superseded", hit)
+
+    def _interim_expired(self, job: Job) -> bool:
+        """Whether an interim sentence is too old to sound any more (INTERIM_MAX)."""
+        return (job.interim_ms > 0
+                and _ms_epoch() - job.created_ms > INTERIM_MAX * 1000)
 
     def _speaking_project(self) -> str:
         """Project of the job the service is speaking or delivering right now, as the
         announcement names it; for the status line of the app. From the mark of a finished
-        answer, else from the announcement; empty if nothing speaks or the job names none."""
+        answer or the field origin, else from the announcement; empty if nothing speaks or the
+        job names none."""
         job = self.current
         if job is None or not self.speaking:
             return ""
-        if job.project:
-            return _project_display(job.project)
+        if job.project or job.origin:
+            return _project_display(job.project or job.origin)
         hit = ANNOUNCE_PROJECT.fullmatch(job.announce.strip())
         return hit.group(1) if hit else ""
 
+    @staticmethod
+    def _will_be_silent(job: Job) -> str:
+        """Why the job would stay silent now: "muted" (finished answer of a muted project),
+        "solo" (project not in the solo), else empty."""
+        if job.project and _project_muted(job.project):
+            return "muted"
+        if _solo_silences(job.origin or job.project):
+            return "solo"
+        return ""
+
     def _project_silent(self, job: Job) -> bool:
-        """Job with the mark of a finished answer whose project has become muted meanwhile:
-        it ends silently before it begins; a continuation too. True if it is dropped. What is
-        sounding already plays to the end."""
-        if not job.project or not _project_muted(job.project):
+        """Job with the mark of a finished answer whose project has become muted meanwhile, or
+        with a project that is not in the solo: it ends silently before it begins; a
+        continuation too. True if it is dropped. What is sounding already plays to the end."""
+        reason = self._will_be_silent(job)
+        if not reason:
             return False
-        log.info("Project %s is muted, job dropped", job.project)
+        if reason == "solo":
+            log.info("Project %s is not in the solo, job dropped",
+                     job.origin or job.project)
+        else:
+            log.info("Project %s is muted, job dropped", job.project)
         self._end(job, "silent")
         # In place: a continuation shares the result with the original
         job.result["aborted"] = True
@@ -1818,10 +1964,13 @@ class Service:
         self.current = job
         if job.source and job.received <= self._stopped.get(job.source, -1.0):
             job.abort.set()
-        if (job.priority and job.source
+        if ((job.priority or job.interim_ms) and job.source
                 and job.created_ms < self._superseded.get(job.source, 0)):
             # A younger job of the same source has superseded it already
             job.superseded = True
+            job.abort.set()
+        expired = not job.over(self.round) and self._interim_expired(job)
+        if expired:
             job.abort.set()
         if job.over(self.round):
             self.current = None
@@ -1829,7 +1978,7 @@ class Service:
                 # It shares the result with the original, which did not say aborted yet
                 job.result["aborted"] = True
                 log.info("Continuation dropped (stopped)")
-            self._end(job, "stopped")
+            self._end(job, "expired" if expired else "stopped")
             job.done.set()
             return False
         return True
@@ -1877,6 +2026,7 @@ class Service:
         log.info("Model loaded in %.1f s, streaming %s", self.load_time,
                  "on" if self.stream_on else "off")
 
+        # Per voice (ref_audio, ref_text, additional references from qwen.load_manners)
         refs: dict[str, tuple] = {}
         while not self.end.is_set():
             if self._microphone_holds():
@@ -1907,7 +2057,12 @@ class Service:
             self._state_report()
             try:
                 if job.voice not in refs:
-                    refs[job.voice] = qwen.load_reference(model, job.voice)
+                    refs[job.voice] = (*qwen.load_reference(model, job.voice),
+                                       qwen.load_manners(model, job.voice))
+                    if refs[job.voice][2]:
+                        log.info("Voice %s with manners: %s", job.voice,
+                                 ", ".join(refs[job.voice][2]))
+                ref_audio, ref_text, manners = refs[job.voice]
                 job.begin = time.monotonic()
                 job.times["begin"] = job.begin
                 if job.fixed_text and job.plan is None:
@@ -1918,8 +2073,8 @@ class Service:
                 else:
                     job.text = text_with_announcement(job, self.last_source)
                 job.times["plan"] = time.monotonic()
-                self._speak(model, job, *refs[job.voice],
-                            None if job.keep_breath else self.attenuate)
+                self._speak(model, job, ref_audio, ref_text,
+                            None if job.keep_breath else self.attenuate, manners)
                 if job.result.get("audio_s"):
                     self.last_source = job.source
             except Exception as e:
@@ -2149,14 +2304,15 @@ class Service:
         self.breath = "on"
         return breath.attenuate
 
-    def _speak(self, model, job: Job, ref_audio, ref_text: str, attenuate) -> None:
+    def _speak(self, model, job: Job, ref_audio, ref_text: str, attenuate,
+               manners: dict | None = None) -> None:
         # The lock is taken before the first chunk: if the job waits, the computing after it
         # costs only the time until the first sound, and the mute switch still acts before it
         locked = self._lock_take(job) if job.target is None else False
         if job.target is None:
             job.times["lock"] = time.monotonic()
         try:
-            self._output(model, job, ref_audio, ref_text, attenuate)
+            self._output(model, job, ref_audio, ref_text, attenuate, manners)
         finally:
             if locked:
                 self.device_lock.release("job")
@@ -2174,7 +2330,7 @@ class Service:
                 if held is None:
                     log.warning("Player lock not usable, playing without it: %s", content)
                     return False
-                if self.end.is_set():
+                if self.end.is_set() or self._interim_expired(job):
                     job.abort.set()
                 if job.over(self.round):
                     return False
@@ -2189,13 +2345,15 @@ class Service:
 
     def _priority_waiting(self, job: Job) -> bool:
         """Whether a job with priority of another source is queued that still counts (not
-        stopped, not dropped); reason to pause job."""
+        stopped, not dropped); reason to pause job. A priority job that would stay silent when
+        taken (muted project, not in the solo) pauses nothing."""
         with self.jobs.mutex:
             for queued in self.jobs.queue:
                 if (queued.priority and queued.source != job.source
                         and not queued.over(self.round)
                         and not (queued.source and queued.received
-                                 <= self._stopped.get(queued.source, -1.0))):
+                                 <= self._stopped.get(queued.source, -1.0))
+                        and not self._will_be_silent(queued)):
                     return True
         return False
 
@@ -2264,9 +2422,11 @@ class Service:
             source=job.source, announce=job.announce, received=job.received,
             done=job.done, abort=job.abort, result=job.result,
             continuation=True, plan=plan, number=job.number, priority=job.priority,
-            project=job.project, fixed=job.fixed, nr=job.nr, chain=job.chain,
-            chain_call_ms=job.chain_call_ms, received_ms=job.received_ms,
-            supersede_ms=job.supersede_ms)
+            project=job.project, origin=job.origin, fixed=job.fixed, nr=job.nr,
+            chain=job.chain, chain_call_ms=job.chain_call_ms,
+            received_ms=job.received_ms, supersede_ms=job.supersede_ms,
+            interim_ms=job.interim_ms,
+            level_match=job.level_match)
         # Queue first, then mark as paused: otherwise nobody would set done if something went
         # wrong in between
         self.jobs.put(continuation)
@@ -2582,13 +2742,23 @@ class Service:
         self.jobs.put(job)
         return True
 
-    def _output(self, model, job: Job, ref_audio, ref_text: str, attenuate) -> None:
+    def _output(self, model, job: Job, ref_audio, ref_text: str, attenuate,
+                manners: dict | None = None) -> None:
         if job.target is None:
             self._volume_set()
             # The previous job stopped the stream, the buffer is empty: the first block after
             # it belongs to this job
             self._player_measurement_reset()
         plan = job.plan if job.plan is not None else chunks(job.text)
+        # Reference per chunk (qwen.choose_manners). An interim sentence and fixed chunks stay with
+        # the recording of the voice: their level and their stock refer to it
+        recording = (ref_audio, ref_text)
+        choice = ["recording"] * len(plan)
+        if manners and not job.level_match:
+            choice = [("recording" if e[0] in job.fixed else m) for e, m
+                      in zip(plan, qwen.choose_manners([e[0] for e in plan], manners),
+                             strict=True)]
+            job.measurement["manners"] = {m: choice.count(m) for m in dict.fromkeys(choice)}
         # Per sentence in the buffer: [audio, sentence, paragraph_end, taken_back, marked for
         # the pause], for _pause and LAST_PCM (what the speaker gets). On the service, so that
         # the watch of the microphone can mark at the begin of the pause (_buffer_take_back)
@@ -2605,15 +2775,18 @@ class Service:
         skipped = 0
         breaths = None if attenuate is None else 0  # None: not attenuated
         # Stream (BlockStream): not on Windows, before mlx-audio 0.6.4, for the first job after
-        # loading, at a tempo other than 1 (atempo would run per block and give seams) and when
-        # the service computed too slowly last
+        # loading, at a tempo other than 1 (atempo would run per block and give seams), when the
+        # service computed too slowly last and for an interim sentence (_level_match needs the
+        # whole sentence)
         factor = self._stream_factor()
         stream = (self.stream_on and not self.after_load and not filter_chain(job.tempo)
+                  and not job.level_match
                   and (factor is None or factor < STREAM_MAX))
         if self.stream_on and factor is not None:
             job.measurement["stream_factor"] = round(factor, 2)
         for i, entry in enumerate(plan):
             sentence, paragraph_end = entry[0], entry[1]
+            ref_audio, ref_text = recording if choice[i] == "recording" else manners[choice[i]]
             # Audio of a sentence that _pause took back from the buffer computed already
             precomputed = entry[2] if len(entry) > 2 else None
             if job.target is None and _muted():
@@ -2686,7 +2859,12 @@ class Service:
                         breaths = None
                     breath += time.monotonic() - t
                 path: list = []
-                audio = postprocess(audio, job.tempo, job.louder, path)
+                db = job.louder
+                if job.level_match:
+                    correction = self._level_match(audio, job.voice)
+                    job.measurement.setdefault("level_match_db", []).append(round(correction, 1))
+                    db += correction
+                audio = postprocess(audio, job.tempo, db, path)
                 if sentence in job.fixed:
                     raw = audio
                 if "computed" not in job.times:
@@ -2811,6 +2989,27 @@ class Service:
             self._stream_factors.append(compute / computed_s)
         self.after_load = False
         self._end(job, reason, values)
+
+    def _level_match(self, audio: np.ndarray, voice: str) -> float:
+        """Correction in dB for a sentence that sounds alone: to the level the answers with this
+        voice have (LEVEL_MATCH_OFFSET to the recording of the voice), at most LEVEL_MATCH_MAX up
+        or down. It is added to louder, therefore SPEAK_LOUDER and the volume slider act as
+        usual. 0 if something cannot be measured."""
+        if voice not in self._voice_lufs:
+            try:
+                import soundfile
+                sound, rate = soundfile.read(str(qwen.voice_path(voice)), dtype="float32",
+                                             always_2d=True)
+                self._voice_lufs[voice] = loudness(sound.mean(axis=1), rate)
+            # Broad: the level is an extra, the sentence should sound without it too
+            except Exception as e:
+                log.warning("Level of the voice %s cannot be measured: %s", voice, e)
+                self._voice_lufs[voice] = None
+        target, actual = self._voice_lufs[voice], loudness(audio)
+        if target is None or actual is None:
+            return 0.0
+        return max(-LEVEL_MATCH_MAX,
+                   min(LEVEL_MATCH_MAX, target + LEVEL_MATCH_OFFSET - actual))
 
     # Streaming (BlockStream)
     def _stream_factor(self) -> float | None:
@@ -2992,30 +3191,33 @@ def note_foreign_job(text: str, voice: str, source: str, announce: str,
         return ""
 
 
-def _foreign_silent_note(entry_id: str) -> None:
-    """Note an entry from note_foreign_job as silent (SILENT_PROJECT); an error costs only the
-    note."""
+def _foreign_silent_note(entry_id: str, reason: str = SILENT_PROJECT) -> None:
+    """Note an entry from note_foreign_job as silent (SILENT_PROJECT, SILENT_SOLO); an error
+    costs only the note."""
     if not entry_id:
         return
     try:
-        _hook_module().history_silent(entry_id, SILENT_PROJECT)
+        _hook_module().history_silent(entry_id, reason)
     # Broad as in note_foreign_job: the hook script is missing or of another state
     except Exception as e:
         log.warning("History note not written: %s", e)
 
 
 def projects_command(args) -> int:
-    """--projects, --project-mute NAME DEADLINE, --project-unmute NAME, --projects-unmute: for
-    the hook script of a device with SPEAK_REMOTE that switches here, where the file lies. The
-    work is done by the hook script (projects_list, project_mute_set); here only the way via
-    speak.sh, which picks the right Python on every computer. Output JSON or the sentence;
-    exit 0, else 1 with a message on stderr."""
+    """--projects, --project-mute NAME DEADLINE, --project-unmute NAME, --projects-unmute,
+    --project-solo NAME [DEADLINE], --project-solo-off NAME, --solo-off: for the hook script of a
+    device with SPEAK_REMOTE that switches here, where the files lie. The work is done by the
+    hook script (projects_list, project_mute_set, solo_add, solo_remove, solo_end); here only
+    the way via speak.sh, which picks the right Python on every computer. Output JSON or the
+    sentence; exit 0, else 1 with a message on stderr."""
     try:
         module = _hook_module()
     # Broad, because the hook script can be missing or of another state
     except Exception as e:
         log.error("Hook script cannot be loaded: %s", e)
         return 1
+    if args.project_solo or args.project_solo_off is not None or args.solo_off:
+        return _solo_command(module, args)
     try:
         if args.projects:
             try:
@@ -3044,6 +3246,37 @@ def projects_command(args) -> int:
         log.error("Projects not writable: %s", e)
         return 1
     sentence = module.project_sentence(" ".join(name.split()), deadline)
+    module.log_line(sentence)
+    print(sentence)
+    return 0
+
+
+def _solo_command(module, args) -> int:
+    """--project-solo NAME [DEADLINE], --project-solo-off NAME and --solo-off for
+    projects_command. Without DEADLINE the running deadline applies (solo_add in the hook
+    script)."""
+    try:
+        if args.solo_off:
+            module.solo_end()
+            until, names = None, []
+        elif args.project_solo:
+            name, *rest = args.project_solo
+            if len(rest) > 1 or (rest and (not rest[0] or rest[0].strip("0123456789"))):
+                log.error("Deadline %s is not a number", " ".join(rest))
+                return 1
+            if not name.strip():
+                log.error("No project given")
+                return 1
+            until, names = module.solo_add(name, int(rest[0]) if rest else None)
+        else:
+            if not args.project_solo_off.strip():
+                log.error("No project given")
+                return 1
+            until, names = module.solo_remove(args.project_solo_off)
+    except OSError as e:
+        log.error("Solo not writable: %s", e)
+        return 1
+    sentence = module.solo_sentence(until, names)
     module.log_line(sentence)
     print(sentence)
     return 0
@@ -3362,8 +3595,9 @@ def _service_process(log_file) -> None:
     job does not allow that, without this breakaway."""
     command = [sys.executable, str(SCRIPT), "--serve"]
     # Without the mark and the ID of the job that starts the service: both apply per job
-    # (fields project and chain)
-    env = {k: v for k, v in os.environ.items() if k not in (PROJECT_VARIABLE, CHAIN_VARIABLE)}
+    # (fields project, origin and chain)
+    env = {k: v for k, v in os.environ.items()
+           if k not in (PROJECT_VARIABLE, ORIGIN_VARIABLE, CHAIN_VARIABLE, INTERIM_VARIABLE)}
     env["HF_HUB_VERBOSITY"] = "error"
     if not WINDOWS:
         subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
@@ -3441,6 +3675,11 @@ def main() -> int:
     group.add_argument("--project-unmute", metavar="NAME", help="project unmuted again")
     group.add_argument("--projects-unmute", action="store_true",
                        help="all projects unmuted again")
+    group.add_argument("--project-solo", nargs="+", metavar="NAME [DEADLINE]",
+                       help="project into the solo, with DEADLINE (seconds since 1970) for all, "
+                            "else with the running deadline")
+    group.add_argument("--project-solo-off", metavar="NAME", help="project out of the solo")
+    group.add_argument("--solo-off", action="store_true", help="end solo")
     parser.add_argument("--source", default="",
                         help="ID of the caller, such as a session; --stop with --source "
                              "aborts only its jobs")
@@ -3460,6 +3699,10 @@ def main() -> int:
                         help="with --source: end priority jobs of this source that came into "
                              "being before MS (epoch milliseconds, such as the start of the "
                              "hook); a question is done when the session moves on")
+    parser.add_argument("--interim", type=int, default=0, metavar="MS",
+                        help="with --source: interim sentence that came into being at MS (epoch "
+                             "milliseconds); as long as it is not sounding, it is dropped once "
+                             f"the source has moved on, and after {INTERIM_MAX} s")
     parser.add_argument("--fixed", default="", metavar="PART",
                         help="fixed part of the text, such as the start of an approval: the "
                              "service plays it from the stock once it is computed")
@@ -3476,7 +3719,8 @@ def main() -> int:
         return Service(socket_path(), idle).run()
 
     if (args.projects or args.project_mute or args.project_unmute is not None
-            or args.projects_unmute):
+            or args.projects_unmute or args.project_solo or args.project_solo_off is not None
+            or args.solo_off):
         return projects_command(args)
 
     if args.prestart:
@@ -3538,6 +3782,18 @@ def main() -> int:
             note_foreign_job(text, args.voice, args.source, args.announce, project,
                              SILENT_PROJECT)
         return MUTED_PROJECT_RC
+    # Project of every announcement of a session, for solo (speak_out in the hook script, over ssh
+    # as env in front). A hook without solo sends only the mark above; then that applies, and the
+    # answer ends with MUTED_PROJECT_RC, which it knows
+    with_origin = " ".join(os.environ.get(ORIGIN_VARIABLE, "").split())
+    origin = with_origin or project
+    solo_rc = SOLO_RC if with_origin else MUTED_PROJECT_RC
+    if origin and not args.file and _solo_silences(origin):
+        log.info("Project %s is not in the solo, job not accepted", origin)
+        if args.deliver:
+            note_foreign_job(text, args.voice, args.source, args.announce, origin,
+                             SILENT_SOLO)
+        return solo_rc
     newly_started: list = []
     try:
         started = service_start(started=newly_started)
@@ -3560,24 +3816,37 @@ def main() -> int:
         request["priority"] = True
     if args.supersede > 0 and args.source:
         request["supersede"] = args.supersede
+    interim = args.interim
+    if args.deliver and not interim and re.fullmatch(r"[0-9]{1,15}",
+                                                     os.environ.get(INTERIM_VARIABLE, "")):
+        interim = int(os.environ[INTERIM_VARIABLE])
+    if interim > 0 and args.source:
+        request["interim"] = interim
     if args.fixed.strip():
         request["fixed"] = args.fixed
     if project and not args.file:
         request["project"] = project
+    if origin and not args.file:
+        request["origin"] = origin
     if args.deliver:
-        entry_id = note_foreign_job(text, args.voice, args.source, args.announce, project)
+        entry_id = note_foreign_job(text, args.voice, args.source, args.announce, origin)
         counted: list = []
         try:
             rc = receive(request, sys.stdout.buffer, counted)
         except (OSError, ValueError) as e:
             log.error("Service does not reply: %s", e)
             return 1
-        # Without audio, and the project is muted now: the service dropped the queued job when
-        # taking it (_project_silent). The caller notes it as above
+        # Without audio, and the project is muted now or not in the solo: the service dropped the
+        # queued job when taking it (_project_silent). The caller notes it as above
         if rc == 0 and project and not sum(counted) and _project_muted(project):
             log.info("Project %s is muted, job dropped in the queue", project)
             _foreign_silent_note(entry_id)
             return MUTED_PROJECT_RC
+        if rc == 0 and origin and not sum(counted) and _solo_silences(origin):
+            log.info("Project %s is not in the solo, job dropped in the queue",
+                     origin)
+            _foreign_silent_note(entry_id, SILENT_SOLO)
+            return solo_rc
         return rc
     if args.file:
         try:

@@ -13,7 +13,7 @@ voices unless they say otherwise.
 | Part | File | Task |
 |---|---|---|
 | Speech service | `speak.sh`, `tools/speech_service.py` | keeps the model loaded, speaks sentence by sentence, stop per session |
-| Hook script | `claude_speak.py` | Stop: speech marker from the answer to `speak.sh`, on request over ssh and to the device used last; UserPromptSubmit: `--stop` on a stop word; StopFailure: announcement when an error of the API aborts the turn; SessionStart (optional): mode from the start; PreToolUse, PermissionRequest and Notification (optional): announcement when Claude asks or waits for an approval; MessageDisplay (optional): show the speech marker as a quote line in apps like T3 Code; Stop and the announcements write every speech marker into the history, Stop also the whole answer; `replay --full`: the whole answer prepared for listening; `check`: check the setup |
+| Hook script | `claude_speak.py` | Stop: speech marker from the answer to `speak.sh`, on request over ssh and to the device used last; UserPromptSubmit: `--stop` on a stop word; StopFailure: announcement when an error of the API aborts the turn; SessionStart (optional): mode from the start; PreToolUse, PermissionRequest and Notification (optional): announcement when Claude asks or waits for an approval; MessageDisplay (optional): show the speech marker as a quote line in apps like T3 Code and speak an interim sentence before longer work; Stop and the announcements write every speech marker into the history, Stop also the whole answer; `replay --full`: the whole answer prepared for listening; `check`: check the setup |
 | Command | `speak.md` | `/speak` turns the mode on, `/speak file` switches to audio files in the answer, `/speak off` turns it off again; `/speak full` lets Claude speak the last answer once in detail |
 
 In conversation mode Claude writes an HTML comment `<!-- speak: … -->` at the end of every
@@ -68,7 +68,7 @@ stays. Running sessions usually take over changed hooks at once
 |---|---|
 | `--always-on` | also the SessionStart hook (see "Optional: always on" below) |
 | `--announce-waiting` | also the hooks PreToolUse, PermissionRequest and Notification (see "Optional: notice when Claude waits") |
-| `--display` | also the hook MessageDisplay (see "Show the speech marker in apps") |
+| `--display` | also the hook MessageDisplay (see "Show the speech marker in apps" and "Interim sentence") |
 | `--switch` | switch entries of another installation (a second clone, the Mac app) to this one; without the option the command reports them as a conflict and changes nothing |
 | `--apply [CHECK_VALUE]` | write; without a check value with the state at the call |
 | `--json` | result as JSON, for the Mac app |
@@ -293,6 +293,7 @@ takes over the next start.
 | Abort the output | enter only a stop word: "Shh", "Shush", "Hush" or "Quiet", punctuation does not matter; Claude does not get it. Or `./speak.sh --stop` |
 | All sessions on all devices silent, say for a meeting | `/speak mute`, with a deadline `/speak mute 1h` or `/speak mute until 17:30`; back with `/speak unmute`. Claude gets neither, see below |
 | Stop hearing one project for a while, keep hearing the others | `/speak mute project 30m` for the project of this session, back with `/speak unmute project`; in the Mac app the menu "Projects". Questions, approvals and aborts come through, see below |
+| Hear only one project for a while, new ones stay silent too | `/speak solo 2h` in a session of this project, `/speak solo` in another one adds its project; back with `/speak solo off`. In the Mac app ⌥ in the menu "Projects". From all other projects everything stays silent, including questions, see below |
 | Hear the last answer in full, say when you are not at the screen | `/speak full`: Claude speaks it once in detail, up to about 600 words, tables as sentences; the mode stays. In mode off, in file mode, on a muted device or project only the hook answers. Without a turn of Claude: `replay --full` (see history) or in the Mac app ⌥ in the menu "History" |
 | Ask further | just type: the running answer finishes speaking, the next one follows |
 | End the service | `./speak.sh --quit`; otherwise it ends 20 minutes after the last job (inputs without a spoken answer do not count; adjustable with `SPEECH_SERVICE_IDLE`) |
@@ -431,6 +432,42 @@ right now. In the terminal: `projects`, `project-mute NAME DURATION` and `projec
   answer; its answers play despite a muted project. There the hook reads
   `/speak mute project 30m` as `mute` for all devices, without a deadline.
 
+**Only chosen projects: solo.** `/speak solo 2h` takes the project of this session into solo.
+Until the deadline only projects in solo speak, all others stay silent, including a project that
+answers for the first time in that period. `/speak solo` in a session of another project adds it.
+Without a duration the running deadline then applies, with a duration a new one for all. If no
+solo is running yet, `SPEAK_MUTE_DURATION` applies without a duration, otherwise one hour. The
+duration understands the same forms as above, and solo never applies without a deadline.
+`/speak solo off` ends solo, from any session, even a silent one. In the Mac app, holding the
+Option key ⌥ turns every entry in the menu "Projects" into "Solo: Name". If solo applies already,
+a click adds the project with the running deadline, otherwise for the duration at the top of the
+menu. "End solo" then stands at the very top, the title names the deadline ("Projects (solo until
+17:30)"), and on the right stands "solo" or, for a project that is silent because of it, "silent"
+with the time of its last answer. In the symbol of the menu bar only the tallest pipe stays
+strong. In the terminal: `project-solo NAME [DURATION]` and `project-solo-off NAME` (or `--all`).
+
+- **What stays silent:** from every other project everything: finished answers, interim sentences,
+  questions, approvals and aborts. So you do not hear a project that waits for you. Every
+  announcement that stayed silent therefore stands in the history with the note "solo", even a
+  fixed sentence such as "Claude is waiting for your approval.". `replay` and the history play it,
+  `replay --full` without a number skips it. What has no project (`replay`, the history,
+  `narrate.sh`, `speak.sh` by hand) always sounds.
+- **Together with mute:** The mute list still applies, and mute wins: a project in solo that is
+  muted stays silent with finished answers. Taking a project into solo takes it off the mute
+  list. `/speak unmute` and `/speak unmute project` do not lift solo; in a silent session they and
+  `/speak full` add that solo applies.
+- **From when and where it applies:** as above with the muted project. The list lies as
+  `~/.cache/voicemill/solo-projects` on the device that computes; every announcement passes its
+  project along for that as the mark `SPEAK_ORIGIN`, over ssh as `env` in front of `speak.sh`. If
+  the service discards an announcement that waited with it and that it was to play itself, it
+  stands in the history without the note "solo"; it stays silent all the same.
+- **Which project:** the directory name, as above. A worktree with its own directory name is a
+  project of its own and stays silent until you add it. The menu shows at most 20 projects; add
+  another one with `/speak solo` in its session.
+- **Older versions:** A hook without solo does not send the mark. Its finished answers stay silent
+  all the same if it sends the mark of the muted projects (from v0.9.0), its questions, approvals
+  and aborts sound. There `/speak solo` goes to Claude without switching solo.
+
 **Why "stop" is not a stop word:** With "stop" one often halts Claude itself, say in an
 interface that passes inputs on during a running answer. The word should then reach Claude and
 not be caught by the hook. Up to Stimmwerk v0.6.1 every new input aborted the output;
@@ -446,7 +483,7 @@ following is different:
 
 - **`$speak` instead of `/speak`.** Codex takes every input with `/` at the start as a command of
   its own and rejects `/speak` before a hook sees it. `$speak` with the same arguments (`off`,
-  `file`, `mute`, `unmute`, also `mute project`) Codex passes on unchanged. The hook script recognizes both forms when
+  `file`, `mute`, `unmute`, also `mute project` and `solo`) Codex passes on unchanged. The hook script recognizes both forms when
   they are the whole input. `$speak full` does not exist in Codex, the hook answers it with a
   sentence.
 - **The SessionStart hook is required.** Codex does not know the command `speak.md`, the rules
@@ -457,8 +494,8 @@ following is different:
   you have checked and approved them in `/hooks`.
 - **No announcement while waiting.** Notification does not exist in Codex. `question` and
   `approval` are not checked there.
-- **No speech marker as a quote line.** MessageDisplay does not exist in Codex, `marker on` has
-  no effect there.
+- **No speech marker as a quote line and no interim sentence.** MessageDisplay does not exist in
+  Codex: `marker on` has no effect there, and a marker `interim` stays silent.
 - **Hooks in `~/.codex` also apply to `codex exec`.** A script that calls Codex without an
   interface would then get the rules and speak its answers. Such calls set `SPEAK_OFF=1`; Codex
   passes its environment on to the hooks.
@@ -508,12 +545,13 @@ the full path, the hook would not find `~/bin/player`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SPEAK_VOICE` | `colleague` | voice from `voices/`, matter-of-fact conversational tone; `coworker` sounds the same with a female voice |
-| `SPEAK_VOICES` | empty | voice per project, pairs `project=voice`, see below |
+| `SPEAK_VOICE` | `colleague` | voice from `voices/` or the private folder, matter-of-fact conversational tone; `coworker` sounds the same with a female voice |
+| `SPEAK_VOICES` | empty | voice per project, pairs `project=voice` or `project=voice,voice` to choose per answer, see below |
 | `SPEAK_ANNOUNCE` | empty | `0`: no "From <Project>." when the speaking session changes |
 | `SPEAK_TEMPO` | `1.0` | speaking tempo, 0.5 to 2.0; only with 1.0 the service streams; in the Mac app selectable in the menu "Tempo" |
 | `SPEAK_LOUDER` | `8` | gain in dB, 0 to 15, with limiter |
 | `SPEAK_INTERRUPT` | empty | `1`: every new input aborts the running output, as up to Stimmwerk v0.6.1 |
+| `SPEAK_INTERIM` | empty | `0`: no interim sentence before longer work, also without the rule for it at the start of a session, see "Interim sentence" below |
 | `SPEAK_OFF` | empty | `1`: all hooks do nothing, for services without a user: no mode from the start, no sound, no stop word |
 | `SPEAK_REMOTE`, `SPEAK_REMOTE_REPO`, `SPEAK_PLAYER` | empty | remote mode, see below |
 | `SPEAK_DEVICES`, `SPEAK_IDLE` | empty, `1800` | device choice, see below |
@@ -525,13 +563,32 @@ the full path, the hook would not find `~/bin/player`.
 project speak with its voice, all others with `SPEAK_VOICE`. Project is the directory name that
 the announcement also names (last part of `CLAUDE_PROJECT_DIR`), in upper or lower case. Six
 voices come with the repo, `colleague`, `coworker`, `devotional`, `lecturer`, `narrator` and `marketing`; your own go
-into `voices/`. Conversation mode does not know voices from the private folder
-(`~/.config/voicemill/voices/`, README, "Your own voice"). The announcement "From <Project>." stays unless `SPEAK_ANNOUNCE=0` turns it off.
-`check` reports a part without `=` or a voice that does not exist in `voices/` as an error; the
-hook then speaks with `SPEAK_VOICE` instead of staying silent. In remote mode neither of the two
-checks the voice, because it lies in `voices/` on the Mac from `SPEAK_REMOTE`. The line belongs
-on every device the sessions run on, because the stop hook there chooses the voice. File mode
-keeps using the voice and the tempo that `speak.md` names.
+into `voices/`. A voice that does not belong in the repo lies in the private folder
+(`~/.config/voicemill/voices/` or `$VOICEMILL_VOICES`, README, "Your own voice"); its name then
+stands only there and in this line. A folder from `$VOICEMILL_VOICES` must also be in the
+environment of the speech service (the app passes the variable on, a service that another device
+starts over ssh does not read `.zshrc`); otherwise the service does not know the voice, and the
+answer stays silent. The folder under `~/.config` needs no variable. The announcement
+"From <Project>." stays unless `SPEAK_ANNOUNCE=0` turns it off. `check` reports a part without `=`
+or a voice that exists neither in `voices/` nor in the private folder as an error; the hook then
+speaks with `SPEAK_VOICE` instead of staying silent. In remote mode neither of the two checks the
+voice, because it lies on the Mac from `SPEAK_REMOTE`. The line belongs on every device the
+sessions run on, because the stop hook there chooses the voice. File mode keeps using the voice
+and the tempo that `speak.md` names.
+
+**Voice per answer:** A project may have several voices, separated by commas:
+`SPEAK_VOICES='notes=narrator,lecturer'`. The first one speaks. If the speech marker names one of
+the others before the colon, this answer speaks with it:
+
+```
+<!-- speak lecturer: The outline is done, the first chapter is still missing. -->
+```
+
+A voice that is not in the list of the project does not count; then the first one speaks. That way
+a marker in another project cannot pull in a private voice. Which voice fits when is up to the
+`CLAUDE.md` of the project; `speak.md` does not mention the choice, because it applies only in
+projects with several voices. The announcement before a question and `replay` use the chosen voice
+as well.
 
 **Keep the service warm longer:** After the end of the service the next job loads the model
 again. In the log of a Mac running Stimmwerk the first sound then came after about 6 seconds
@@ -859,6 +916,45 @@ An empty marker, one in a quote and one after an unclosed comment stay as they a
 - **To remove only this hook:** delete the entry `MessageDisplay` in `~/.claude/settings.json` by
   hand; `unregister` takes out all hooks.
 
+## Interim sentence: a short sentence before longer work
+
+When Claude begins longer work with tools, a short sentence can sound right before it, such as
+"Let me take a quick look at what you already tried there." Claude writes it as a marker of its own
+before the first tool call:
+
+```
+<!-- interim: Let me take a quick look at what you already tried there. -->
+<!-- interim lecturer: Let me take a quick look at what you already tried there. -->
+```
+
+The second form names a voice; it applies only if `SPEAK_VOICES` assigns it to the project. The
+hook MessageDisplay speaks the sentence, the one that `register --display` registers (section
+above), regardless of `marker on`. With `marker on` it also stands in apps as a line with 🔊. If the
+hook is missing, the SessionStart hook leaves out the rule for it. `SPEAK_INTERIM=0` turns the
+sentences off.
+
+- **It is dropped if it would come too late.** As long as it does not sound yet, the finished
+  answer, a question, an approval and a newer interim sentence of the same session discard it, as
+  does a wait of more than 20 s. If it sounds already, it plays to the end. If another device plays
+  (remote mode, device choice), the hook checks this for the last time before the transfer begins.
+- **It sounds as loud as an answer.** The model produces a single short sentence sometimes louder,
+  sometimes quieter. The service therefore measures its loudness (EBU R 128) and brings it to the
+  level that answers with this voice have, by at most 6 dB up or down. `SPEAK_LOUDER` and the
+  volume slider apply as usual. For that the service computes the sentence in one piece instead of
+  streaming: the first sound came after a median of 2.1 s instead of 1.3 s (measured in Stimmwerk
+  on 2026-12-22 with seven German sentences on an M4 Pro).
+- **It does not replace an answer.** The speech marker at the end stays mandatory; if it is
+  missing, the stop hook speaks the fallback sentence. If a message carries both markers, only the
+  speech marker sounds.
+- **Mute and `/speak off` apply here too**, as does `/speak file`. The sentence is in the history;
+  `replay --full` without a number skips it.
+- **The message must be short**, text and marker together under 200 characters. Longer text before
+  a tool call arrives from Claude Code only as a summary, and the marker is missing in it
+  (measured in Stimmwerk on 2026-12-22 on transcripts of eight days and in T3 Code with Claude Code
+  2.1.353).
+- **Subagents speak no interim sentences:** their text does not trigger MessageDisplay.
+- **In the terminal** the marker must stand on one line, because the hook runs line by line there.
+
 ## Lower other sounds
 
 Only with the Mac app, off by default. Turned on in the menu of the app ("Lower other sounds")
@@ -962,7 +1058,8 @@ the announcement "From …". The other device needs no update for that; without 
 its history anew (`replay N`), the Mac creates no new one for it. Answers that stayed silent there the Mac
 does not compute and therefore does not know. Fixed sentences such as "Claude is waiting for
 your approval." do not go in. The fallback sentence of an answer without a marker goes in, so
-that just this answer can be read out in full.
+that just this answer can be read out in full. So does a fixed sentence that stays silent because
+of solo: it is then the only hint that a project is waiting for you.
 
 **Whole answer.** The stop hook writes the whole answer into the entry along with the marker,
 also for a muted project and after a question whose marker sounded already. Not for the turn of
@@ -1063,7 +1160,7 @@ under `env`, over that those before the command of the stop hook. Per line it re
 | `Compute` | with `SPEAK_REMOTE`: whether ssh answers, state of the clone there and state of the service; otherwise the service here. `off` is not an error, the first job starts it |
 | `Player` | in remote mode the player here |
 | `Device` | per device from `SPEAK_DEVICES`: idle time and player, or that ssh does not answer. A sleeping device is only a notice as long as another one answers |
-| `Mute` | as a notice every muted device, since when and until when, and an expired deadline whose file still lies there; as a notice every muted project with its deadline (only on the device that computes), as an error an unreadable `muted-projects`; as an error a `SPEAK_MUTE_DURATION` in the file that is not a duration, as a notice one in `settings.json`, where it does not apply |
+| `Mute` | as a notice every muted device, since when and until when, and an expired deadline whose file still lies there; as a notice every muted project with its deadline (only on the device that computes), as an error an unreadable `muted-projects`; as a notice a running solo with its deadline and projects, as an error an unreadable `solo-projects`; as an error a `SPEAK_MUTE_DURATION` in the file that is not a duration, as a notice one in `settings.json`, where it does not apply |
 | `Volume` | as a notice a volume of this device below 100 %, at 0 % with "so silent" |
 | `Microphone` | only with `microphone on`: whether the service here has paused right now and because of which program, otherwise what `microphone.py` reports; as a notice where the pause does not work (no own service, no macOS 14.2 or later) or a running service does not know it yet; as an error a core without `microphone.py` |
 | `Ducking` | only with `duck on`, as a notice: how loud other sounds stay while speaking and whether the Mac app ducks right now; without a running watch, that it works only with the app; with SoundSource running, that it rests and why; outside macOS, that it does not work there |
@@ -1156,6 +1253,7 @@ service on another device writes its own log without the ID of this hook.
 | The voice lags behind the text | several inputs in a short time, the answers are queued | "Shh" empties the queue of the session |
 | The speech marker is visible in the window | the terminal does not hide HTML comments | display only; in apps like T3 Code it is invisible, except with `marker on` |
 | `marker on`, but no line with 🔊 in T3 Code | hook MessageDisplay missing, Claude Code older than 2.1.152, or the marker stands in a quote or after an open comment | `check` (line `Marker`), `register --display` |
+| A marker `interim` stays silent | text and marker together over 200 characters, hook MessageDisplay missing, the session had already moved on, or the marker does not stand on one line | section "Interim sentence"; the log of the service has `"interim": true` and as `reason` `superseded` or `expired` |
 | Remote mode: no sound | Mac not reachable, ssh asks for a password, or no player found | read `playback.log`; `echo "This is a sentence from the Mac." \| ssh <MAC> '<REPO>/speak.sh --deliver -' \| <player>` by hand |
 | Device choice: sound on the wrong device or none | idle times other than expected, device does not answer, all over `SPEAK_IDLE`, or two devices in use at the same time (then the one that answers first applies) | read the lines `Device choice:` in `playback.log`, with idle time and answer time per device; `Device choice immediate missed` names a device that was unused for less time than the one chosen immediately |
 | `playback.log`: `Playback on … aborted after … (upper limit)`, `Player ssh ended with 255` or `speak.sh on … did not end … after the player, ended` | The device fell asleep during playback, or the connection broke. ssh gives up after about 15 s, otherwise the playback ends at the latest at the upper limit (two minutes plus a quarter second per character) | nothing to do, the next answer plays again; if it happens often, check the sleep settings of the device |

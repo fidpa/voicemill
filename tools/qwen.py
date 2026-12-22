@@ -88,6 +88,15 @@ OWN_VOICES = Path(
     os.environ.get("VOICEMILL_VOICES")
     or Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "voicemill" / "voices")
 DEFAULT_VOICE = "narrator"
+# Additional references of a voice for the speech service, optional: <voice>/<manner>.wav and .txt
+# next to <voice>.wav. Every sentence continues the reference it is made from; with only one
+# recording every sentence begins with the same melody. A chunk with a question takes "asking",
+# the others go in turn through MANNERS_ROTATION (choose_manners). Listening tests on Stimmwerk on
+# 2026-12-22: with a voice of little pitch range it rose by about 1.5 semitones, and the change
+# sounded more natural in a blind test; with one of a wide range it brought nothing. Therefore
+# only where the files lie
+MANNERS = ("asking", "thoughtful", "narrating")
+MANNERS_ROTATION = ("recording", "narrating", "thoughtful")
 MAX_CHARS = 450
 PAUSE_CHUNK = 0.35
 PAUSE_PARAGRAPH = 0.8
@@ -209,11 +218,51 @@ def load_reference(model, voice: str):
     On Windows ref_audio is the voice anchor of qwen_gguf (codes and speaker vector)."""
     wav = voice_path(voice)
     ref_text = wav.with_suffix(".txt").read_text(encoding="utf-8").strip()
+    return _reference(model, wav, ref_text), ref_text
+
+
+def _reference(model, wav: Path, ref_text: str):
     if WINDOWS:
         import qwen_gguf
-        return qwen_gguf.load_reference(model, wav, ref_text), ref_text
+        return qwen_gguf.load_reference(model, wav, ref_text)
     from mlx_audio.utils import load_audio
-    return load_audio(str(wav), sample_rate=SAMPLE_RATE), ref_text
+    return load_audio(str(wav), sample_rate=SAMPLE_RATE)
+
+
+def load_manners(model, voice: str) -> dict[str, tuple]:
+    """Additional references of the voice (MANNERS) like load_reference: {manner: (ref_audio,
+    ref_text)}, only those present. They lie in the folder <voice> next to voice_path; if it is
+    missing, the result is empty, and the voice speaks with one recording. A WAV without a TXT is
+    left out with a warning in the log."""
+    dir = voice_path(voice).with_suffix("")
+    found: dict[str, tuple] = {}
+    for manner in MANNERS:
+        wav = dir / f"{manner}.wav"
+        if not wav.is_file():
+            continue
+        try:
+            ref_text = wav.with_suffix(".txt").read_text(encoding="utf-8").strip()
+        except OSError as e:
+            log.warning("Manner %s of the voice %s without text, left out: %s", manner, voice, e)
+            continue
+        found[manner] = (_reference(model, wav, ref_text), ref_text)
+    return found
+
+
+def choose_manners(chunks: list[str], available) -> list[str]:
+    """Manner per chunk: "asking" for a chunk with a question, the others in turn through
+    MANNERS_ROTATION, counted only over these. "recording" is the recording of the voice itself;
+    what is missing in available is skipped. Without additional references "recording"
+    everywhere."""
+    rotation = [m for m in MANNERS_ROTATION if m == "recording" or m in available]
+    choice, n = [], 0
+    for chunk in chunks:
+        if "?" in chunk and "asking" in available:
+            choice.append("asking")
+        else:
+            choice.append(rotation[n % len(rotation)])
+            n += 1
+    return choice
 
 
 def model_id() -> str:

@@ -80,6 +80,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private var projectsMore = 0
     private var projectsError: String?
     private var projectsReading = false
+    /// End of solo from projects --json; nil without solo or with a core without solo
+    private var projectsSoloUntil: Date?
     /// Project of the answer that is playing, from the status of the service; empty if none
     private var speakingProject = ""
     private lazy var loginEntry = entry(Texts.startAtLogin, #selector(loginToggle),
@@ -291,7 +293,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     private func symbolSet() {
         item.button?.image = Symbol.organPipes(state.phase, mute: state.mute,
-                                               failing: state.failing)
+                                               failing: state.failing,
+                                               solo: state.soloUntil != nil)
     }
 
     // MARK: Menu opens
@@ -403,7 +406,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 let preview = e["preview"] as? String ?? ""
                 let silent = e["silent"] as? String ?? ""
                 let note = silent.isEmpty ? ""
-                    : (silent == Identity.silentProject ? Texts.projectMuted : Texts.notPlayed)
+                    : silent == Identity.silentProject ? Texts.projectMuted
+                    : silent == Identity.silentSolo ? Texts.projectNotInSolo : Texts.notPlayed
                 let item = entry(Texts.historyEntry(when: when, project: project,
                                                     preview: preview, note: note),
                                  #selector(historyPlay(_:)))
@@ -456,20 +460,31 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 ? (json.isEmpty && run.rc == 0 ? Texts.projectsCoreTooOld
                    : (json["error"] as? String ?? run.message)) : nil
             let more = json["more"] as? Int ?? 0
+            let soloUntil = (json["solo_until"] as? NSNumber).map {
+                Date(timeIntervalSince1970: $0.doubleValue) }
             let changed = error != self.projectsError || more != self.projectsMore
+                || soloUntil != self.projectsSoloUntil
                 || MenuBar.projectsKey(new) != MenuBar.projectsKey(self.projects)
             guard changed else { return }
             self.projects = new ?? self.projects
             self.projectsError = error
             self.projectsMore = more
+            self.projectsSoloUntil = soloUntil
             self.projectsFill()
         }
     }
 
+    /// Everything the entries show; if any of it changes, projectsRead fills anew
     private static func projectsKey(_ entries: [[String: Any]]?) -> [String]? {
         entries?.map { e in
-            [e["name"], e["muted_until"], e["last"]].map { "\($0 ?? "")" }.joined(separator: "|")
+            [e["name"], e["muted_until"], e["last"], e["solo"], e["silent"]]
+                .map { "\($0 ?? "")" }.joined(separator: "|")
         }
+    }
+
+    /// Whether the project is in solo (field solo of projects --json)
+    private static func inSolo(_ e: [String: Any]) -> Bool {
+        e["solo"] as? Bool == true
     }
 
     /// Deadline of a project from the JSON; nil if it sounds
@@ -504,8 +519,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     /// Head with the duration, below it one entry per project: a click mutes it for this
-    /// duration or unmutes it again. A check mark means muted. Never empty: an empty submenu
-    /// closes at once
+    /// duration or unmutes it again. A check mark means muted. With ⌥ every entry becomes solo
+    /// (alternative right behind it); which project is in solo or silent because of solo is said
+    /// by the right column, the same in both entries. While solo applies, "End solo" stands at
+    /// the very top. Never empty: an empty submenu closes at once
     private func projectsFill() {
         projectsMenu.removeAllItems()
         func gray(_ title: String, _ tip: String? = nil) {
@@ -515,9 +532,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
         let entries = projects ?? []
         let muted = entries.filter { MenuBar.mutedUntil($0) != nil }.count
-        projectsEntry.title = Texts.projectsTitle(muted: muted)
+        let soloUntil = projectsSoloUntil.flatMap { $0 > Date() ? $0 : nil }
+        projectsEntry.title = Texts.projectsTitle(muted: muted, soloUntil: soloUntil)
         let duration = projectDuration
-        gray(Texts.projectsNotice)
+        if soloUntil != nil {
+            projectsMenu.addItem(entry(Texts.soloEnd, #selector(soloEnd)))
+            projectsMenu.addItem(.separator())
+        }
+        gray(Texts.projectsNotice, Texts.projectsNoticeTip)
         let durationMenu = NSMenu()
         for minutes in Identity.muteMinutes {
             let e = entry(Texts.muteDuration(minutes), #selector(projectDurationChosen(_:)))
@@ -537,15 +559,22 @@ final class MenuBar: NSObject, NSMenuDelegate {
         for e in entries {
             guard let name = e["name"] as? String, !name.isEmpty else { continue }
             let until = MenuBar.mutedUntil(e)
+            let solo = MenuBar.inSolo(e)
+            let last = MenuBar.last(e).map {
+                Texts.projectLast(ago: now.timeIntervalSince($0)) } ?? ""
             let column: String
             if let until {
                 column = Texts.projectUntil(until)
+            } else if e["silent"] as? String == Identity.silentSolo {
+                // Silent because of solo; when it last spoke shows who may be waiting
+                column = Texts.projectSilent(last)
             } else if !speakingProject.isEmpty
                         && name.caseInsensitiveCompare(speakingProject) == .orderedSame {
                 column = Texts.projectSpeaking
+            } else if solo {
+                column = Texts.projectSolo
             } else {
-                column = MenuBar.last(e).map {
-                    Texts.projectLast(ago: now.timeIntervalSince($0)) } ?? ""
+                column = last
             }
             let item = entry(name, #selector(projectToggle(_:)))
             item.attributedTitle = MenuBar.projectTitle(name, column)
@@ -553,6 +582,18 @@ final class MenuBar: NSObject, NSMenuDelegate {
             item.representedObject = ["name": name, "mute": until != nil] as [String: Any]
             item.toolTip = until == nil ? Texts.projectTipMute(duration) : Texts.projectTipUnmute
             projectsMenu.addItem(item)
+            // Alternative right behind it, visible while ⌥ is held; the same column and the same
+            // check mark, so that ⌥ says nothing different about the state
+            let title = Texts.soloEntry(name, off: solo)
+            let alternative = entry(title, #selector(projectSoloToggle(_:)))
+            alternative.attributedTitle = MenuBar.projectTitle(title, column)
+            alternative.state = item.state
+            alternative.isAlternate = true
+            alternative.keyEquivalentModifierMask = .option
+            alternative.representedObject = ["name": name, "solo": solo] as [String: Any]
+            alternative.toolTip = solo ? Texts.soloTipOff
+                : Texts.soloTipAdd(duration, running: soloUntil != nil)
+            projectsMenu.addItem(alternative)
         }
         if projectsMore > 0 { gray(Texts.projectsMore(projectsMore)) }
         if muted > 0 {
@@ -578,6 +619,22 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     @objc private func allProjectsUnmute() {
         hook(["project-unmute", "--all"]) { run in self.projectSwitched(run) }
+    }
+
+    /// With ⌥: into solo or out of it. If solo already applies, without a duration, so that the
+    /// shared deadline stays; otherwise with the duration at the top of the menu
+    @objc private func projectSoloToggle(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? [String: Any],
+              let name = choice["name"] as? String else { return }
+        let running = projectsSoloUntil.map { $0 > Date() } ?? false
+        let arguments = choice["solo"] as? Bool == true ? ["project-solo-off", name]
+            : running ? ["project-solo", name]
+            : ["project-solo", name, "\(projectDuration)\(Identity.muteUnit)"]
+        hook(arguments) { run in self.projectSwitched(run) }
+    }
+
+    @objc private func soloEnd() {
+        hook(["project-solo-off", "--all"]) { run in self.projectSwitched(run) }
     }
 
     /// A new core always says a sentence; a core without the commands ends silently with 0

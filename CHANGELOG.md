@@ -5,6 +5,52 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-22: Solo for chosen projects, a short sentence before longer work, several voices per project
+
+Ported from Stimmwerk v0.50.0 to v0.51.0.
+
+### Added
+
+- **Solo: hear only chosen projects.** `/speak solo 2h` takes the project of the session into
+  solo, `/speak solo` in another session adds its project with the running deadline, `/speak solo
+  off` ends it. Until the deadline everything from all other projects stays silent, including
+  questions, approvals, aborts and a project that answers for the first time. Before, every other
+  project had to be muted on its own. Announcements that stayed silent, even fixed sentences such
+  as "Claude is waiting for your approval.", stand in the history with the note "solo". The mute
+  list still applies and wins; taking a project into solo takes it off the mute list. In the
+  terminal `project-solo NAME [DURATION]` and `project-solo-off NAME | --all`, `projects --json`
+  with the fields `solo_until`, `solo` and `silent`; `check` reports a running solo. In the Mac
+  app ⌥ turns an entry in the menu "Projects" into "Solo: Name", "End solo" then stands at the
+  top, and in the symbol of the menu bar only the tallest pipe stays strong. Every announcement
+  passes its project along as `SPEAK_ORIGIN`, over ssh as `env` in front of `speak.sh`; the device
+  that computes answers one that stayed silent with exit 77. A hook of an older version passes
+  `/speak solo` on to Claude without switching solo; its finished answers stay silent all the same
+  (from v0.9.0), its questions sound.
+- **Interim sentence before longer work.** The hook MessageDisplay speaks a marker of its own,
+  `<!-- interim: … -->`, right before the first tool call. The sentence is dropped if the answer, a
+  question or a newer interim sentence of the same session comes before it or if it waits longer
+  than 20 s. The service brings it to the level of the answers with the same voice (EBU R 128, at
+  most 6 dB), because the model produces a single short sentence sometimes louder, sometimes
+  quieter. For that it computes the sentence in one piece; in Stimmwerk the first sound came after
+  a median of 2.1 s instead of 1.3 s (seven German sentences on an M4 Pro, 2026-12-22).
+  `SPEAK_INTERIM=0` turns it off, `speak.sh --interim MS` is the way for it. Without MessageDisplay
+  (`register --display`) the SessionStart hook leaves out the rule.
+- **Several voices per project, chosen per answer.** `SPEAK_VOICES='notes=narrator,lecturer'`
+  gives a project several voices; the first one speaks, a marker `<!-- speak lecturer: … -->`
+  chooses one of the others for this answer, also for the announcement before a question and for
+  `replay`. A voice that is not in the list of the project does not count.
+- **Private voices in conversation mode.** `SPEAK_VOICE` and `SPEAK_VOICES` now also know voices
+  from the private folder (`~/.config/voicemill/voices/` or `$VOICEMILL_VOICES`), and so does
+  `check`. The Mac app passes `VOICEMILL_VOICES` on to the service.
+- **Additional recordings of a voice.** The folder `<name>/` next to `<name>.wav` may hold up to
+  three more recordings of the same voice, `asking`, `thoughtful` and `narrating`. The speech
+  service takes the asking one for a chunk with a question and for the others in turn the
+  recording itself, the narrating and the thoughtful one; with only one recording every sentence
+  begins with the same melody. In two listening tests in Stimmwerk with German voices the pitch
+  range rose by about 1.5 semitones with a voice of little range, with one of 7 to 8 semitones it
+  brought nothing. The end line `Job:` of the log counts under `manners` how often each recording
+  spoke. `narrate.sh` keeps using only `<name>.wav`.
+
 ## [0.14.0] - 2026-12-20: Private voices, softer sentence ends, device choice without waiting
 
 Ported from Stimmwerk v0.47.0 to v0.50.0.
@@ -811,6 +857,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.15.0]: https://github.com/fidpa/voicemill/releases/tag/v0.15.0
 [0.14.0]: https://github.com/fidpa/voicemill/releases/tag/v0.14.0
 [0.13.0]: https://github.com/fidpa/voicemill/releases/tag/v0.13.0
 [0.12.0]: https://github.com/fidpa/voicemill/releases/tag/v0.12.0

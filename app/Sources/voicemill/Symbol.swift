@@ -4,7 +4,9 @@
 // so that macOS tints it itself in light and dark mode. 18 × 18 points, coordinates from top to
 // bottom. States without colour: outline (service off or error), filled (ready), dot at the top
 // left (loading or speaking), slash (muted), exclamation mark at the top right above the
-// shortest pipe (audio output failing).
+// shortest pipe (audio output failing). While solo applies, only the tallest pipe stays strong,
+// the others are pale: one voice speaks alone. Like the solo lamp on a mixing desk, a forgotten
+// solo should not look like a defect.
 import AppKit
 
 enum Symbol {
@@ -17,8 +19,12 @@ enum Symbol {
     private static let footBottom: CGFloat = 16.5  // tip of the foot
     private static let mouth = (top: CGFloat(10.3), height: CGFloat(1.1))  // cut-out mouth
 
+    /// Pipe that stays strong during solo (the tallest), and opacity of the others
+    private static let soloPipe = 1
+    private static let soloPale: CGFloat = 0.3
+
     static func organPipes(_ phase: Phase = .ready, mute: Bool = false,
-                           failing: Bool = false) -> NSImage {
+                           failing: Bool = false, solo: Bool = false) -> NSImage {
         let filled = phase == .ready || phase == .speaking
         let dot = phase == .loading || phase == .speaking
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { frame in
@@ -36,7 +42,10 @@ enum Symbol {
                 mask.windingRule = .evenOdd
                 mask.addClip()
             }
-            for pipe in pipes {
+            for (number, pipe) in pipes.enumerated() {
+                let color = solo && number != soloPipe
+                    ? NSColor.black.withAlphaComponent(soloPale) : NSColor.black
+                color.set()
                 if filled {
                     outline(pipe.x, pipe.top, inset: 0).fill()
                     // The mouth is narrower than the pipe; across the full width it would read
@@ -44,7 +53,7 @@ enum Symbol {
                     NSColor.clear.setFill()
                     NSRect(x: pipe.x + 0.6, y: mouth.top, width: width - 1.2,
                            height: mouth.height).fill(using: .copy)
-                    NSColor.black.set()
+                    color.set()
                 } else {
                     // Inset by half the line width, otherwise the pipes touch each other; the
                     // mouth as a stroke, otherwise they would look like crayons
@@ -55,6 +64,7 @@ enum Symbol {
                            height: 0.9).fill()
                 }
             }
+            NSColor.black.set()
             if dot {
                 NSBezierPath(ovalIn: NSRect(x: 1.2, y: 1.2, width: 3.2, height: 3.2)).fill()
             }
@@ -77,7 +87,8 @@ enum Symbol {
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = failing ? Texts.symbolFailing : Texts.symbolDescription
+        image.accessibilityDescription = failing ? Texts.symbolFailing
+            : solo ? Texts.symbolSolo : Texts.symbolDescription
         return image
     }
 

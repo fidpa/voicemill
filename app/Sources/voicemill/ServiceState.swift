@@ -8,6 +8,10 @@
 // therefore the app reads it anew once at the deadline, with a timer on the wall clock that
 // survives sleep too, and after waking up. That is not a loop. The rules are those of
 // mute_read in the hook script; the app only evaluates the number against the clock.
+// Likewise solo-projects in the same directory, for the symbol: solo applies until the latest
+// deadline of the lines (solo_read in the hook script). An exception to "no logic in Swift" like
+// the deadline of mute: a call of the core on every change in the directory would cost a start
+// of Python.
 import AppKit
 import Darwin
 import Foundation
@@ -23,6 +27,8 @@ final class ServiceState {
     private(set) var mute = false
     /// End of the deadline of the mute switch; nil without a deadline or when not muted
     private(set) var muteUntil: Date?
+    /// End of solo; nil if no solo applies
+    private(set) var soloUntil: Date?
     var changed: (() -> Void)?
     private var sources: [DispatchSourceFileSystemObject] = []
     private var deadlineTimer: DispatchSourceTimer?
@@ -63,14 +69,35 @@ final class ServiceState {
             newFailing = object["output_failing"] is [String: Any]
         }
         let (newMute, newUntil) = ServiceState.muteRead()
-        deadlineSet(newUntil)
-        if new != phase || newFailing != failing || newMute != mute || newUntil != muteUntil {
+        let newSolo = ServiceState.soloRead()
+        deadlineSet([newUntil, newSolo].compactMap { $0 }.min())
+        if new != phase || newFailing != failing || newMute != mute || newUntil != muteUntil
+            || newSolo != soloUntil {
             phase = new
             failing = newFailing
             mute = newMute
             muteUntil = newUntil
+            soloUntil = newSolo
             changed?()
         }
+    }
+
+    /// End of solo as solo_read in the hook script: the latest deadline of the lines
+    /// DEADLINE<TAB>NAME; without a file, unreadable, without a valid line or over nil
+    static func soloRead(now: Date = Date()) -> Date? {
+        let path = Identity.muteDir.appendingPathComponent(Identity.soloFile).path
+        guard let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        let deadlines = text.split(separator: "\n").compactMap { line -> Double? in
+            let parts = line.split(separator: "\t", maxSplits: 1)
+            guard parts.count == 2, !parts[0].isEmpty,
+                  parts[0].allSatisfy({ $0 >= "0" && $0 <= "9" }),
+                  !parts[1].trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+            return Double(parts[0])
+        }
+        guard let latest = deadlines.max() else { return nil }
+        let until = Date(timeIntervalSince1970: latest)
+        return until > now ? until : nil
     }
 
     /// Mute switch as mute_read in the hook script: without a file unmuted; the second line is

@@ -98,6 +98,7 @@ MARKER_CASES = (
     ("fenced-then-real", f"{FENCE3}\n<!-- speak: Example. -->\n{FENCE3}\n\n"
      "<!-- speak: Real. -->", "Real.", True),
     ("last-of-many", "<!-- speak: old -->\nText\n<!-- Speak : new -->", "new", True),
+    ("with-voice", "Text\n\n<!-- speak lecturer: Done. -->", "Done.", True),
 )
 # What the hook display makes of a recognized marker, whole text; None: no output, the app shows
 # the original. Cases of MARKER_CASES missing here are not recognized
@@ -120,6 +121,8 @@ QUOTE_CASES = {
     "no-fence-line": f"{FENCE3}x` is no fence\n> 🔊 Real.",
     "fenced-then-real": f"{FENCE3}\n<!-- speak: Example. -->\n{FENCE3}\n\n> 🔊 Real.",
     "last-of-many": "<!-- speak: old -->\nText\n> 🔊 new",
+    # The voice does not appear in the display
+    "with-voice": "Text\n\n> 🔊 Done.",
 }
 # Cases only for the display: name, answer, displayed text or None
 QUOTE_EXTRA = (
@@ -137,6 +140,19 @@ class Marker(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertEqual(spoken_text(reply), spoken)
                 self.assertEqual(marker_find(reply) is not None, recognized)
+
+    def test_voice_in_front_of_the_colon(self):
+        from claude_speak import marker_voice
+        for reply, voice in (("Text\n<!-- speak lecturer: Done. -->", "lecturer"),
+                             ("Text\n<!--speak  private-2.b :Done.-->", "private-2.b"),
+                             ("Text\n<!-- sprechen lecturer: Fertig. -->", "lecturer"),
+                             ("Text\n<!-- speak: Done. -->", ""),
+                             # The voice belongs to the marker that counts
+                             ("<!-- speak lecturer: old -->\nText\n<!-- speak: new -->", ""),
+                             (f"{FENCE3}\n<!-- speak lecturer: Example. -->\n{FENCE3}", ""),
+                             ("Text without a marker", "")):
+            with self.subTest(reply=reply):
+                self.assertEqual(marker_voice(reply), voice)
 
     def test_quote_line(self):
         from claude_speak import marker_as_quote, marker_locate
@@ -342,8 +358,11 @@ class Announcement(unittest.TestCase):
     def test_voice_pairs(self):
         from claude_speak import voice_pairs
         self.assertEqual(voice_pairs(" A=lecturer  b=narrator =x y= z "),
-                         ({"a": "lecturer", "b": "narrator"}, ["=x", "y=", "z"]))
+                         ({"a": ("lecturer",), "b": ("narrator",)}, ["=x", "y=", "z"]))
         self.assertEqual(voice_pairs(""), ({}, []))
+        # Several voices with commas, empty parts drop out; only commas are not a pair
+        self.assertEqual(voice_pairs("a=lecturer,narrator, b=,colleague c=,"),
+                         ({"a": ("lecturer", "narrator"), "b": ("colleague",)}, ["c=,"]))
 
 
 class Defaults(unittest.TestCase):
@@ -572,6 +591,24 @@ class Hook(unittest.TestCase):
         self.assertTrue(self._project("notes", {"SPEAK_VOICES": "notes=lecturer"})
                         .startswith("-v lecturer "))
 
+    def test_private_voice_per_project(self):
+        # The speech service knows the private folder (qwen.voices), so does the hook
+        (self.tmp / "voices").mkdir()
+        (self.tmp / "voices" / "colleague.wav").write_bytes(b"")
+        private = self.tmp / ".config" / "voicemill" / "voices"  # default under HOME
+        private.mkdir(parents=True)
+        (private / "invented.wav").write_bytes(b"")
+        self.assertTrue(self._project("notes", {"SPEAK_VOICES": "notes=invented"})
+                        .startswith("-v invented "))
+        # $VOICEMILL_VOICES replaces the folder under HOME
+        other = self.tmp / "other"
+        other.mkdir()
+        (other / "second.wav").write_bytes(b"")
+        env = {"SPEAK_VOICES": "notes=second", "VOICEMILL_VOICES": str(other)}
+        self.assertTrue(self._project("notes", env).startswith("-v second "))
+        env["SPEAK_VOICES"] = "notes=invented"
+        self.assertTrue(self._project("notes", env).startswith("-v colleague "))
+
     def test_remote_mode_does_not_check_the_voice_here(self):
         # An own voice may lie only on the Mac that computes
         from claude_speak import project_voice
@@ -582,6 +619,41 @@ class Hook(unittest.TestCase):
             self.assertEqual(project_voice({}), "colleague")
             os.environ["SPEAK_REMOTE"] = "mac"
             self.assertEqual(project_voice({}), "own")
+
+    def test_marker_chooses_a_voice_of_the_project(self):
+        # Several voices per project: the first one speaks, the marker chooses one of the others
+        env = {"SPEAK_VOICES": "notes=lecturer,narrator", "SPEAK_ANNOUNCE": "0"}
+
+        def stop(dir: str, marker: str) -> str:
+            self.log_file.unlink(missing_ok=True)
+            rc, call = self._run("stop", {"session_id": "abc", "cwd": f"/x/projects/{dir}",
+                                          "last_assistant_message": f"Text\n{marker}"}, env)
+            self.assertEqual(rc, 0)
+            return call
+
+        self.assertEqual(stop("notes", "<!-- speak: Hello. -->"),
+                         "-v lecturer -t 1.0 --louder 8 --source abc -\nHello.")
+        self.assertEqual(stop("notes", "<!-- speak narrator: Hello. -->"),
+                         "-v narrator -t 1.0 --louder 8 --source abc -\nHello.")
+        # Not in the list of the project: the first one
+        self.assertTrue(stop("notes", "<!-- speak devotional: Hello. -->")
+                        .startswith("-v lecturer "))
+        # Another project draws no voice from the marker
+        self.assertTrue(stop("third", "<!-- speak narrator: Hello. -->")
+                        .startswith("-v colleague "))
+
+    def test_marker_before_a_question_chooses_the_voice(self):
+        # Before a question the Notification hook speaks the marker from the transcript
+        self.log_file.unlink(missing_ok=True)
+        rc, call = self._run("notification", {
+            "session_id": "abc", "cwd": "/x/projects/notes",
+            "notification_type": "permission_prompt",
+            "message": "Claude needs your permission to use AskUserQuestion",
+            "transcript_path": self._transcript(
+                START, self._claude("Done.\n<!-- speak narrator: May I? -->"))},
+            {"SPEAK_VOICES": "notes=lecturer,narrator"})
+        self.assertEqual(rc, 0)
+        self.assertTrue(call.startswith("-v narrator "), call)
 
     def test_wrong_event_blocks_no_input(self):
         # Exit 2 at UserPromptSubmit drops the input; argparse ends exactly that way on a
@@ -3722,6 +3794,14 @@ class Check(unittest.TestCase):
         self.assertIn("ERROR: SPEAK_VOICES: broken is not a pair project=voice", out)
         self.assertIn("ERROR: SPEAK_VOICES: there is no lectrer for notes (lecturer, "
                       "marketing)", out)
+        # Voices from the private folder apply as well
+        private = self.tmp / "private"
+        private.mkdir()
+        (private / "invented.wav").write_bytes(b"")
+        rc, out = self._check(SPEAK_VOICES="notes=invented", VOICEMILL_VOICES=str(private),
+                              **local)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Voice ", out)
         # In remote mode the voices lie on the Mac; only the form is checked here
         self._default()
         rc, out = self._check(SPEAK_VOICES="notes=own broken", **local)
@@ -4190,6 +4270,264 @@ class Display(unittest.TestCase):
         self.assertEqual(run.returncode, 2)
 
 
+class InterimSentence(unittest.TestCase):
+    """Marker <!-- interim: … -->: the hook display sees it before the first tool and starts the
+    subcommand interim, which hands it to speak.sh with --interim."""
+
+    MARKER = "<!-- interim: Let me look. -->"
+    TEXT = f"A quick look.\n{MARKER}"
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.tmp = Path(tempfile.mkdtemp(prefix="interim"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.log_file = self.tmp / "call.txt"
+        # Under another name first: the call comes from a background process, the test waits for
+        # the finished file
+        (self.tmp / "speak.sh").write_text(
+            f'{{ printf "%s|%s\\n" "${{SPEAK_PROJECT-}}" "$*"; cat; }} > "{self.log_file}.new"\n'
+            f'mv "{self.log_file}.new" "{self.log_file}"\n', encoding="utf-8")
+
+    def _env(self, env: dict | None = None) -> dict:
+        return {"VOICEMILL_DIR": str(self.tmp), "PATH": "/usr/bin:/bin", "HOME": str(self.tmp),
+                "XDG_RUNTIME_DIR": str(self.tmp / "run"),
+                "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"), **(env or {})}
+
+    def _payload(self, **fields) -> dict:
+        return {"hook_event_name": "MessageDisplay", "session_id": "abc", "index": 0,
+                "final": True, "delta": self.TEXT, "cwd": "/x/notes", **fields}
+
+    def _run(self, event: str, payload: dict, env: dict | None = None):
+        return subprocess.run([sys.executable, str(SCRIPT), event], input=json.dumps(payload),
+                              text=True, capture_output=True, timeout=30, env=self._env(env))
+
+    def _call(self) -> str:
+        """The call of speak.sh; it deletes the log."""
+        if not self.log_file.exists():
+            return ""
+        text = self.log_file.read_text(encoding="utf-8")
+        self.log_file.unlink()
+        return text
+
+    def _history(self) -> list[dict]:
+        dir = self.tmp / ".cache" / "voicemill" / "history"
+        return [json.loads(f.read_text(encoding="utf-8")) for f in sorted(dir.glob("*.json"))]
+
+    def _transcript(self, *texts: str) -> str:
+        path = self.tmp / "transcript.jsonl"
+        lines = [{"type": "user", "message": {"role": "user", "content": "Go"}}]
+        lines += [{"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}
+                  for t in texts]
+        path.write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+        return str(path)
+
+    def test_the_markers_are_not_confused(self):
+        self.assertIsNone(self.c.marker_find(self.TEXT))
+        self.assertIsNone(self.c.marker_find("<!-- speak: Done. -->", self.c.INTERIM_MARKER))
+        self.assertEqual(self.c.marker_find(self.TEXT, self.c.INTERIM_MARKER), "Let me look.")
+
+    def test_which_marker_counts(self):
+        for name, delta, expected in (
+                ("at the end", self.TEXT, ("Let me look.", "")),
+                ("with a voice", "<!-- interim lecturer: Let me look. -->",
+                 ("Let me look.", "lecturer")),
+                ("in a code block", f"{FENCE3}\n{self.MARKER}\n{FENCE3}\nText", ("", "")),
+                ("in backticks", f"The marker `{self.MARKER}` is an example.", ("", "")),
+                ("empty", "Text\n<!-- interim: -->", ("", "")),
+                # With a speech marker it is the finished answer or the text before a question
+                ("both markers", f"{self.TEXT}\n<!-- speak: Done. -->", ("", ""))):
+            with self.subTest(case=name):
+                self.assertEqual(self.c.interim_sentence(self._payload(delta=delta)), expected)
+
+    def test_in_the_terminal_the_transcript_decides(self):
+        # Only the line with the marker comes there; whether it stands in a code block, only the
+        # whole text shows
+        line = {"index": 1, "delta": self.MARKER}
+        path = self._transcript("Before it.", self.TEXT)
+        self.assertEqual(self.c.interim_sentence(self._payload(**line, transcript_path=path)),
+                         ("Let me look.", ""))
+        with mock.patch.object(self.c, "TRANSCRIPT_WAIT", 0):
+            for text in (f"{FENCE3}\n{self.MARKER}\n{FENCE3}", "Without a marker",
+                         f"{self.TEXT}\n<!-- speak: Done. -->"):
+                path = self._transcript(text)
+                self.assertEqual(
+                    self.c.interim_sentence(self._payload(**line, transcript_path=path)),
+                    ("", ""), text)
+            self.assertEqual(self.c.interim_sentence(self._payload(**line)), ("", ""))
+
+    def test_display_starts_the_interim_sentence(self):
+        before = time.time_ns() // 1_000_000
+        run = self._run("display", self._payload())
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (0, "", ""))
+        deadline = time.monotonic() + 20
+        while not self.log_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        head, text = self._call().split("\n", 1)
+        self.assertEqual(text, "Let me look.")
+        self.assertTrue(head.startswith("notes|-v colleague -t 1.0 --louder 8 --source abc "
+                                        "--announce From Notes. --interim "), head)
+        # MS is the start of the hook, not that of the second process
+        self.assertLessEqual(before, int(head.split("--interim ")[1].split()[0]))
+        [entry] = self._history()
+        self.assertEqual((entry["text"], entry["interim"]), ("Let me look.", True))
+
+    def test_display_starts_nothing_without_a_reason(self):
+        with mock.patch.object(self.c.subprocess, "Popen") as popen, \
+                mock.patch.object(self.c, "playback_log", return_value=self.tmp / "log"):
+            for payload in (self._payload(delta="Only text."), self._payload(delta=None),
+                            self._payload(delta="Text\n<!-- speak: Done. -->"),
+                            self._payload(agent_id="a1")):  # subagents do not speak
+                self.c.interim_launch(payload)
+            popen.assert_not_called()
+            self.c.interim_launch(self._payload())
+            popen.assert_called_once()
+
+    def test_display_shows_it_as_a_quote_line(self):
+        with mock.patch.object(self.c, "marker_show_on", return_value=True):
+            self.assertEqual(self.c.display(self._payload()),
+                             "A quick look.\n> 🔊 Let me look.")
+
+    def test_stays_silent(self):
+        secret = "<!-- interim: The password: Summer2026! works. -->"
+        for name, payload, env in (
+                ("switched off", self._payload(), {"SPEAK_INTERIM": "0"}),
+                ("SPEAK_OFF", self._payload(), {"SPEAK_OFF": "1"}),
+                ("credentials", self._payload(delta=secret), None),
+                ("without a marker", self._payload(delta="Text"), None),
+                ("no payload", [], None)):
+            with self.subTest(case=name):
+                self.assertEqual(self._run("interim", payload, env).returncode, 0)
+                self.assertEqual(self._call(), "")
+        for mode in ("off", "file"):
+            self._run("prompt", {"session_id": "abc", "prompt": f"/speak {mode}"},
+                      {"SPEAK_PRESTART": "0"})
+            self._run("interim", self._payload())
+            self.assertEqual(self._call(), "", mode)
+        self.assertEqual(self._history(), [])
+
+    def test_muted_only_into_the_history(self):
+        dir = self.tmp / ".cache" / "voicemill"
+        dir.mkdir(parents=True)
+        (dir / "muted-projects").write_text(f"{int(time.time()) + 600}\tnotes\n",
+                                            encoding="utf-8")
+        self._run("interim", self._payload())
+        (dir / "muted-projects").unlink()
+        (dir / "mute").write_text(f"{time.time():.0f}\n", encoding="utf-8")
+        self._run("interim", self._payload())
+        self.assertEqual(self._call(), "")
+        self.assertEqual([e["silent"] for e in self._history()], ["project", "muted"])
+
+    def test_stop_speaks_afterwards_as_always(self):
+        self._run("start", {"session_id": "abc", "source": "startup"},
+                  {"SPEAK_PRESTART": "0"})
+        self._run("interim", self._payload())
+        self.assertIn("Let me look.", self._call())
+        # The same text as an answer sounds anyway, and without a speech marker the fallback
+        # sentence comes
+        self._run("stop", self._payload(
+            last_assistant_message="Text\n<!-- speak: Let me look. -->"))
+        self.assertIn("Let me look.", self._call())
+        self._run("stop", self._payload(last_assistant_message=self.TEXT))
+        self.assertIn("Done, the answer is in the text.", self._call())
+
+    def test_variables_in_front_of_the_stop_hook_apply(self):
+        (self.tmp / "claude").mkdir()
+        (self.tmp / "claude" / "settings.json").write_text(json.dumps({"hooks": {"Stop": [
+            {"hooks": [{"type": "command", "command":
+                        "SPEAK_VOICE=lecturer /usr/bin/python3 "
+                        "/x/integrations/claude-code/claude_speak.py stop"}]}]}}),
+            encoding="utf-8")
+        self._run("interim", self._payload())
+        self.assertIn("-v lecturer ", self._call())
+
+    def test_outdated(self):
+        now = time.time_ns() // 1_000_000
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.tmp / "run")}):
+            def outdated(age_s: float) -> bool:
+                return self.c.interim_outdated(
+                    {"source": "abc", "interim": now - round(age_s * 1000)})
+
+            self.assertFalse(outdated(1))
+            self.assertTrue(outdated(self.c.INTERIM_MAX + 1))
+            for job in ({}, {"interim": 0}, {"interim": True}, {"interim": "1"}):
+                self.assertFalse(self.c.interim_outdated(job), job)
+            # A speech marker after it means: Claude has moved on
+            self.c.spoken_record("abc", "Done.", self.c.SPOKEN_STOP)
+            self.assertTrue(outdated(1))
+            self.assertFalse(outdated(-5))
+
+    def test_play_drops_an_outdated_one(self):
+        job = {"args": ["-v", "colleague"], "text": "Let me look.", "source": "abc"}
+        now = time.time_ns() // 1_000_000
+        with mock.patch.object(self.c, "invoke", return_value=0) as invoke, \
+                mock.patch.object(self.c, "devices", return_value=["here"]), \
+                mock.patch.object(self.c, "choose_device", return_value="here"), \
+                mock.patch.object(self.c, "state_dir", return_value=self.tmp), \
+                mock.patch.object(self.c, "muted_since", return_value=None), \
+                mock.patch.object(self.c, "WINDOWS", False), \
+                mock.patch.dict(os.environ):
+            os.environ.pop("SPEAK_REMOTE", None)
+            self.assertEqual(self.c.play({**job, "interim": now - 60_000}), 0)
+            invoke.assert_not_called()
+            self.assertEqual(self.c.play({**job, "interim": now}), 0)
+        self.assertEqual(invoke.call_args.args[0],
+                         ["-v", "colleague", "--interim", str(now), "-"])
+
+    def test_delivered_the_point_in_time_comes_as_environment(self):
+        # As an option an older speak.sh on the computer there would abort
+        ssh = self.tmp / "bin" / "ssh"
+        ssh.parent.mkdir()
+        ssh.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > "{self.tmp}/ssh.txt"\ncat >/dev/null\n'
+                       "printf PCM\n", encoding="utf-8")
+        ssh.chmod(0o755)
+        now = time.time_ns() // 1_000_000
+        job = {"args": ["-v", "colleague", "--source", "abc"], "text": "Let me look.",
+               "source": "abc"}
+        env = {"SPEAK_REMOTE": "mac", "SPEAK_PLAYER": "/bin/sh -c 'cat >/dev/null'",
+               "PATH": f"{ssh.parent}:/usr/bin:/bin"}
+        self._run("play", {**job, "interim": now}, env)
+        call = (self.tmp / "ssh.txt").read_text(encoding="utf-8")
+        self.assertIn(f"env SPEAK_INTERIM_SENTENCE={now} ", call)
+        self.assertNotIn("--interim", call)
+        # An answer never carries it, not even inherited
+        self._run("play", job, {**env, "SPEAK_INTERIM_SENTENCE": "1"})
+        self.assertNotIn("INTERIM_SENTENCE", (self.tmp / "ssh.txt").read_text(encoding="utf-8"))
+
+    def test_rules_only_with_the_hook(self):
+        def context(env: dict | None = None) -> str:
+            run = self._run("start", {"session_id": "abc", "source": "startup"},
+                            {"SPEAK_PRESTART": "0", **(env or {})})
+            return json.loads(run.stdout)["hookSpecificOutput"]["additionalContext"]
+
+        without = context()
+        self.assertNotIn("interim:", without)
+        self.assertIn("### What else applies", without)
+        (self.tmp / "claude").mkdir()
+        command = "/usr/bin/python3 /x/integrations/claude-code/claude_speak.py display"
+        (self.tmp / "claude" / "settings.json").write_text(json.dumps({"hooks": {
+            "MessageDisplay": [{"hooks": [{"type": "command", "command": command}]}]}}),
+            encoding="utf-8")
+        with_hook = context()
+        self.assertTrue(with_hook.startswith(without))
+        self.assertIn("<!-- interim: ", with_hook)
+        self.assertEqual(context({"SPEAK_INTERIM": "0"}), without)
+
+    def test_full_passes_over_it(self):
+        self._run("stop", self._payload(
+            last_assistant_message="The whole answer.\n<!-- speak: Done. -->"))
+        self._run("interim", self._payload())
+        self._call()
+        run = subprocess.run([sys.executable, str(SCRIPT), "replay", "--full"], text=True,
+                             capture_output=True, timeout=30, env=self._env())
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("The whole answer.", self._call())
+
+    def test_limit_as_in_the_service(self):
+        service = (SCRIPT.parents[2] / "tools" / "speech_service.py").read_text(encoding="utf-8")
+        self.assertIn(f"\nINTERIM_MAX = {self.c.INTERIM_MAX}\n", service)
+
+
 class Setup(unittest.TestCase):
     """register, unregister and set against settings.json in a CLAUDE_CONFIG_DIR of its own;
     the real setup stays untouched."""
@@ -4201,8 +4539,11 @@ class Setup(unittest.TestCase):
         self.config.mkdir()
         self.settings = self.config / "settings.json"
         # Without SPEAK_* from the environment of the developer: it would come before the
-        # settings file, and a device choice or remote mode would make check ask real devices
-        own = {k: v for k, v in os.environ.items() if not k.startswith("SPEAK_")}
+        # settings file, and a device choice or remote mode would make check ask real devices.
+        # Without VOICEMILL_VOICES: the private voices of the developer would otherwise count as
+        # existing
+        own = {k: v for k, v in os.environ.items()
+               if not k.startswith("SPEAK_") and k != "VOICEMILL_VOICES"}
         self.env = {**own, "CLAUDE_CONFIG_DIR": str(self.config), "HOME": str(self.tmp),
                     "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
 
@@ -5483,6 +5824,307 @@ class ProjectMute(unittest.TestCase):
         texts = [line["text"] for line in json.loads(run.stdout)["lines"]
                  if line["level"] == "error"]
         self.assertTrue(any("muted-projects not readable" in t for t in texts), texts)
+
+
+class Solo(unittest.TestCase):
+    """Solo: file, shared deadline, mark SPEAK_ORIGIN for every announcement, check in speak_out,
+    subcommands, prompt hook and history. Helpers as in ProjectMute, without its tests; the fake
+    speak.sh records both marks."""
+
+    _ssh = ProjectMute._ssh
+    _env = ProjectMute._env
+    _hook = ProjectMute._hook
+    _call = ProjectMute._call
+    _stop = ProjectMute._stop
+    _history = ProjectMute._history
+    tearDown = ProjectMute.tearDown
+
+    def setUp(self):
+        ProjectMute.setUp(self)
+        (self.tmp / "speak.sh").write_text(
+            f'printf "%s,%s|%s\\n" "${{SPEAK_PROJECT-}}" "${{SPEAK_ORIGIN-}}" "$*" '
+            f'> "{self.log_file}"\n'
+            f'cat >> "{self.log_file}"\n', encoding="utf-8")
+        self.solo = self.tmp / ".cache" / "voicemill" / "solo-projects"
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.tmp / "run")}):
+            for session in ("abc", "xyz"):
+                self.c.mode_write(session, "on")
+        # Without the project of the session in which the tests run, and without a device choice
+        # that an earlier test of the suite leaves in the environment
+        patcher = mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.tmp / "run")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("CLAUDE_PROJECT_DIR", "SPEAK_REMOTE", "SPEAK_ORIGIN",
+                     "SPEAK_PROJECT", "SPEAK_MUTE_DURATION", "SPEAK_DEVICES"):
+            os.environ.pop(name, None)
+
+    def _prompt(self, dir: str, prompt: str, env: dict | None = None) -> str:
+        run = self._hook("prompt", {"session_id": "abc", "cwd": f"/x/{dir}",
+                                    "prompt": prompt}, env=env)
+        reply = json.loads(run.stdout)
+        self.assertEqual(reply["decision"], "block")
+        return reply["reason"]
+
+    def test_add_remove_and_shared_deadline(self):
+        now = time.time()
+        self.assertEqual(self.c.solo_read(), (None, {}))
+        until, names = self.c.solo_add("a", int(now) + 1800)
+        self.assertEqual((until, names), (int(now) + 1800, ["a"]))
+        self.assertEqual(self.solo.stat().st_mode & 0o777, 0o600)
+        # Without a duration the running deadline applies, with one a new deadline for all
+        self.assertEqual(self.c.solo_add("Dta agent"), (int(now) + 1800, ["a", "Dta agent"]))
+        self.assertEqual(self.c.solo_add("c", int(now) + 600)[0], int(now) + 600)
+        lines = self.solo.read_text(encoding="utf-8").splitlines()
+        self.assertEqual({x.split("\t")[0] for x in lines}, {str(int(now) + 600)})
+        self.assertEqual(self.c.solo_read()[1],
+                         {"a": "a", "dta agent": "Dta agent", "c": "c"})
+        # Remove, with the last one solo ends
+        self.assertEqual(self.c.solo_remove("dta-agent")[1], ["a", "c"])
+        self.c.solo_remove("a")
+        self.assertEqual(self.c.solo_remove("c"), (None, []))
+        self.assertFalse(self.solo.exists())
+        # Without a duration and without running solo the default deadline
+        until = self.c.solo_add("a")[0]
+        self.assertAlmostEqual(until, now + self.c.PROJECT_MUTE_DEFAULT, delta=60)
+        self.c.solo_end()
+        self.assertFalse(self.solo.exists())
+
+    def test_reader_takes_the_latest_deadline_and_expired_does_not_apply(self):
+        now = int(time.time())
+        self.solo.parent.mkdir(parents=True)
+        self.solo.write_text(f"{now + 60}\ta\n{now + 900}\tb\nbroken\n", encoding="utf-8")
+        self.assertEqual(self.c.solo_read(), (now + 900, {"a": "a", "b": "b"}))
+        self.solo.write_text(f"{now - 5}\ta\n", encoding="utf-8")
+        self.assertEqual(self.c.solo_read(), (None, {}))
+        self.assertFalse(self.c.solo_silences("b"))
+        # An expired solo begins anew when a project is added, without the old line
+        self.assertEqual(self.c.solo_add("b")[1], ["b"])
+
+    def test_unreadable_means_no_solo(self):
+        self.solo.mkdir(parents=True)
+        self.assertEqual(self.c.solo_read(), (None, {}))
+        self.assertFalse(self.c.solo_silences("a"))
+        with self.assertRaises(OSError):
+            self.c.solo_read(strict=True)
+        run = self._hook("check", None, "--json")
+        texts = [x["text"] for x in json.loads(run.stdout)["lines"] if x["level"] == "error"]
+        self.assertTrue(any("solo-projects not readable" in t for t in texts), texts)
+
+    def test_silences_only_with_a_project_outside_the_list(self):
+        self.assertFalse(self.c.solo_silences("b"))
+        self.c.solo_add("Dta agent", int(time.time()) + 600)
+        self.assertFalse(self.c.solo_silences("dta-agent"))
+        self.assertTrue(self.c.solo_silences("b"))
+        self.assertFalse(self.c.solo_silences(""))
+
+    def test_add_takes_out_of_the_muted_list_and_muted_wins(self):
+        deadline = int(time.time()) + 600
+        self.c.project_mute_set("a", deadline)
+        self.c.solo_add("a", deadline)
+        self.assertIsNone(self.c.project_muted_until("a"))
+        # If it is muted afterwards, its answer stays silent anyway, with the note of the muted
+        # list
+        self.c.project_mute_set("a", deadline)
+        self.assertEqual(self._stop("a"), "")
+        self.assertEqual(self._history()[0]["silent"], "project")
+
+    def test_every_announcement_of_another_project_stays_silent(self):
+        self.c.solo_add("a", int(time.time()) + 600)
+        self.assertEqual(self._stop("b"), "")
+        entry = self._history()[0]
+        self.assertEqual((entry["text"], entry["silent"], entry["project"]),
+                         ("Hello.", "solo", "b"))
+        self.assertEqual(entry["reply"], "<!-- speak: Hello. -->")
+        # Question without a marker: the fixed sentence stands in the history, otherwise there
+        # would be no trace
+        run = self._hook("question", {"session_id": "abc", "cwd": "/x/b",
+                                      "tool_name": "AskUserQuestion", "tool_input": COLOR})
+        self.assertEqual((run.returncode, self._call()), (0, ""), run.stderr)
+        entry = self._history()[0]
+        self.assertIn("Which color?", entry["text"])
+        self.assertEqual(entry["silent"], "solo")
+        run = self._hook("abort", {"session_id": "xyz", "cwd": "/x/b",
+                                   "error": "server_error", "last_assistant_message": "x"})
+        self.assertEqual((run.returncode, self._call()), (0, ""), run.stderr)
+        self.assertEqual(self._history()[0]["silent"], "solo")
+        # The project in solo sounds and carries both marks
+        call = self._stop("a")
+        self.assertTrue(call.startswith("a,a|"), call)
+        # Questions carry only the origin
+        self.log_file.unlink()
+        self._hook("question", {"session_id": "abc", "cwd": "/x/a", "tool_name": "AskUserQuestion",
+                                "tool_input": COLOR})
+        self.assertTrue(self._call().startswith(",a|"), self._call())
+
+    def test_interim_sentence_stays_silent_with_an_entry(self):
+        self.c.solo_add("a", int(time.time()) + 600)
+        with mock.patch.object(self.c, "render") as render:
+            self.c.speak_out({"session_id": "abc", "cwd": "/x/b"}, "Let me check.",
+                             "Let me check.", interim=123)
+        render.assert_not_called()
+        entry = self._history()[0]
+        self.assertEqual((entry["silent"], entry.get("interim")), ("solo", True))
+        self.assertEqual(os.environ.get("SPEAK_ORIGIN"), "b")
+
+    def test_without_a_project_it_sounds(self):
+        self.c.solo_add("a", int(time.time()) + 600)
+        with mock.patch.object(self.c, "render") as render:
+            self.c.speak_out({"session_id": "abc"}, "Hello.", "Hello.")
+        render.assert_called_once()
+        self.assertNotIn("SPEAK_ORIGIN", os.environ)
+
+    def test_remote_mode_sends_the_origin_and_checks_there(self):
+        # Nothing checks here, the file lies on the computer there
+        self.c.solo_add("a", int(time.time()) + 600)
+        self._ssh('printf "%s\\n" "$*" >> "$SSH_LOG"; cat >/dev/null; printf PCM')
+        sound = self.tmp / "sound.raw"
+        env = {"SPEAK_REMOTE": "mac", "SPEAK_PLAYER": f"/bin/sh -c 'cat > {sound}'"}
+        self._hook("question", {"session_id": "abc", "cwd": "/x/b", "tool_name": "AskUserQuestion",
+                                "tool_input": COLOR}, env=env)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (sound.exists() and sound.stat().st_size):
+            time.sleep(0.05)
+        call = self.ssh.read_text(encoding="utf-8")
+        self.assertIn("env SPEAK_ORIGIN=b ", call)
+        self.assertNotIn("SPEAK_PROJECT", call)
+
+    def test_solo_rc_notes_the_history(self):
+        entry_id = self.c.history_note({"session_id": "abc"}, "Hello.", "colleague", "b")
+        with mock.patch.object(self.c, "invoke", return_value=self.c.SOLO_RC), \
+                mock.patch.object(self.c, "devices", return_value=[]), \
+                mock.patch.object(self.c, "muted_since", return_value=None):
+            self.assertEqual(self.c.render("Hello.", "colleague", "abc", entry_id=entry_id), 0)
+        self.assertEqual(self._history()[0]["silent"], "solo")
+        entry_id = self.c.history_note({"session_id": "abc"}, "Two.", "colleague", "b")
+        with mock.patch.object(self.c, "invoke", return_value=self.c.SOLO_RC), \
+                mock.patch.object(self.c, "devices", return_value=["here"]), \
+                mock.patch.object(self.c, "choose_device", return_value="here"), \
+                mock.patch.object(self.c, "state_dir", return_value=self.tmp), \
+                mock.patch.object(self.c, "muted_since", return_value=None):
+            self.assertEqual(self.c.play({"args": ["-v", "colleague"], "text": "Two.",
+                                          "source": "abc", "entry_id": entry_id}), 0)
+        self.assertEqual(self._history()[0]["silent"], "solo")
+
+    def test_solo_rc_over_deliver_notes_the_history(self):
+        self._ssh('cat >/dev/null; echo "Project b is not in solo" >&2; exit 77')
+        for player in ("cat >/dev/null", "cat >/dev/null; exit 1"):
+            entry_id = self.c.history_note({"session_id": "abc"}, "Hello.", "colleague", "b")
+            env = {"SPEAK_REMOTE": "mac", "SPEAK_PLAYER": f"/bin/sh -c '{player}'",
+                   "PATH": f"{self.bin}:/usr/bin:/bin"}
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(self.c, "state_dir", return_value=self.tmp):
+                self.assertEqual(self.c.play({"args": ["-v", "colleague"], "text": "Hello.",
+                                              "source": "abc", "entry_id": entry_id}), 0)
+            self.assertEqual(self._history()[0]["silent"], "solo", player)
+
+    def test_prompt_switches_solo(self):
+        sentence = self._prompt("a", "/speak solo 30m")
+        self.assertIn("solo for A until", sentence)
+        until = self.c.solo_read()[0]
+        self.assertAlmostEqual(until, time.time() + 1800, delta=60)
+        # Without a duration the deadline stays; a duration not understood counts as none, with a
+        # notice
+        self.assertIn("solo for A and B", self._prompt("b", "/speak solo"))
+        self.assertIn("I did not understand the duration \"please\"",
+                      self._prompt("c", "$speak solo please"))
+        self.assertEqual(self.c.solo_read()[0], until)
+        self.c.solo_remove("c")
+        # A silent session says why it stays silent
+        for prompt in ("/speak unmute", "/speak unmute project", "/speak full"):
+            self.assertIn("Solo applies until", self._prompt("d", prompt), prompt)
+        self.assertNotIn("Solo applies", self._prompt("a", "/speak unmute"))
+        # solo off ends solo entirely, also from a silent session
+        self.assertIn("solo ended", self._prompt("d", "/speak solo off"))
+        self.assertFalse(self.solo.exists())
+        self.assertFalse(self.tmp.joinpath(".cache", "voicemill", "mute").exists())
+
+    def test_prompt_in_remote_mode_switches_there(self):
+        remote = {"SPEAK_REMOTE": "mac"}
+        self.assertEqual(self._prompt("notes", "/speak solo", env=remote), "Sentence from there")
+        self.assertEqual(self._prompt("notes", "/speak solo 30m", env=remote),
+                         "Sentence from there")
+        self._prompt("notes", "/speak solo off", env=remote)
+        calls = self.ssh.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(calls[0].endswith("--project-solo notes"), calls[0])
+        self.assertRegex(calls[1], r"--project-solo notes \d+$")
+        self.assertTrue(calls[2].endswith("--solo-off"), calls[2])
+        self.assertFalse(self.solo.exists())
+
+    def test_subcommands(self):
+        run = self._hook("project-solo", None, "Dta agent", "30m")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("solo for Dta agent until", run.stdout)
+        until = self.c.solo_read()[0]
+        self.assertEqual(self._hook("project-solo", None, "b").returncode, 0)
+        self.assertEqual(self.c.solo_read()[0], until)
+        for arguments in (["b", "please"], []):
+            self.assertEqual(self._hook("project-solo", None, *arguments).returncode, 2,
+                             arguments)
+        self.assertEqual(self._hook("project-solo-off", None, "b").returncode, 0)
+        self.assertEqual(list(self.c.solo_read()[1]), ["dta agent"])
+        run = self._hook("projects", None)
+        self.assertIn("Solo until", run.stdout)
+        run = self._hook("project-solo-off", None, "--all")
+        self.assertIn("solo ended", run.stdout)
+        self.assertFalse(self.solo.exists())
+        for arguments in ([], ["a", "b"]):
+            self.assertEqual(self._hook("project-solo-off", None, *arguments).returncode, 2)
+
+    def test_subcommands_in_remote_mode(self):
+        remote = {"SPEAK_REMOTE": "mac"}
+        self._hook("project-solo", None, "b", env=remote)
+        self._hook("project-solo", None, "b", "30m", env=remote)
+        self._hook("project-solo-off", None, "b", env=remote)
+        self._hook("project-solo-off", None, "--all", env=remote)
+        calls = self.ssh.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(calls[0].endswith("--project-solo b"), calls[0])
+        self.assertRegex(calls[1], r"--project-solo b \d+$")
+        self.assertTrue(calls[2].endswith("--project-solo-off b"), calls[2])
+        self.assertTrue(calls[3].endswith("--solo-off"), calls[3])
+        self._ssh("echo 'error: unrecognized arguments: --project-solo' >&2; exit 2")
+        run = self._hook("project-solo", None, "b", env=remote)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("does not know solo yet", run.stderr)
+
+    def test_simultaneous_writers_lose_no_line(self):
+        runs = [subprocess.Popen([sys.executable, str(SCRIPT), "project-solo", f"p{i}", "30m"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 env=self._env()) for i in range(6)]
+        self.assertEqual([p.wait(timeout=30) for p in runs], [0] * 6)
+        self.assertEqual(sorted(self.c.solo_read()[1]), [f"p{i}" for i in range(6)])
+
+    def test_projects_list(self):
+        now = int(time.time())
+        for name in ("c", "b", "a"):
+            self.c.history_note({"session_id": "abc"}, "x", "colleague", name)
+        self.c.project_mute_set("c", now + 600)
+        self.c.solo_add("a", now + 900)
+        self.c.solo_add("new")
+        listing = self.c.projects_list()
+        self.assertEqual(listing["solo_until"], now + 900)
+        self.assertEqual([(p["name"], p["solo"], p["silent"]) for p in listing["projects"]],
+                         [("A", True, None), ("B", False, "solo"), ("C", False, "muted"),
+                          ("New", True, None)])
+        self.c.solo_end()
+        listing = self.c.projects_list()
+        self.assertIsNone(listing["solo_until"])
+        self.assertEqual([p["silent"] for p in listing["projects"]], [None, None, "muted"])
+
+    def test_replay_full_passes_over_silent_solo_entries(self):
+        self.c.history_note({"session_id": "abc", "cwd": "/x/a"}, "Short.", "colleague",
+                            reply="The whole answer from a.")
+        self.c.solo_add("a", int(time.time()) + 600)
+        self._stop("b")
+        self.log_file.unlink(missing_ok=True)
+        run = self._hook("replay", None, "--full")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("The whole answer from a.", self._call())
+
+    def test_check_names_solo(self):
+        self.c.solo_add("a", int(time.time()) + 600)
+        run = self._hook("check", None, "--json")
+        texts = [x["text"] for x in json.loads(run.stdout)["lines"]]
+        self.assertTrue(any(t.startswith("Solo until") and "a;" in t for t in texts), texts)
 
 
 if __name__ == "__main__":
