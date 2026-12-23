@@ -7,9 +7,9 @@ the repo or is fetched only during setup.
 
 ## Included in the repo
 
-### The voices `narrator`, `lecturer`, `devotional`, `marketing`, `colleague` and `coworker`
+### The voices `narrator`, `lecturer`, `devotional`, `marketing`, `colleague`, `coworker` and `coworker-young`
 
-`voices/narrator.wav`, `voices/lecturer.wav`, `voices/devotional.wav`, `voices/marketing.wav`, `voices/colleague.wav` and `voices/coworker.wav` are synthetic, made on 2026-11-28 (`colleague` and `coworker` on 2026-11-30) with the model
+`voices/narrator.wav`, `voices/lecturer.wav`, `voices/devotional.wav`, `voices/marketing.wav`, `voices/colleague.wav`, `voices/coworker.wav` and `voices/coworker-young.wav` are synthetic, made on 2026-11-28 (`colleague` and `coworker` on 2026-11-30, `coworker-young` on 2026-12-23) with the model
 [`mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit)
 (Qwen3-TTS, Apache 2.0) from a text description. They imitate no real person.
 The descriptions are in the README under "Your own voice". The German voices of Stimmwerk are
@@ -186,8 +186,8 @@ start. The source code of the app is the tag of the respective release, includin
 | Component | License |
 |-------------|--------|
 | Python 3.12 ([python-build-standalone](https://github.com/astral-sh/python-build-standalone)), with the libraries of the build (among others OpenSSL, SQLite, libffi, zlib, xz, bzip2, mpdecimal) | PSF-2.0; the libraries under their own free licenses, listed in the Python folder of the bundle |
-| MLX, mlx-metal, mlx-audio, miniaudio, sounddevice with PortAudio, cffi, pydantic, pydantic-core, PyYAML, rich, typer, anyio, h11, filelock, truststore, markdown-it-py, mdurl, annotated-types, annotated-doc, typing-inspection, urllib3, charset-normalizer | MIT (cffi MIT-0) |
-| transformers, tokenizers, safetensors, huggingface-hub, hf-xet, sentencepiece, packaging, requests | Apache 2.0 (packaging alternatively BSD-2-Clause) |
+| MLX, mlx-metal, mlx-audio, miniaudio, sounddevice with PortAudio, cffi, pydantic, pydantic-core, PyYAML, rich, typer, anyio, h11, filelock, truststore, markdown-it-py, mdurl, annotated-types, annotated-doc, typing-inspection, urllib3, charset-normalizer, tomlkit | MIT (cffi MIT-0) |
+| transformers, tokenizers, safetensors, huggingface-hub, hf-xet, kernels, sentencepiece, packaging, requests | Apache 2.0 (packaging alternatively BSD-2-Clause) |
 | NumPy, SciPy, soundfile, click, fsspec, idna, pycparser, httpx2, httpcore2, Pygments, Jinja2, MarkupSafe | BSD (NumPy with parts under 0BSD, MIT, Zlib and CC0) |
 | certifi | MPL-2.0 |
 | regex | Apache 2.0 and CNRI-Python |
@@ -206,5 +206,6 @@ built with LAME and mpg123 via [libsndfile-binaries](https://github.com/bastibe/
 libquadmath belongs to [GCC](https://gcc.gnu.org/). On request via the issues of this repo we
 name the exact source versions.
 
-The package list comes from the bundle of Stimmwerk itself (`importlib.metadata`, 2026-12-17);
-voicemill bundles the same `packages.lock`.
+The package list comes from the bundle of Stimmwerk itself (`importlib.metadata`, 2026-12-17). The
+`packages.lock` of voicemill differs in the versions of transformers and huggingface-hub and adds
+`kernels` and `tomlkit`, which are included above.

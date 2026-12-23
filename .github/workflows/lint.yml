@@ -82,12 +82,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run ShellCheck
-        run: shellcheck --severity=warning --shell=bash narrate.sh speak.sh setup.sh app/*.sh
+        run: shellcheck --severity=warning --shell=bash narrate.sh speak.sh webpage.sh setup.sh app/*.sh
 
       - name: Validate Bash syntax
         run: |
           bash -n narrate.sh
           bash -n speak.sh
+          bash -n webpage.sh
           bash -n setup.sh
           for f in app/*.sh; do bash -n "$f"; done
 

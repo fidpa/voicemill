@@ -1,0 +1,1 @@
+Good news, the bug is found! It wasn't in the code at all, it was in a setting that we had both overlooked. Now everything is running again, only the docs are still missing. Do you want to take a quick look, or should I just keep going?

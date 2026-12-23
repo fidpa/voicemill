@@ -1,8 +1,9 @@
 # Windows 11 x64 with a Vulkan graphics card: talker and predictor compute via llama.cpp (the DLLs
 # are fetched by setup.sh), the decoder via ONNX Runtime on the CPU (tools/qwen_gguf.py). No mlx,
 # no mlx-audio, no playback in the service. Same pins as in requirements.txt where the packages
-# are the same. Tested on 2026-12-01 (on Stimmwerk, Windows 11, Python 3.12, Intel Arc A310).
-huggingface-hub==2.3.0
+# are the same. Tested on 2026-12-01 (on Stimmwerk, Windows 11, Python 3.12, Intel Arc A310), with
+# huggingface-hub 2.3.0; 2.4.0 follows requirements.txt and is not tested on Windows yet.
+huggingface-hub==2.4.0
 numpy==2.5.4
 soundfile==0.14.0
 scipy==1.18.1

@@ -3283,13 +3283,15 @@ def _solo_command(module, args) -> int:
 
 
 def last_write(data: bytes) -> None:
-    """Audio of the last own output to LAST_PCM, also when aborted; nothing without audio."""
+    """Audio of the last own output to LAST_PCM, also when aborted; nothing without audio. Readable
+    only for the own user, on macOS ~/.cache is otherwise open to everyone."""
     if not data:
         return
     new = LAST_PCM.with_name(f"{LAST_PCM.name}.{os.getpid()}")
     try:
         LAST_PCM.parent.mkdir(parents=True, exist_ok=True)
-        new.write_bytes(data)
+        with open(new, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as file:
+            file.write(data)
         os.replace(new, LAST_PCM)
     except OSError as e:
         log.warning("Last output not saved: %s", e)
@@ -3515,6 +3517,10 @@ def file_write(request: dict) -> Path | None:
         log.error("No audio delivered")
         return None
     FILE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        FILE_DIR.chmod(0o700)  # the files contain Claude's answers
+    except OSError as e:
+        log.warning("Permissions of %s not set: %s", FILE_DIR, e)
     limit = time.time() - FILE_AGE
     for old in FILE_DIR.glob("speak-*"):
         try:

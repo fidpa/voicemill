@@ -1,8 +1,9 @@
-# Tested with these versions (2026-10-24, macOS on Apple Silicon, Python 3.12)
+# Tested with these versions (2026-10-24, transformers and huggingface-hub on 2026-12-23; macOS on
+# Apple Silicon, Python 3.12). transformers is 5.25.0 or newer because of CVE-2026-145808.
 mlx-audio==0.6.12
 mlx==0.32.4
-transformers==5.20.2
-huggingface-hub==2.3.0
+transformers==5.25.1
+huggingface-hub==2.4.0
 numpy==2.5.4
 soundfile==0.14.0
 # Playback of the speech service (speak.sh), tested on 2026-11-26

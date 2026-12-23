@@ -1,0 +1,758 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>voicemill</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%231f7a6c' d='M2 6h2v4H2zM5 3h2v10H5zM8 5h2v6H8zM11 2h2v12h-2z'/%3E%3C/svg%3E">
+<!-- webpage.html - the page of webpage.py, one file without foreign sources. {{NONCE}} is filled in
+     by the server on every call. Texts get into the page only through textContent. -->
+<style nonce="{{NONCE}}">
+:root {
+  --ground: #f4f5f3; --surface: #ffffff; --text: #1c2321; --quiet: #5a6662; --line: #d5dbd8; --border: #7a8682;
+  --accent: #1f7a6c; --on-accent: #ffffff; --selection: #e3f0ed;
+  --warning: #7a4b00; --warning-surface: #fdf1d8; --error: #a32020; --error-surface: #fbe7e5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #151a18; --surface: #1e2522; --text: #e6ebe9; --quiet: #9caaa5; --line: #36403c; --border: #74837d;
+    --accent: #5cc2b0; --on-accent: #0d2621; --selection: #24403a;
+    --warning: #f0c778; --warning-surface: #3a2f17; --error: #ff9d94; --error-surface: #43211f;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--ground); color: var(--text);
+  font: 16px/1.5 system-ui, sans-serif; }
+main { max-width: 1180px; margin: 0 auto; padding: 24px 20px 48px; }
+h1 { font-size: 1.4rem; margin: 0 0 16px; }
+h2 { font-size: 1.05rem; margin: 0; }
+.columns { display: grid; gap: 20px; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  align-items: start; }
+.right { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
+/* The box fills the window, the text field gets what is left: when the progress appears, it gives
+   up room instead of pushing it out. With a long list the box stays in place */
+@media (min-width: 861px) {
+  #input { display: flex; flex-direction: column; min-height: calc(100vh - 96px); }
+  #text { flex: 1 0 auto; }
+}
+@media (min-width: 861px) and (min-height: 760px) { #input { position: sticky; top: 20px; } }
+@media (max-width: 860px) { .columns { grid-template-columns: minmax(0, 1fr); } }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+  padding: 18px; }
+.card.target { outline: 3px dashed var(--accent); outline-offset: -6px; }
+label, .label { font-weight: 600; }
+textarea { width: 100%; min-height: 300px; margin-top: 6px; padding: 12px; resize: vertical;
+  background: var(--ground); color: inherit; border: 1px solid var(--border); border-radius: 8px;
+  font: inherit; }
+textarea::placeholder { color: var(--quiet); opacity: 1; }
+select { font: inherit; color: inherit; background: var(--surface); max-width: 100%;
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+button { font: inherit; color: inherit; background: transparent; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; }
+button:hover:enabled { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.main { background: var(--accent); color: var(--on-accent); border-color: var(--accent);
+  font-weight: 600; }
+button.small { padding: 3px 10px; font-size: .875rem; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.row { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
+.row.end { justify-content: space-between; }
+.spaced { margin-top: 14px; }
+.quiet { color: var(--quiet); font-size: .9rem; margin: 6px 0 0; }
+.quiet.too-many { color: var(--error); font-weight: 600; }
+#connection { margin: 0 0 16px; }
+.announce-only { position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap; }
+.notice { border-radius: 8px; padding: 10px 12px; margin-top: 12px;
+  background: var(--warning-surface); color: var(--warning); }
+.notice.error { background: var(--error-surface); color: var(--error); }
+.notice button { margin-top: 8px; border-color: currentColor; }
+.checkbox { font-weight: 400; display: flex; gap: 8px; align-items: baseline; }
+progress { width: 100%; height: 10px; accent-color: var(--accent); margin-top: 8px; }
+audio { width: 100%; margin-top: 12px; }
+input[type=range] { width: 100%; accent-color: var(--accent); margin: 8px 0 0; }
+.title { overflow-wrap: anywhere; margin: 8px 0 0; }
+output { font-variant-numeric: tabular-nums; font-weight: 600; }
+ul { list-style: none; margin: 12px 0 0; padding: 0; }
+li { border-top: 1px solid var(--line); padding: 12px 8px; }
+li.loaded { background: var(--selection); border-radius: 8px; }
+.entry { display: block; width: 100%; border: 0; padding: 0; text-align: left;
+  overflow-wrap: anywhere; }
+.entry:hover:enabled { text-decoration: underline; }
+.entry:disabled { opacity: 1; }
+</style>
+</head>
+<body>
+<main>
+<h1>voicemill: narrate a text</h1>
+<div id="connection" class="notice error" role="alert" hidden></div>
+<p id="announcement" class="announce-only" role="status"></p>
+
+<div class="columns">
+<section class="card" id="input" aria-label="Text and voice">
+  <div class="row end">
+    <label for="text">Text</label>
+    <button type="button" class="small" id="file-button">Open text file</button>
+    <input type="file" id="file" accept=".txt,text/plain" hidden>
+  </div>
+  <textarea id="text" autofocus aria-describedby="size" placeholder="Paste text or drop a text file here"></textarea>
+  <p class="quiet" id="size"></p>
+  <div id="line-breaks" class="notice" hidden>
+    Every line counts as a paragraph of its own here, with a pause after it. If the lines belong
+    together, say in a text from an email, join them.<br><button type="button" class="small" id="join">Join lines</button>
+  </div>
+  <div id="file-notice" class="notice" role="status" hidden></div>
+
+  <div class="row spaced">
+    <label for="voice">Voice</label>
+    <select id="voice"></select>
+  </div>
+  <label class="checkbox spaced" id="reuse-line" hidden>
+    <input type="checkbox" id="reuse" checked>
+    <span>Reuse unchanged passages from the loaded narration</span>
+  </label>
+  <label class="checkbox spaced">
+    <input type="checkbox" id="signal" checked>
+    <span>Play a sound when the narration is done</span>
+  </label>
+  <div class="row spaced">
+    <button type="button" class="main" id="narrate">Narrate</button>
+    <button type="button" id="abort" hidden>Cancel</button>
+  </div>
+  <div id="progress" role="group" aria-label="Progress of the narration" tabindex="-1" hidden>
+    <progress id="bar" max="1" value="0" aria-label="Progress"></progress>
+    <p class="quiet" id="progress-text"></p>
+  </div>
+  <div id="message" class="notice error" role="alert" hidden></div>
+</section>
+
+<div class="right">
+<section class="card" aria-label="Listen and save">
+  <h2>Listen</h2>
+  <p class="title" id="title"></p>
+  <p class="quiet" id="details"></p>
+  <audio id="player" aria-label="Listen to the narration" controls preload="auto" hidden></audio>
+  <div class="spaced">
+    <div class="row end"><label for="tempo">Tempo</label><output id="tempo-value" for="tempo" aria-hidden="true"></output></div>
+    <input type="range" id="tempo" min="0.5" max="2" step="0.05" value="1">
+  </div>
+  <div class="row spaced">
+    <button type="button" class="main" id="save" disabled>Save MP3</button>
+    <span class="quiet" id="tempo-state" role="status"></span>
+  </div>
+  <div id="audio-message" class="notice error" role="alert" hidden></div>
+</section>
+
+<section class="card" aria-label="Recent narrations">
+  <div class="row end">
+    <h2 id="list-title" tabindex="-1">Recent narrations</h2>
+    <button type="button" class="small" id="delete-all" hidden>Delete all</button>
+  </div>
+  <p class="quiet" id="deadline"></p>
+  <ul id="list"></ul>
+  <button type="button" class="small spaced" id="show-all" aria-controls="list" hidden></button>
+</section>
+</div>
+</div>
+</main>
+
+<script nonce="{{NONCE}}">
+"use strict";
+const $ = (id) => document.getElementById(id);
+const player = $("player");
+let state = null;          // last reply from /state
+let loaded = null;         // ID of the narration in the player, also the template for the next text
+let mp3 = null;            // {id, tempo, address}: the file the player has right now
+let ownJob = null;         // ID of the job this tab started
+let safe = "";             // text that already stands like this in a narration
+let starting = false;      // between the click on "Narrate" and the reply of the server
+let position = null;       // {original, playing}: position that applies once the MP3 is loaded
+let request = null;        // AbortController of the running conversion
+let debounce = 0;
+let listImage = "";
+let showAll = false;       // the whole list instead of the newest SHORT entries
+let next = 0;
+let disconnected = false;  // the last query of /state got no usable reply
+let query = 0;             // number of the last query of /state; older replies do not count
+
+const SHORT = 5;
+const EMPTY = "Nothing loaded yet. Narrate a text or choose a narration below.";
+const NO_SERVER = "The server does not answer. The page tries again every three seconds, "
+  + "your text stays here until then. In the terminal ./webpage.sh starts it; if it should start "
+  + "at login, ./webpage.sh --setup helps.";
+
+const formatNumber = (n) => n.toLocaleString("en-US");
+const tempoText = (t) => t.toLocaleString("en-US", {minimumFractionDigits: 2}) + "×";
+const clock = (s) => {
+  s = Math.round(s);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} min`;
+};
+const roughly = (s) => s < 55 ? `${Math.max(5, Math.round(s / 5) * 5)} s`
+  : `${formatNumber(s < 600 ? Math.round(s / 30) / 2 : Math.round(s / 60))} min`;
+const remember = (name, value) => { try { localStorage.setItem(name, value); } catch { /* blocked */ } };
+const remembered = (name) => { try { return localStorage.getItem(name); } catch { return null; } };
+
+function show(element, text) {
+  element.textContent = text;
+  element.hidden = !text;
+}
+
+async function call(route, content, options = {}) {
+  const reply = await fetch(route, content === undefined ? options : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(content)});
+  if (!reply.ok) {
+    let text = `The server reports error ${reply.status}.`;
+    try { text = (await reply.json()).error || text; } catch { /* no JSON */ }
+    throw Object.assign(new Error(text), {fromServer: true});
+  }
+  return reply;
+}
+// If the server does not answer at all, that already stands at the top of the page (get)
+const sentence = (e) => e.fromServer ? e.message : "";
+
+// Text
+
+const paragraphs = (text) => (/\n\s*\n/.test(text) ? text.split(/\n\s*\n/) : text.split("\n"))
+  .filter((p) => p.trim());
+
+// Hard-wrapped: no blank line, and most lines end in the middle of a sentence and are as long as in
+// an email. Short lines without a period (poem, list) are intended.
+function hardWrapped(text) {
+  if (/\n\s*\n/.test(text)) return false;
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (lines.length < 3) return false;
+  const front = lines.slice(0, -1);
+  const open = front.filter((l) => l.length >= 40 && !/[.!?:;…]["“”»«’')\]]*$/.test(l));
+  return open.length >= front.length / 2;
+}
+
+function checkText() {
+  const text = $("text").value;
+  const length = [...text].length;
+  const empty = !text.trim();
+  const limit = state ? state.max_chars : 20000;
+  let size = "A blank line gives a longer pause.";
+  if (!empty && state) {
+    const audio = length / state.chars_per_audio_second / Number($("tempo").value);
+    const compute = state.load_time + length / state.chars_per_compute_second;
+    const n = paragraphs(text).length;
+    size = length > limit
+      ? `${formatNumber(length)} characters, that is ${formatNumber(length - limit)} too many. For `
+        + "long texts there is ./narrate.sh in the terminal."
+      : `${formatNumber(length)} ${length === 1 ? "character" : "characters"}, ${formatNumber(n)} `
+        + `${n === 1 ? "paragraph" : "paragraphs"}. Estimated ${roughly(audio)} of audio and `
+        + `${roughly(compute)} of compute time. ` + size;
+  }
+  $("size").textContent = size;
+  $("size").classList.toggle("too-many", length > limit);
+  $("line-breaks").hidden = !hardWrapped(text);
+  const running = Boolean(state && state.running);
+  $("narrate").disabled = !state || disconnected || starting || running || empty || length > limit
+    || !$("voice").value;
+  // The checkbox only counts if the loaded narration has the same voice and another text
+  const template = state && state.narrations.find((v) => v.id === loaded);
+  $("reuse-line").hidden = !(template && template.voice === $("voice").value
+    && !empty && text !== safe);
+}
+
+// Join into one paragraph. If a clearly shorter line ends with a sentence, one was over there
+function joinLines(text) {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  const width = Math.max(...lines.map((l) => l.length));
+  return lines.map((l, i) => i === lines.length - 1 ? l
+    : l + (l.length < width * 0.7 && /[.!?:…]["“”»«’')\]]*$/.test(l) ? "\n\n" : " ")).join("");
+}
+
+function replaceText(text) {
+  const old = $("text").value;
+  if (old.trim() && old !== safe && old !== text
+      && !confirm("Replace the text in the field? It has not been narrated yet.")) return false;
+  $("text").value = text;
+  show($("file-notice"), "");
+  checkText();
+  return true;
+}
+
+async function readFile(file) {
+  const notice = $("file-notice");
+  if (!/\.txt$/i.test(file.name)) return show(notice, "Only text files ending in .txt work here.");
+  if (file.size > 1000000) return show(notice, "This file is too large.");
+  const raw = new Uint8Array(await file.arrayBuffer());
+  let text, message = "";
+  if (raw[0] === 0xff && raw[1] === 0xfe) text = new TextDecoder("utf-16le").decode(raw);
+  else {
+    try {
+      text = new TextDecoder("utf-8", {fatal: true}).decode(raw);
+    } catch {
+      text = new TextDecoder("windows-1252").decode(raw);
+      message = "The file is not saved in UTF-8 and was read as Windows text. "
+        + "Please check accented characters and quotation marks.";
+    }
+  }
+  if (replaceText(text.replace(/\r\n?/g, "\n"))) show(notice, message);
+}
+
+// Voices
+
+function showVoices() {
+  const choice = $("voice");
+  const image = JSON.stringify(state.voices);
+  if (choice.dataset.image === image) return;
+  const previous = choice.value || remembered("voicemill-voice") || state.default;
+  choice.dataset.image = image;
+  choice.replaceChildren();
+  for (const [name, own] of [["Voices", false], ["Your own voices", true]]) {
+    const group = document.createElement("optgroup");
+    group.label = name;
+    for (const s of state.voices.filter((s) => s.own === own)) {
+      const o = new Option(s.ready ? s.name : `${s.name} (text file missing)`, s.name);
+      o.disabled = !s.ready;
+      group.append(o);
+    }
+    if (group.children.length) choice.append(group);
+  }
+  chooseVoice(previous) || chooseVoice(state.default);
+}
+
+function chooseVoice(name) {
+  const o = [...$("voice").options].find((o) => o.value === name && !o.disabled);
+  if (o) o.selected = true;
+  return Boolean(o);
+}
+
+// State of the server
+
+async function get() {
+  clearTimeout(next);
+  const number = ++query;
+  let reply, problem = "";
+  try {
+    reply = await (await call("/state")).json();
+  } catch (e) {
+    problem = sentence(e) || NO_SERVER;
+  }
+  if (number !== query) return;
+  const backAgain = disconnected && !problem;
+  disconnected = Boolean(problem);
+  if ($("connection").textContent !== problem) show($("connection"), problem);
+  if (problem) {
+    showProgress();
+    checkText();
+    next = setTimeout(get, 3000);
+    return;
+  }
+  state = reply;
+  showVoices();
+  if (loaded && !state.narrations.some((v) => v.id === loaded)) unload();
+  if (ownJob && !(state.running && state.running.id === ownJob)) {
+    const v = state.narrations.find((v) => v.id === ownJob);
+    ownJob = null;
+    if (v) signal(v.state === "done" ? "done" : "failed");
+    if (v && v.state === "done") {
+      load(v);
+      $("announcement").textContent = "The narration is done.";
+      if (document.hidden) document.title = "Done · voicemill";
+    } else if (v) {
+      show($("message"), (v.state === "error" ? errorText(v) : "The narration was aborted.")
+        + " “Try again” in the list continues from the finished chunks.");
+      if (document.hidden) document.title = "Failed · voicemill";
+    }
+  } else if (backAgain) convert();
+  showProgress();
+  showList();
+  checkText();
+  if (!state.running) return;
+  if (document.hidden) waitForEnd(state.running.id);
+  else next = setTimeout(get, 1000);
+}
+
+// In the background wait for the reply of the server instead of the throttled clock of the browser
+async function waitForEnd(id) {
+  const number = query, begin = Date.now();
+  try { await call(`/narrations/${id}/end`); } catch { /* get shows it */ }
+  if (number !== query) return;
+  // If the reply came at once, the job is only starting or is over: do not ask unthrottled
+  next = setTimeout(get, Date.now() - begin < 500 ? 1000 : 0);
+}
+
+const errorText = (v) => v.reason + (v.passage ? ` Passage: “${v.passage}”` : "");
+
+function showProgress() {
+  const r = disconnected || !state ? null : state.running;
+  const atProgress = [$("abort"), $("progress")].includes(document.activeElement);
+  $("progress").hidden = !(r || starting);
+  $("abort").hidden = !r;
+  if (r || starting) document.title = "Computing … · voicemill";
+  else if (!document.hidden || document.title.startsWith("Computing")) document.title = "voicemill";
+  if (atProgress && $("progress").hidden) $("text").focus();   // otherwise the focus would be lost
+  if (!r) {
+    $("bar").removeAttribute("value");
+    $("progress-text").textContent = "Preparing …";
+    return;
+  }
+  // By time, but never full before the audio is there
+  $("bar").value = Math.min(0.97, r.since / r.estimated);
+  $("progress-text").textContent = `Computing for ${roughlyExact(r.since)}, `
+    + (r.since > r.estimated * 1.2 ? "longer than estimated." : `estimated ${roughly(r.estimated)}.`)
+    + (r.total > 1 ? ` ${r.done} of ${r.total} chunks done` : "")
+    + (r.total > 1 && r.reused ? `, ${r.reused} of them reused.` : r.total > 1 ? "." : "");
+}
+const roughlyExact = (s) => s < 60 ? `${Math.floor(s)} s` : clock(s);
+
+// Signal tone: two short tones, upwards for done, downwards for failed. The browser allows sound
+// only after a click, Safari even only on an element that was already playing at the click. That is
+// why this element plays silence at the click on "Narrate". No AudioContext: creating it held up
+// the page in Chrome for up to five seconds the first time (measured on Stimmwerk, 2026-12-22).
+const signalPlayer = new Audio();
+const signalTones = {};
+
+function signalTone(pitches) {
+  const rate = 22050, values = new Int16Array(rate * 0.85);
+  pitches.forEach((pitch, n) => {
+    const begin = n * 0.16 * rate;
+    for (let i = Math.ceil(begin); i < values.length; i++) {
+      const s = (i - begin) / rate;
+      const envelope = Math.min(1, s / 0.015) * Math.exp(-s * 9);
+      values[i] += Math.sin(2 * Math.PI * pitch * s) * envelope * 6500;
+    }
+  });
+  const header = new DataView(new ArrayBuffer(44));
+  const text = (place, w) => [...w].forEach((c, i) => header.setUint8(place + i, c.charCodeAt(0)));
+  text(0, "RIFF"); header.setUint32(4, 36 + values.byteLength, true); text(8, "WAVEfmt ");
+  header.setUint32(16, 16, true); header.setUint16(20, 1, true); header.setUint16(22, 1, true);
+  header.setUint32(24, rate, true); header.setUint32(28, rate * 2, true);
+  header.setUint16(32, 2, true); header.setUint16(34, 16, true);
+  text(36, "data"); header.setUint32(40, values.byteLength, true);
+  return URL.createObjectURL(new Blob([header, values], {type: "audio/wav"}));
+}
+
+function signal(kind) {
+  if (!$("signal").checked) return;
+  const pitches = {silence: [], done: [659.3, 987.8], failed: [440, 329.6]};
+  signalPlayer.src = signalTones[kind] = signalTones[kind] || signalTone(pitches[kind]);
+  signalPlayer.play().catch(() => { /* the browser forbids it, the page shows the end as well */ });
+}
+
+async function narrate() {
+  signal("silence");
+  const text = $("text").value;
+  const atButton = document.activeElement === $("narrate");
+  starting = true;
+  show($("message"), "");
+  $("announcement").textContent = "";
+  showProgress();
+  checkText();
+  if (atButton) $("progress").focus();   // not on "Cancel": a second Enter would abort
+  try {
+    const reply = await call("/narrations", {
+      text, voice: $("voice").value, tempo: Number($("tempo").value), template: loaded,
+      reuse: $("reuse").checked});
+    ownJob = (await reply.json()).id;
+    safe = text;
+  } catch (e) {
+    show($("message"), sentence(e));
+  }
+  starting = false;
+  get();
+}
+
+async function act(route, after) {
+  show($("message"), "");
+  try {
+    await call(route, {});
+    if (after) after();
+  } catch (e) {
+    show($("message"), sentence(e));
+  }
+  get();
+}
+
+// List
+
+function button(text, action, description) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "small";
+  b.textContent = text;
+  b.dataset.action = text;
+  b.setAttribute("aria-label", `${text}: ${description}`);
+  b.addEventListener("click", action);
+  return b;
+}
+
+function showList() {
+  const image = JSON.stringify([state.narrations, loaded, Boolean(state.running), showAll]);
+  if (image === listImage) return;   // otherwise the focus would lose its button every second
+  listImage = image;
+  $("deadline").textContent = state.narrations.length
+    ? `Every narration stays on this computer for ${state.days} days, then it is deleted.`
+    : `Your narrations will appear here, each for ${state.days} days.`;
+  $("delete-all").hidden = !state.narrations.some((v) => v.state !== "computing");
+  const count = state.narrations.length;
+  $("show-all").hidden = count <= SHORT;
+  $("show-all").textContent = showAll ? "Show fewer" : `Show all ${formatNumber(count)}`;
+  $("show-all").setAttribute("aria-expanded", String(showAll));
+  // Rebuilding would take the focus from the button: back to the same one, otherwise to the entry
+  // that now stands in its place
+  const active = document.activeElement;
+  const line = active && active.closest("#list li");
+  const place = line ? [...$("list").children].indexOf(line) : -1;
+  $("list").replaceChildren(
+    ...state.narrations.slice(0, showAll ? count : SHORT).map(entry));
+  if (!line) return;
+  const lines = [...$("list").children];
+  const same = lines.find((l) => l.dataset.id === line.dataset.id);
+  const target = same || lines[Math.min(place, lines.length - 1)];
+  const buttons = target ? [...target.querySelectorAll("button:enabled")] : [];
+  ((same && buttons.find((b) => b.dataset.action === active.dataset.action)) || buttons[0]
+    || $("list-title")).focus();
+}
+
+function entry(v) {
+  const li = document.createElement("li");
+  li.dataset.id = v.id;
+  li.classList.toggle("loaded", v.id === loaded);
+  const choice = document.createElement("button");
+  choice.type = "button";
+  choice.className = "entry";
+  choice.dataset.action = "Entry";
+  choice.textContent = v.preview;
+  choice.disabled = v.state !== "done";
+  if (v.id === loaded) choice.setAttribute("aria-current", "true");
+  choice.addEventListener("click", () => load(v));
+  const moment = new Date(v.created * 1000).toLocaleString("en-US", {dateStyle: "short", timeStyle: "short"});
+  const details = [moment, v.voice];
+  if (v.take > 1) details.push(`Take ${v.take}`);
+  if (v.state === "done") details.push(clock(v.duration / v.tempo));
+  if (v.state === "done" && v.tempo !== 1) details.push(tempoText(v.tempo));
+  if (v.state === "computing") details.push("still computing");
+  if (v.state === "aborted") details.push("aborted");
+  if (v.id === loaded) details.push("loaded above");
+  const line = document.createElement("p");
+  line.className = "quiet";
+  line.textContent = details.join(" · ");
+  li.append(choice, line);
+  if (v.state === "error") {
+    const f = document.createElement("div");
+    f.className = "notice error";
+    f.textContent = errorText(v);
+    li.append(f);
+  }
+  if (v.state === "computing") return li;
+  const buttons = document.createElement("div");
+  buttons.className = "row spaced";
+  if (v.state === "done") buttons.append(button("Listen", () => load(v), v.preview));
+  else {
+    const b = button("Try again",
+      () => {
+        signal("silence");
+        act(`/narrations/${v.id}/retry`, () => { ownJob = v.id; });
+      }, v.preview);
+    b.disabled = Boolean(state.running);
+    buttons.append(b);
+  }
+  buttons.append(button("Use text", () => useText(v), v.preview),
+    button("Delete", () => {
+      if (confirm("Delete this narration?")) act(`/narrations/${v.id}/delete`);
+    }, v.preview));
+  li.append(buttons);
+  return li;
+}
+
+async function useText(v) {
+  show($("message"), "");
+  try {
+    const {text} = await (await call(`/narrations/${v.id}/text`)).json();
+    if (!replaceText(text)) return;
+    safe = text;
+    if (!chooseVoice(v.voice)) show($("message"), "The voice of this narration no longer exists.");
+    if (v.state === "done" && v.id !== loaded) load(v);
+    checkText();
+    $("text").focus();
+  } catch (e) {
+    show($("message"), sentence(e));
+    get();
+  }
+}
+
+// Player. It always stays the same element, only the source changes: otherwise Safari does not
+// continue on its own after the change.
+
+function load(v) {
+  player.pause();
+  loaded = v.id;
+  position = {original: 0, playing: false};
+  $("tempo").value = v.tempo;
+  $("title").textContent = v.preview;
+  $("details").textContent = v.voice + (v.take > 1 ? ` · Take ${v.take}` : "");
+  showTempo();
+  convert();
+  showList();
+  checkText();
+}
+
+function unload() {
+  if (request) request.abort();
+  clearTimeout(debounce);
+  player.pause();
+  player.hidden = true;
+  player.removeAttribute("src");
+  if (mp3) URL.revokeObjectURL(mp3.address);
+  loaded = mp3 = position = null;
+  $("title").textContent = EMPTY;
+  $("details").textContent = "";
+  show($("audio-message"), "");
+  showTempo();
+}
+
+function showTempo() {
+  const tempo = Number($("tempo").value);
+  $("tempo-value").textContent = tempoText(tempo);
+  $("tempo").setAttribute("aria-valuetext", tempoText(tempo));
+  const fits = Boolean(mp3 && mp3.id === loaded && mp3.tempo === tempo);
+  $("save").disabled = !fits;
+  $("tempo-state").textContent = !loaded || fits || disconnected || !$("audio-message").hidden ? ""
+    : mp3 && mp3.id === loaded ? "Changing the tempo …" : "Loading the audio …";
+}
+
+async function convert() {
+  clearTimeout(debounce);
+  if (request) request.abort();
+  if (!loaded) return;
+  const id = loaded, tempo = Number($("tempo").value);
+  show($("audio-message"), "");
+  if (mp3 && mp3.id === id && mp3.tempo === tempo) return showTempo();
+  const own = request = new AbortController();
+  showTempo();
+  let audio;
+  try {
+    const reply = await call(`/narrations/${id}/audio.mp3?tempo=${tempo.toFixed(2)}`,
+      undefined, {signal: own.signal});
+    audio = await reply.blob();
+  } catch (e) {
+    if (own.signal.aborted) return;
+    show($("audio-message"), sentence(e));
+    if (!e.fromServer) get();   // once the server is back, get() continues converting
+    return showTempo();
+  }
+  if (own.signal.aborted) return;
+  // Position in the original, so that playback continues at the same word in the new tempo. If the
+  // previous change is still running, its position applies, the player then stands at zero.
+  if (!position) position = {original: player.currentTime * mp3.tempo, playing: !player.paused};
+  const old = mp3;
+  mp3 = {id, tempo, address: URL.createObjectURL(audio)};
+  player.hidden = false;
+  player.src = mp3.address;
+  if (old) URL.revokeObjectURL(old.address);
+  showTempo();
+  const v = state.narrations.find((v) => v.id === id);
+  if (v && v.tempo !== tempo) {
+    try {
+      await call(`/narrations/${id}/tempo`, {tempo});
+      v.tempo = tempo;
+      showList();
+    } catch { /* only remembered, not needed for listening */ }
+  }
+}
+
+player.addEventListener("loadedmetadata", () => {
+  if (!position || !mp3) return;
+  const {original, playing} = position;
+  position = null;
+  player.currentTime = Math.min(original / mp3.tempo, player.duration || 0);
+  if (playing) player.play().catch(() => { /* the browser asks for a click */ });
+});
+
+function save() {
+  const v = state.narrations.find((v) => v.id === mp3.id);
+  const words = (v ? v.preview : "").replace(/[^\p{L}\p{N}\s-]/gu, "").split(/\s+/).filter(Boolean);
+  const a = document.createElement("a");
+  a.href = mp3.address;
+  a.download = (words.slice(0, 6).join(" ").slice(0, 60).trim() || "Narration") + ".mp3";
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+// Controls
+
+$("text").addEventListener("input", checkText);
+$("join").addEventListener("click", () => {
+  const field = $("text"), joined = joinLines(field.value);
+  field.focus();
+  field.select();
+  // Only this way "Undo" in the browser takes the joining back
+  if (!document.execCommand("insertText", false, joined)) field.value = joined;
+  checkText();
+});
+$("voice").addEventListener("change", () => {
+  remember("voicemill-voice", $("voice").value);
+  checkText();
+});
+$("signal").addEventListener("change", () => {
+  remember("voicemill-signal", $("signal").checked ? "on" : "off");
+  signal("silence");
+});
+$("tempo").addEventListener("input", () => {
+  remember("voicemill-tempo", $("tempo").value);
+  show($("audio-message"), "");
+  showTempo();
+  checkText();
+  clearTimeout(debounce);
+  debounce = setTimeout(convert, 250);
+});
+$("narrate").addEventListener("click", narrate);
+$("text").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey)) return;
+  e.preventDefault();
+  if (!$("narrate").disabled) narrate();
+});
+$("abort").addEventListener("click", () => {
+  if (state.running) act(`/narrations/${state.running.id}/abort`, () => { safe = ""; });
+});
+$("save").addEventListener("click", save);
+$("show-all").addEventListener("click", () => {
+  showAll = !showAll;
+  showList();
+});
+$("delete-all").addEventListener("click", () => {
+  const count = state.narrations.filter((v) => v.state !== "computing").length;
+  const question = count === 1 ? "Delete the narration?" : `Delete all ${formatNumber(count)} narrations?`;
+  if (confirm(question)) act("/narrations/delete");
+});
+$("file-button").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", () => {
+  if ($("file").files[0]) readFile($("file").files[0]);
+  $("file").value = "";
+});
+// Accept it everywhere: dropped next to the field, the browser would otherwise open the file
+const withFile = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+addEventListener("dragover", (e) => {
+  if (!withFile(e)) return;
+  e.preventDefault();
+  $("input").classList.add("target");
+});
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("input").classList.remove("target"); });
+addEventListener("drop", (e) => {
+  if (!withFile(e)) return;
+  e.preventDefault();
+  $("input").classList.remove("target");
+  readFile(e.dataTransfer.files[0]);
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  document.title = "voicemill";
+  get();
+});
+
+$("signal").checked = remembered("voicemill-signal") !== "off";
+if (remembered("voicemill-tempo")) $("tempo").value = remembered("voicemill-tempo");
+$("title").textContent = EMPTY;
+showTempo();
+checkText();
+get();
+</script>
+</body>
+</html>

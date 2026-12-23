@@ -545,7 +545,7 @@ the full path, the hook would not find `~/bin/player`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SPEAK_VOICE` | `colleague` | voice from `voices/` or the private folder, matter-of-fact conversational tone; `coworker` sounds the same with a female voice |
+| `SPEAK_VOICE` | `colleague` | voice from `voices/` or the private folder, matter-of-fact conversational tone; `coworker` sounds the same with a female voice, `coworker-young` younger and warmer |
 | `SPEAK_VOICES` | empty | voice per project, pairs `project=voice` or `project=voice,voice` to choose per answer, see below |
 | `SPEAK_ANNOUNCE` | empty | `0`: no "From <Project>." when the speaking session changes |
 | `SPEAK_TEMPO` | `1.0` | speaking tempo, 0.5 to 2.0; only with 1.0 the service streams; in the Mac app selectable in the menu "Tempo" |
@@ -561,8 +561,8 @@ the full path, the hook would not find `~/bin/player`.
 
 **Voice per project:** `SPEAK_VOICES='voicemill=lecturer notes=narrator'` lets every named
 project speak with its voice, all others with `SPEAK_VOICE`. Project is the directory name that
-the announcement also names (last part of `CLAUDE_PROJECT_DIR`), in upper or lower case. Six
-voices come with the repo, `colleague`, `coworker`, `devotional`, `lecturer`, `narrator` and `marketing`; your own go
+the announcement also names (last part of `CLAUDE_PROJECT_DIR`), in upper or lower case. Seven
+voices come with the repo, `colleague`, `coworker`, `coworker-young`, `devotional`, `lecturer`, `narrator` and `marketing`; your own go
 into `voices/`. A voice that does not belong in the repo lies in the private folder
 (`~/.config/voicemill/voices/` or `$VOICEMILL_VOICES`, README, "Your own voice"); its name then
 stands only there and in this line. A folder from `$VOICEMILL_VOICES` must also be in the
@@ -863,7 +863,7 @@ block. The recording for "Replay", delivered sound and audio files stay unchange
 `python3` on the device and on Windows it has no effect. The Mac app has a slider for it in the
 menu.
 
-For "Replay" the player under the lock records the sound (`~/.cache/voicemill/last.pcm`, about
+For "Replay" the player under the lock records the sound (`~/.cache/voicemill/last.pcm`, mode 600, about
 50 KB per second), as does the service what it plays itself. An aborted answer lies there only
 up to the point of the abort; an aborted "Replay" does not shorten it. Without `python3` on the
 device there is neither lock nor recording. Unlike a stop word, the shortcut does not first have
@@ -1096,7 +1096,8 @@ by the next write. Measured in Stimmwerk on 2026-12-05 there were 877 entries in
 3.5 MB on disk, because every file takes at least one block; with the whole answer (median
 about 1.6 KB) it becomes a bit more. The texts are answers of Claude from your projects, the
 whole answer as it also stands in the transcript. They do not leave the computer, but a backup such as Time Machine
-takes them along as long as `~/.cache` is included in it.
+takes them along as long as `~/.cache` is included in it. What else lies on the disk and who can
+read it is in [SECURITY.md](../../SECURITY.md).
 
 ## On the phone: file instead of sound (`/speak file`)
 

@@ -807,7 +807,7 @@ LOCK_PY = (
     "try:\n"
     "    if not stat.S_ISREG(os.fstat(0).st_mode):\n"
     "        try:\n"
-    "            out = open(new, 'wb')\n"
+    "            out = open(new, 'wb', opener=lambda p, f: os.open(p, f, 0o600))\n"
     "        except OSError:\n"
     "            pass\n"
     "    child = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE)\n"
@@ -2419,6 +2419,10 @@ def _file_store(pcm: bytes) -> Path:
     in the process, as in the service."""
     dir = file_dir()
     dir.mkdir(parents=True, exist_ok=True)
+    try:
+        dir.chmod(0o700)  # the files contain Claude's answers
+    except OSError as e:
+        log.warning("Permissions of %s not set: %s", dir, e)
     limit = time.time() - FILE_AGE
     for old in dir.glob("speak-*"):
         try:
@@ -6576,9 +6580,10 @@ def main() -> int:
             spoken_record(session, text, SPOKEN_STOP)
             marker = text
         if text and secret_suspected(text):
-            # Neither spoken nor into the history; the fallback sentence says that it is done
+            # Neither spoken nor into the history, not as the whole answer either (solo writes the
+            # fallback sentence into it); that one says that it is done
             log_line(f"{SUSPECT_MARKER} ({_ident(session)})")
-            text, marker = FALLBACK, ""
+            text, marker, for_history = FALLBACK, "", ""
         project_name = project(payload)
         if (project_name and not os.environ.get("SPEAK_REMOTE")
                 and project_muted_until(project_name) is not None):

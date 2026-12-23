@@ -30,7 +30,8 @@ voicemill combines a natural voice that runs entirely on the Mac with a read-alo
 - **Voice mode for Claude Code:** With `/speak` Claude adds a spoken version to every answer, and two hooks pass it to the speech service. A stop word, a mute switch for all sessions, with a deadline if you like (`/speak mute 30m`), single projects muted for a while (`/speak mute project 30m`) or only chosen projects heard (`/speak solo 2h`), playback on the device you used last, computing on another device over ssh (Mac or Linux with an NVIDIA card, played back on Windows too; with a Vulkan card Windows also computes itself), and a file mode for phones come with it. Setup: [integrations/claude-code/](integrations/claude-code/README.md).
 - **Natural voice, locally:** Qwen3-TTS via MLX on the Mac's GPU (on Linux via CUDA, on Windows via llama.cpp with Vulkan).
 - **Read-aloud text for PDFs:** leaves out the table of contents, footnotes, page numbers, bibliography and web addresses, writes out abbreviations, dates and ordinals (`e.g.`, `cf. pp. 8-15`, `§ 2`, `2018-05-25`) and reads tables as sentences.
-- **Six voices in the repo:** `narrator` (audiobook narrator, default for audiobooks), `lecturer` (engaged lecturer), `devotional` (calm, reflective speaker for devotions and sermons), `marketing` (friendly conversational tone for short explainer and product videos, recommended with `-t 1.1`), `colleague` (matter-of-fact, even conversational tone, default of conversation mode) and `coworker` (the same with a female voice, selectable in conversation mode). All six are synthetic and belong to no real person. Your own voices come from a recording of 10 to 20 seconds.
+- **Seven voices in the repo:** `narrator` (audiobook narrator, default for audiobooks), `lecturer` (engaged lecturer), `devotional` (calm, reflective speaker for devotions and sermons), `marketing` (friendly conversational tone for short explainer and product videos, recommended with `-t 1.1`), `colleague` (matter-of-fact, even conversational tone, default of conversation mode), `coworker` (the same with a female voice, selectable in conversation mode) and `coworker-young` (a younger female voice with a warmer tone, selectable in conversation mode). All seven are synthetic and belong to no real person. Your own voices come from a recording of 10 to 20 seconds.
+- **Narrate in the browser:** `webpage.sh` opens a page only for this computer: paste a text, choose voice and tempo, listen, save as MP3. See [Narrate in the browser](#narrate-in-the-browser).
 - **Quieter breaths:** The synthetic voice breathes in audibly. A detection model trained on breathing finds the breaths and lowers them by 18 dB without cutting anything out.
 - **Check beforehand:** `tools/check.py` shows spots that usually need rework and estimates length and compute time.
 - **Resume after an abort:** Finished chunks are kept. The same call continues at the first missing chunk after an abort.
@@ -59,7 +60,7 @@ voicemill combines a natural voice that runs entirely on the Mac with a read-alo
 - **A Mac with Apple Silicon** (M1 or newer) **or Linux x86_64 with an NVIDIA card** (driver 580 or newer, RTX 20xx or newer, about 7 GB of free graphics memory, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or newer, not RHEL 9 and not Alpine; Stimmwerk was tested on Ubuntu 24.04)
 - **Or Windows 11 x64** with a graphics card that supports Vulkan and 2.5 GB of free graphics memory, 8 GB of free main memory (measured 5.8 GB on Stimmwerk), [Git for Windows](https://git-scm.com/download/win) (Git Bash), Python 3.12 (`winget install Python.Python.3.12`) or uv (`winget install astral-sh.uv`), ffmpeg with ffplay (`winget install Gyan.FFmpeg`) and the Visual C++ runtime (`winget install Microsoft.VCRedist.2015+.x64`). There `setup.sh` also fetches llama.cpp (34 MB) and the model files (about 3 GB) and at the end measures how fast the card speaks.
 - **Space:** about 0.5 GB for the programs (on Linux 3.4 GB, both measured on Stimmwerk) and 3 GB for the speech models
-- **Internet only while models are missing,** for their download on the first run; after that everything runs offline
+- **Internet for the download of the models** on the first run; after that everything also works without a network. With a network, voicemill asks for a newer state on macOS and Linux every time it loads the speech model, see [SECURITY.md](SECURITY.md#what-goes-to-the-network)
 - [Homebrew](https://brew.sh) with `ffmpeg` (`brew install ffmpeg`), for Word and Markdown files also `pandoc`; on Linux `sudo apt install ffmpeg libportaudio2 pandoc` (Fedora: `sudo dnf install ffmpeg-free portaudio pandoc`)
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`, recommended, fetches Python itself) or Python 3.10 to 3.12 (`brew install python@3.12`)
 - Optional: [Claude Code](https://claude.com/claude-code) for the guided setup
@@ -150,6 +151,36 @@ Private folder: $VOICEMILL_VOICES, else ~/.config/voicemill/voices (NAME.wav and
 With the same name, voices/ applies.
 ```
 
+### Narrate in the browser
+
+For short and medium texts up to 20,000 characters there is a web page that can be reached only on this computer:
+
+```bash
+./webpage.sh                   # start and open the browser, Ctrl+C ends it
+./webpage.sh --setup           # macOS: start at login, after that a bookmark is enough
+./webpage.sh --remove          # switch the start at login off again
+./webpage.sh --port 8097       # another port than 8096
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/webpage-dark.png">
+  <img src="images/webpage-light.png" alt="The web page: on the left a pasted text with the choice of voice and the button “Narrate”, on the right the player with the tempo slider and “Save MP3”, below it the recent narrations" width="900">
+</picture>
+
+On the left is the text (paste it or drag a `.txt` file in; PDF and Word work only with `narrate.sh`), below it the voice, your own ones too. On the right you listen to the result, change the tempo from 0.5 to 2.0 and save it as MP3; below that are the recent narrations. When the narration is done, a short signal sounds, even if the tab is in the background; a checkbox switches it off. For another tempo only ffmpeg converts, in one to two seconds even with 20 minutes of audio (measured on Stimmwerk). The default is 1.0, not 1.2 as with `narrate.sh`.
+
+**Changing one passage:** After narrating, the text stays where it is. If you change a word and narrate again, only the chunk concerned is computed anew, usually one paragraph (chunks have up to 450 characters). The rest comes from the loaded narration, as long as the voice is the same. An unchanged text is computed completely anew and is then called “Take 2”. If a passage fails, the page shows it, and “Try again” continues with the finished chunks.
+
+**Paragraphs:** as with `narrate.sh`, see “Input” above. If a text without blank lines has line breaks in the middle of sentences, for example from a mail, the page points it out and joins the lines on a click. It does not write out abbreviations and dates.
+
+**Storage:** Every narration lies with text and audio in `~/.cache/voicemill/narrations/` and is deleted after 30 days. Only your own user account can read the files. On macOS the page excludes the folder from Time Machine. You can delete on the page at any time.
+
+**Start at login:** `--setup` creates a LaunchAgent (`~/Library/LaunchAgents/io.github.fidpa.voicemill.webpage.plist`). macOS lists it in the System Settings under “Login Items”; if it is switched off there, the page does not start. The server loads no speech model, a process of its own does that per job. After an update and after moving the folder call the same command again, before deleting the folder call `--remove`. The log is in `~/Library/Logs/voicemill/webpage.log` and names neither text nor voice.
+
+**Protection:** The server accepts only connections from 127.0.0.1 and refuses requests that another web page triggers in the browser. There is no login: other programs on the same computer can talk to it, also under another user account. If you share the computer, better start the page only when you need it. From another device it works through a tunnel with the same port: `ssh -L 8096:127.0.0.1:8096 mac`, then open `http://127.0.0.1:8096/` there. What else lies on the disk and goes to the network is in [SECURITY.md](SECURITY.md).
+
+**Limits:** The browser must send `Sec-Fetch-Site`; Safari from 16.4, Chrome from 76 and Firefox from 90 do. What was checked in which browser is under [How it was tested](#how-it-was-tested). Only one narration computes at a time. If the [speech service](#speak-right-away-instead-of-narrating) speaks meanwhile, both share the GPU, and its answers begin a few seconds later. On Linux the page is checked only with the tests, not with a real model; on Windows it does not exist.
+
 ### Speak right away instead of narrating
 
 For short texts that should be audible at once, such as the answers of an AI assistant, there is `speak.sh`. It writes no MP3 but speaks straight out of the speaker:
@@ -220,7 +251,7 @@ Every voice consists of two files in `voices/`: a recording `<name>.wav` of 10 t
 - **Do not edit the recording.** In Stimmwerk, replacing the breaths in the recording by silence gave audibly worse sentence endings. `breath.py` lowers the breaths later anyway.
 - **Exception: a recording with background noise**, such as the sound of a video. The cloned voice takes over the noise, and the run-on at the sentence end (see [What happens when narrating](#what-happens-when-narrating)) then finds no pause below −45 dB. Measured on Stimmwerk on 2026-12-20 with a 17-second excerpt from a lecture video and a sample text of 12 chunks: in the original recording the run-on applied in no chunk, denoised in 6, denoised with a noise gate in 10 (`ffmpeg -af "afftdn=nr=24:nf=-50:tn=1,agate=threshold=0.01:ratio=9:attack=5:release=120:range=0.003"`). The gate also dampens the breaths of the recording; the listener accepted the voice anyway. The summary of `narrate.sh` names the chunks without run-on; if there are many, it is usually the noise.
 
-The six voices that come with voicemill were made with the model `mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit` from a description, the first four on 2026-11-28, `colleague` and `coworker` on 2026-11-30; the text in `voices/<name>.txt` was spoken. Each description also contained "clear pronunciation in a neutral American accent"; the quotes below leave that phrase out. At least two valid candidates per voice were made, and the better one was chosen by ear.
+The seven voices that come with voicemill were made with the model `mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit` from a description, the first four on 2026-11-28, `colleague` and `coworker` on 2026-11-30, `coworker-young` on 2026-12-23; the text in `voices/<name>.txt` was spoken. Each description also contained "clear pronunciation in a neutral American accent"; the quotes below leave that phrase out. At least two valid candidates per voice were made, and the better one was chosen by ear.
 
 - `narrator`: "An American audiobook narrator, male, middle-aged, sonorous warm voice. Expressive and narrative like a non-fiction podcast: strong intonation, questions sound like questions, important points are stressed."
 - `lecturer`: "An American male speaker, middle-aged, warm voice. Lively, engaged delivery like an enthusiastic lecturer: stresses key words, varies pitch and pace clearly, makes small suspense pauses before important points."
@@ -228,18 +259,22 @@ The six voices that come with voicemill were made with the model `mlx-community/
 - `marketing`: "An American male speaker, middle-aged, warm, natural voice. Calm conversational tone, close to the listener, like someone showing a colleague a tool at their desk: friendly, confident and low-key." Meant for short explainer and product videos, recommended tempo `-t 1.1`, a value taken over from Stimmwerk and not yet compared by listening.
 - `colleague`: "An American male speaker, middle-aged, calm, deep and dry voice. Matter-of-fact, focused tone like an experienced developer who briefly tells a colleague where things stand: even, relaxed, little pitch variation, no suspense pauses, questions sound like questions." It is the default voice of conversation mode, with tempo 1.0 as in Stimmwerk (the only tempo at which the service streams). Its text sounds like an answer in Claude Code, with technical words such as hook, release and commit and a question at the end, because the cloned voice takes over the intonation of the recording. Three runs were made; one dropped a word in the reference and was discarded, of the other two the operator chose one by ear. Over the text in `voices/colleague.txt` its pitch range was 12.4 semitones (distance between the 5th and 95th percentile of the fundamental frequency, measured on 2026-11-30 with `librosa.pyin`, `fmax=500`).
 - `coworker`: "An American woman in her late thirties, calm, natural female voice in a low to medium pitch. Matter-of-fact, focused conversational tone, like an experienced software developer briefly telling a colleague the status: even, relaxed, little pitch variation, no dramatic pauses, questions sound like questions." The counterpart of `colleague` with a female voice, selectable in conversation mode with `SPEAK_VOICE=coworker` or in the menu of the app; it speaks the same text as `colleague`. Of three runs with this description all three gave a female voice and came back word for word; the operator chose the third by ear. Fundamental frequency 186 Hz, `colleague` 94 Hz; pitch range over the text 9.2 semitones, measured as above. The recording is raised by 3.0 dB, otherwise unedited, so that it is as loud as `colleague.wav` (−20.8 LUFS).
+- `coworker-young`: "An American woman in her mid-twenties, warm, natural female voice in a low to medium pitch. Relaxed, friendly conversational tone, like a trusted colleague at the next desk telling you how things stand: awake and curious, calm and unhurried, lively melodic intonation, a gentle smile in the voice, questions sound like questions. Her voice is soft and round, full and mellow, not breathy." A younger female voice with a warmer tone than `coworker`, selectable in conversation mode with `SPEAK_VOICE=coworker-young` or in the menu of the app. Its text reports good news and ends with a question, so that the cloned voice takes over that intonation. Of four runs with this description all four gave a female voice and came back complete; the operator chose the second by ear. Fundamental frequency 230 Hz, pitch range over the text 16.2 semitones, measured as above; how the cloned answers compare with `coworker` has not been measured. The recording is raised by 0.7 dB, otherwise unedited, so that it is as loud as `colleague.wav`.
 
 The same description gives a slightly different voice on every run; only the stored file is exact. In Stimmwerk the model did not reliably keep to the gender in the description, so listen to every candidate before you store it.
 
 ## Structure
 
 ```
-narrate.sh                  text or PDF -> MP3; the only thing you call for narrating
+narrate.sh                  text or PDF -> MP3; the way in the terminal, for any length
+webpage.sh                  text -> MP3 in the browser, up to 20,000 characters: listen, choose the tempo, save
 speak.sh                    speak a short text right away, via the speech service
 setup.sh                    creates the Python environment .venv
 requirements.txt            tested package versions
 voices/<name>.wav, .txt     voices: recording and spoken text
 tools/qwen.py               narration in chunks, with a check and a second attempt per chunk
+tools/webpage.py            server of the web page: jobs, storage, protection, LaunchAgent
+tools/webpage.html          the page itself, one file without foreign sources
 tools/speech_service.py     service with a loaded model: sentence by sentence into the speaker
 tools/stock.py              stock of fixed announcements of the service: check, store, play without computing
 tools/models.py             check and load the speech models beforehand, with progress
@@ -251,7 +286,9 @@ tools/pdf_to_text.py        running text from a PDF (PyMuPDF, for scans Tesserac
 tools/check.py              find problem spots, estimate length and compute time
 integrations/claude-code/   conversation mode for Claude Code: hook script, /speak, guide
 app/                        Mac app for the menu bar: build, signature, shell in Swift, app icon
-tests/                      test PDF and expected read-aloud text; speech service, stock, hook script, evaluation of the wait, models.py and breath detection without a model
+images/                     screenshots for this README
+SECURITY.md                 report a vulnerability, security model and its limits
+tests/                      test PDF and expected read-aloud text; speech service, stock, hook script, evaluation of the wait, models.py, web page and breath detection without a model
 PORTING.md                  upstream version, glossary and differences to Stimmwerk
 ```
 
@@ -261,12 +298,14 @@ The code comes from Stimmwerk, which was tested with four longer German non-fict
 
 - The automatic tests of Stimmwerk run here too, ported one by one. The read-aloud text of a self-made English test PDF must match `tests/expected/` character by character. The timings are checked on a real run of `qwen.py`: if all chunks already lie finished in the chunk folder, `qwen.py` loads no model, and the test compares every timing including the pauses.
 - The Mac app of Stimmwerk was tested on 2026-11-29 in two virtual machines (Parallels) with macOS 15.8 and 26.7, the second without Homebrew and at first without Command Line Tools: download of the models through the app, setup in the window, a real Claude Code session that spoke through the app, the notarized DMG with the quarantine attribute of a download. The virtual graphics are much slower than a real Mac (about 0.5 seconds of audio per second of compute time instead of 2.6); on an M1 with macOS 15 the app is untested. The app of voicemill is the same shell with English texts; the release chain builds and signs it, but it has not been tested in a virtual machine yet.
-- Each of the six voices was produced, cloned with an English sample text (64 words, for `colleague` and `coworker` 72) and listened to. Transcribing the references and samples back with a speech recognizer (Whisper large-v3) gave the text back completely.
+- Each of the seven voices was produced, cloned with an English sample text (64 words, for `colleague`, `coworker` and `coworker-young` 72) and listened to. Transcribing the references and samples back with a speech recognizer (Whisper large-v3) gave the text back completely.
 - Not tried yet: a long English text from start to end, the M1, conversation mode with the English voices over a longer session, real scans.
 
 A speech recognizer often writes back the right spelling, even when a word only sounds roughly right. Only someone listening finds a wrongly stressed word.
 
 The breath detection computes with numpy and scipy. Against a rebuild of the same network with PyTorch and librosa, Stimmwerk found on 2026-11-30 the same breaths in 25 files, the boundaries at most 10 ms apart: its six German voices, eleven answers of the service, a file of 145 seconds, a stereo MP3 at 44.1 kHz and edge cases such as silence and inputs under 30 ms. In a blind listening comparison of ten answers the attenuated version never sounded worse than the one with breath. The code is the same in voicemill; on 2026-11-30 the old detection with PyTorch and the new one found the same breaths in four English files (`narrator.wav`, `colleague.wav` and two samples of `coworker`, 2 to 5 breaths each), with the same boundaries. The tests check features and network against values from that rebuild (`tests/breath_reference.py`).
+
+For the web page the tests check the protection against foreign pages, the way from the text to the MP3, reused chunks, abort, errors and deleting, with the real `qwen.py` and a replaced model. On 2026-12-23 the English page ran with the real model in Chromium on a Mac mini M4 Pro: three voices, one changed word (two of three chunks reused), a change of tempo during playback, the saved file, cancel and delete; in WebKit, the basis of Safari, loading, seeking and the change of tempo. Safari itself and Firefox are not checked. 855 characters gave about 55 seconds of audio in 25 to 28 seconds of compute time with `narrator`. Stimmwerk also checked the signal, a failing server and the start at login with the same code.
 
 For the speech service the tests check everything except speech itself: how the text falls into chunks, how the service replies over the socket and rejects wrong requests, that a stop hits only its own source, and that the hook script for Claude Code never ends with an error code that would block an input. They run without a model and, except for one that needs mlx-audio, also in the CI. On Linux (Ubuntu, RTX 2000 Ada) Stimmwerk checked setup, service, `--deliver` to a Mac, `--file`, 300 sentences in a row and an audiobook of 41 minutes, there with German text; its own playback there was not checked, because the server has no audio system. voicemill has not run on Linux yet.
 
@@ -293,7 +332,7 @@ On Windows 11 Stimmwerk ran everything on 2026-12-01 on a virtual machine with a
 
 ## Contributing
 
-Please report bugs and suggestions as an issue. Especially helpful are reports from Macs with M2 or M3 (chip, compute speed from the output of `narrate.sh`) and spots that the read-aloud text prepares wrongly, each with a short excerpt of the text. Changes that do not depend on the language belong in Stimmwerk first; voicemill takes them over with the next sync (see [PORTING.md](PORTING.md)).
+Please report bugs and suggestions as an issue, but vulnerabilities not in public, instead as described in [SECURITY.md](SECURITY.md). Especially helpful are reports from Macs with M2 or M3 (chip, compute speed from the output of `narrate.sh`) and spots that the read-aloud text prepares wrongly, each with a short excerpt of the text. Changes that do not depend on the language belong in Stimmwerk first; voicemill takes them over with the next sync (see [PORTING.md](PORTING.md)).
 
 If you change a rule of the read-aloud text, run `.venv/bin/python -m unittest discover -s tests` afterwards. If the new read-aloud text is intended, the same command with `UPDATE_EXPECTED=1` in front rewrites the expectation. The difference in `tests/expected/` then belongs in the pull request.
 
@@ -316,7 +355,7 @@ This section is addressed to Claude. You do not know the history of this folder;
 ### Where you work
 
 - **Paths always from the folder of this repo** (below `<folder>`), not from the working directory. `<folder>/narrate.sh` finds the environment, voices and tools by itself.
-- **Change nothing outside the folder** except the text and MP3 files of the user. Read-aloud texts and MP3s are created next to the input file. If an MP3 of the same name already exists there, ask first; `narrate.sh` overwrites it without asking. During a run the folder `<name>.chunks/` lies next to the MP3. Do not delete it while the MP3 is missing: it holds the progress.
+- **Change nothing outside the folder** except the text and MP3 files of the user. Read-aloud texts and MP3s are created next to the input file. If an MP3 of the same name already exists there, ask first; `narrate.sh` overwrites it without asking. During a run the folder `<name>.chunks/` lies next to the MP3. Do not delete it while the MP3 is missing: it holds the progress. `webpage.sh --setup` writes to `~/Library/LaunchAgents`; call it only if the user wants the page permanently. `webpage.sh` without an option runs until someone ends it; the user starts that in their terminal, not you. Suggest the page when they want to try short texts themselves or choose the tempo by ear.
 - **Do not change the files in `voices/` and `tools/`,** unless the user explicitly wants a change to voicemill.
 - **Without command execution** (chat in the browser) it does not work, because narration runs on the user's Mac. Then give the commands for copying.
 - **If Stimmwerk is set up on the same device** with its conversation-mode hooks, tell the user before setting up the hooks of voicemill (see [Known limitations](#known-limitations)).
@@ -372,6 +411,12 @@ If the user wants to hear answers spoken instead of producing an audiobook, the 
 | `… does not come from llama.cpp b10621` (Windows) | The DLLs in `.venv/llama/` do not match; `setup.sh` again |
 | `Compute path failed` or `Decoder process …` in the log (Windows) | The service has ended; the next job starts it again. If it repeats, look at the log under `~/.local/state/voicemill/speech_service.log` |
 | Crash while loading on an NVIDIA card (Windows) | unchecked; update the graphics driver, otherwise remote mode |
+| `Port 8096 is taken` (`webpage.sh`) | Another program uses the port. `./webpage.sh --port 8097`, also with `--setup`. If the page itself runs there in a terminal, the message says so; then Ctrl+C there |
+| `The web page is still running from before the last update` | `./webpage.sh --setup`, or in the terminal where it runs Ctrl+C and start it again |
+| `The narrations already belong to a running web page` | It runs at another port. Use that one or end it |
+| `launchctl bootstrap failed` | Log out and in again once, then `./webpage.sh --setup`. Over ssh without a user logged in at the Mac it does not work |
+| `The web page does not answer` after `--setup` | Usually the service is switched off under “Login Items”; otherwise the reason is in `~/Library/Logs/voicemill/webpage.log` |
+| “The server does not answer” on the web page | start `./webpage.sh` or call `./webpage.sh --setup` again |
 | Notes from `transformers` about the model type | harmless |
 
 ### What was already tried

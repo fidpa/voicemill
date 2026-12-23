@@ -5,6 +5,48 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-23: Web page for narrating, a younger voice, no credentials in the history during solo
+
+Ported from Stimmwerk v0.51.0 to v0.52.0.
+
+### Added
+
+- **Web page for narrating.** `./webpage.sh` opens a page that can be reached only on this
+  computer: paste a text of up to 20,000 characters, choose a voice (a private one too), listen,
+  change the tempo afterwards, save as MP3. Before, that worked only in the terminal. If you then
+  change a word, only the chunk concerned is computed anew; if a passage fails, the page names it
+  and continues with the finished chunks. A signal reports the end, a checkbox switches it off.
+  Every narration stays in `~/.cache/voicemill/narrations/` for 30 days, on macOS excluded from
+  Time Machine. With `--setup` the page starts at login on macOS (LaunchAgent, port 8096),
+  `--remove` takes that back. The server binds only to 127.0.0.1 and refuses requests of foreign
+  web pages. While it computes, answers of the speech service begin later. On Windows the page does
+  not exist, on Linux it is checked only with the tests.
+- **SECURITY.md** with the way to report a vulnerability in private and the security model: what
+  accepts connections, what lies on the disk with which permissions, what goes to the network and
+  what voicemill does not protect against.
+- **Voice `coworker-young`.** A younger female voice with a warmer tone than `coworker`. Selectable
+  in conversation mode with `SPEAK_VOICE=coworker-young`, per project through `SPEAK_VOICES` or in
+  the menu of the Mac app; the default stays `colleague`. Description and measurements are in the
+  README under "Your own voice".
+
+### Fixed
+
+- **Credentials in the history during solo.** If a speech marker looked like a key or a password
+  and the project was silent because of solo, the whole answer still stood in the history. Now only
+  the replacement sentence stands there. `claude_speak.py history --delete` removes older entries,
+  otherwise they disappear after 7 days.
+- **Spoken audio was readable for other accounts.** The audio spoken last
+  (`~/.cache/voicemill/last.pcm`) now has the permissions 600, the folder of the audio files from
+  `--file` and `/speak file` 700. Both apply from the next answer or file on, in the speech service
+  after its restart (`./speak.sh --quit`).
+
+### Security
+
+- **transformers 5.25.1 and huggingface-hub 2.4.0** instead of 5.20.2 and 2.3.0, because of
+  CVE-2026-145808 in the command `transformers serve`. voicemill never starts that command, so the
+  gap could not be reached through voicemill. An existing clone gets the new versions with
+  `./setup.sh`. Narration was checked with them on macOS; Linux and Windows were not.
+
 ## [0.15.0] - 2026-12-22: Solo for chosen projects, a short sentence before longer work, several voices per project
 
 Ported from Stimmwerk v0.50.0 to v0.51.0.
@@ -857,6 +899,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.16.0]: https://github.com/fidpa/voicemill/releases/tag/v0.16.0
 [0.15.0]: https://github.com/fidpa/voicemill/releases/tag/v0.15.0
 [0.14.0]: https://github.com/fidpa/voicemill/releases/tag/v0.14.0
 [0.13.0]: https://github.com/fidpa/voicemill/releases/tag/v0.13.0

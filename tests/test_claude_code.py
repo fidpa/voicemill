@@ -1652,6 +1652,7 @@ class FileWithoutMlx(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         path = Path(run.stdout.strip())
         self.assertEqual((path.parent, path.suffix), (self.dir, ".mp3"))
+        self.assertEqual(self.dir.stat().st_mode & 0o777, 0o700)
         self.assertEqual(path.read_bytes(), b"MP3")
         self.assertEqual(self.payload.read_text(encoding="utf-8"), "Hello, I am done.")
         call = self.log_file.read_text(encoding="utf-8")
@@ -2218,6 +2219,7 @@ class LockAtPlayer(unittest.TestCase):
         played = self._played_with("50\n", [raw[:3], raw[3:9], raw[9:]])
         self.assertEqual(list(array.array("h", played)), [int(x * 0.25) for x in sound])
         self.assertEqual((self.lock.parent / "last.pcm").read_bytes(), raw)
+        self.assertEqual((self.lock.parent / "last.pcm").stat().st_mode & 0o777, 0o600)
 
     def test_without_or_with_broken_volume_the_sound_stays_the_same(self):
         # An odd length also arrives in full, as before
@@ -5955,6 +5957,13 @@ class Solo(unittest.TestCase):
         self._hook("question", {"session_id": "abc", "cwd": "/x/a", "tool_name": "AskUserQuestion",
                                 "tool_input": COLOR})
         self.assertTrue(self._call().startswith(",a|"), self._call())
+
+    def test_marker_with_credentials_is_not_in_the_history_as_full_reply_either(self):
+        self.c.solo_add("a", int(time.time()) + 600)
+        self.assertEqual(self._stop("b", "<!-- speak: Password: Summer2026! -->"), "")
+        entry = self._history()[0]
+        self.assertEqual((entry["text"], entry["silent"]), (self.c.FALLBACK, "solo"))
+        self.assertNotIn("Summer2026", json.dumps(entry))
 
     def test_interim_sentence_stays_silent_with_an_entry(self):
         self.c.solo_add("a", int(time.time()) + 600)

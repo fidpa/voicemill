@@ -340,6 +340,8 @@ class LastOutput(unittest.TestCase):
                 speech_service.last_write(b"\x01\x00")
                 speech_service.last_write(b"\x02\x00\x03\x00")
             self.assertEqual(target.read_bytes(), b"\x02\x00\x03\x00")
+            if os.name == "posix":
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
             self.assertEqual([p.name for p in target.parent.iterdir()], ["last.pcm"])
 
     def test_without_write_access_only_a_warning(self):
@@ -2844,9 +2846,12 @@ class File(unittest.TestCase):
         old = self.dir / "speak-old.mp3"
         old.write_bytes(b"x")
         os.utime(old, (0, 0))
+        self.dir.chmod(0o755)
         with unittest.mock.patch.object(self.s.subprocess, "run", side_effect=OSError("missing")):
             self.s.file_write({"cmd": "speak", "text": "Hello."})
         self.assertFalse(old.exists())
+        if os.name == "posix":
+            self.assertEqual(self.dir.stat().st_mode & 0o777, 0o700)
 
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
