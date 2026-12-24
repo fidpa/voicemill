@@ -58,7 +58,8 @@ The command shows what it would enter in `~/.claude/settings.json` and where it 
 `speak.md` (on Windows copy, see "On Windows"), and names a check value. It changes nothing. It
 writes only with
 `--apply <check value>` and the same options, and only if file and link are still as they were
-when shown; Claude Code writes the file itself in between. Before writing it puts a backup
+when shown; Claude Code writes the file itself in between. The command checks that once more right
+before writing, also without a check value, and stops on a mismatch. Before writing it puts a backup
 `settings.json.voicemill-<date>-<time>` next to it (permissions 600, the last five stay). If
 `settings.json` is a symlink, say from a repo with dotfiles, it writes its target, and the link
 stays. Running sessions usually take over changed hooks at once
@@ -217,7 +218,8 @@ is in the transcript; if it is still not there then, they speak without the mark
 `notification` speaks the marker alone afterwards.
 An approval from a subagent is never there but in the subagent's own transcript
 (`<session>/subagents/agent-*.jsonl`); `approval` also searches the five latest of them and
-stops waiting as soon as the call is there. On 2026-12-07 156 of 163 spoken approvals came from
+stops waiting as soon as the call is there. If only an earlier identical one stands there, it still
+waits for its own for at most half a second. On 2026-12-07 156 of 163 spoken approvals came from
 subagents (measured on Stimmwerk), and until then each waited the full three seconds.
 PermissionRequest comes only when a dialog
 really appears: in the mode `auto` six commands that ran without a dialog stayed without a call.
@@ -241,13 +243,14 @@ the description Claude passes along with the call, up to 150 characters. The com
 an address it never speaks.
 
 **Credentials.** If the text of an announcement or a speech marker looks like credentials (keys
-such as `sk-…` or `ghp_…`, `Bearer` with a value, a private key, `password:` with a value that
-contains a digit, long hex or Base64 strings), the hook speaks the fixed sentence instead:
+such as `sk-…` or `ghp_…`, `Bearer` with a value, a private key, a name such as `password:` or
+`DB_PASSWORD=` with a value of eight or more characters that contains a digit, long hex or Base64
+strings), the hook speaks the fixed sentence instead:
 "Claude has a question for you.", for an approval the sentence without the description, for an
 answer "Done, the answer is in the text." Such a marker does not go into the history, a line in
 `playback.log` notes it; after `/speak full` the sentence thus replaces the whole long version.
-`replay --full` checks per paragraph and leaves out only the paragraph that looks suspicious
-("A paragraph is left out."). The patterns are a list of known forms; what resembles none of them the
+`replay --full` checks per paragraph, heading, list and table, including what stands in backticks,
+and leaves out only what looks suspicious ("A paragraph is left out."). The patterns are a list of known forms; what resembles none of them the
 hook speaks.
 
 All three speak only when the session is in conversation mode. They read that from the file of
@@ -279,6 +282,13 @@ ln -s <REPO>/integrations/claude-code/speak.md ~/.claude/commands/speak.md
 ln -s <REPO>/integrations/claude-code/speak.md <PROJECT>/.claude/commands/speak.md
 ```
 
+Optionally `/voicemill-debug` as well, the troubleshooting for when the voice stays silent;
+`register` does not create this link:
+
+```bash
+ln -s <REPO>/integrations/claude-code/voicemill-debug.md ~/.claude/commands/voicemill-debug.md
+```
+
 A link instead of a copy: a `git pull` in this repo then brings hook script and command to the
 same state. A running service keeps the old state until `./speak.sh --quit` ends it; the hook
 takes over the next start.
@@ -296,6 +306,7 @@ takes over the next start.
 | Hear only one project for a while, new ones stay silent too | `/speak solo 2h` in a session of this project, `/speak solo` in another one adds its project; back with `/speak solo off`. In the Mac app ⌥ in the menu "Projects". From all other projects everything stays silent, including questions, see below |
 | Hear the last answer in full, say when you are not at the screen | `/speak full`: Claude speaks it once in detail, up to about 600 words, tables as sentences; the mode stays. In mode off, in file mode, on a muted device or project only the hook answers. Without a turn of Claude: `replay --full` (see history) or in the Mac app ⌥ in the menu "History" |
 | Ask further | just type: the running answer finishes speaking, the next one follows |
+| The voice stays silent and the reason is unclear | `/voicemill-debug` (linked as above under 3.): checks mute switch, microphone pause, output and service, restarts a hanging service and names the cause |
 | End the service | `./speak.sh --quit`; otherwise it ends 20 minutes after the last job (inputs without a spoken answer do not count; adjustable with `SPEECH_SERVICE_IDLE`) |
 
 The mode applies per session.
@@ -352,17 +363,37 @@ announcement that is sounding.
 **Answered questions fall silent:** Stop, `question`, `approval` and `abort` pass the start of
 the hook to the service with `--supersede`. It then ends the questions and approvals of the same
 session that came before and are still sounding or waiting, because the session has moved on: a
-stop, a new question or an abort comes only once the question is answered. The announcement
+stop, a new question or an abort comes only once the question is answered. An exception is the
+approval of a subagent in the background. It can still be open when the main thread finishes; the
+hook therefore marks it with `--subagent`, and only the approval of a subagent ends it. The announcement
 breaks off as with a stop word, then the new job follows. Ordinary answers of the same session
 play to the end, as does everything from other sessions; `notification` supersedes nothing,
 because it can carry the marker of a question that is still open. Measured in Stimmwerk from
 2026-12-08 to 2026-12-17: questions sounded for 29 seconds at the median, and 49 times the next
 job of a session came while its announcement was still sounding, with 6.9 seconds left at the
 median. Limits: like `--priority` only where the service plays itself, never over `--deliver`.
-An approval can end an older approval of the same session that is still open, such as with
-subagents that ask at the same time; the new announcement then also says that Claude is waiting
-for an approval. The marker before a question goes too if it had not finished sounding; it is in
-the history.
+If two subagents ask at the same time, the younger approval ends the announcement of the older
+one; the new announcement then also says that Claude is waiting for an approval. The marker before
+a question goes too if it had not finished sounding; it is in the history.
+
+**Answered questions fall silent at once:** `question` also passes the transcript of the session
+and the ID of the call to the service (`--until-result`). As long as the announcement waits or
+sounds, the service looks every 0.1 seconds whether the result of this call stands there, and then
+ends exactly this announcement, even in the middle of a word and with the marker before it. A
+waiting one is dropped. No further hook is needed for this. The result stands in the transcript
+0.03 to 0.12 seconds after the answer (measured in Stimmwerk on 2026-12-23 with Claude Code 2.1.356
+in the terminal and in T3 Code). If the service does not find it, the announcement plays to the end.
+
+- **Plans** count only with success: in the terminal the announcement falls silent when you accept
+  the plan, not when you reject it. T3 Code ends the call at once with an error, long before your
+  decision; there the announcement ends with the next answer.
+- **Approvals** fall silent with the end of the approved command, because Claude Code does not
+  report the granting itself. The approval names no ID; the hook looks for the call with the same
+  tool and the same input from the last 10 seconds, for a subagent in its transcript. If it finds
+  none or several, the announcement plays to the end, likewise if it puts a marker in front. Every
+  call belongs to at most one approval (directory `approvals` next to `mode`), so that an open one
+  does not fall silent with the end of an identical, earlier command.
+- **Limits** as with `--supersede`: only where the service plays itself, never over `--deliver`.
 
 **Mute switch for all sessions:** `/speak mute` in any session creates the file
 `~/.cache/voicemill/mute`, on this device, on every device from `SPEAK_DEVICES` and on the Mac
@@ -537,7 +568,9 @@ stays in the environment of the service without a user. Lines that do not count 
 open quotation mark, `export` in front) the hook reports on stderr and `check` as an error; the
 rest still counts. A tempo that is not a number from 0.5 to 2.0 (say `1,0` with a comma) the
 speech service rejects, and every answer would stay silent; `check` reports it in the area
-`Tempo`.
+`Tempo`. It likewise reports a `SPEAK_VOICE` that does not exist, a `SPEAK_LOUDER` outside 0 to 15
+and a `SPEAK_IDLE` that is not a number; until then the default applies there. `set` does not accept
+a `SPEAK_VOICE`, `SPEAK_TEMPO`, `SPEAK_LOUDER` or `SPEAK_IDLE` like that.
 
 No shell reads the file: `~` and `$HOME` stay as they are written. For `SPEAK_REMOTE_REPO`
 that is right, `~/` there means the home on the Mac. Give your own player in `SPEAK_PLAYER` with
@@ -554,7 +587,7 @@ the full path, the hook would not find `~/bin/player`.
 | `SPEAK_INTERIM` | empty | `0`: no interim sentence before longer work, also without the rule for it at the start of a session, see "Interim sentence" below |
 | `SPEAK_OFF` | empty | `1`: all hooks do nothing, for services without a user: no mode from the start, no sound, no stop word |
 | `SPEAK_REMOTE`, `SPEAK_REMOTE_REPO`, `SPEAK_PLAYER` | empty | remote mode, see below |
-| `SPEAK_DEVICES`, `SPEAK_IDLE` | empty, `1800` | device choice, see below |
+| `SPEAK_DEVICES`, `SPEAK_IDLE` | empty, `1800` | device choice, the idle time in seconds, see below |
 | `SPEECH_SERVICE_IDLE` | `1200` | seconds without a job after which the speech service ends, at least 60 |
 | `SPEAK_MUTE_DURATION` | empty | deadline for a `mute` without a duration, such as `2h`, also for the menu entry "Mute" and `key-mute` without a duration; applies only in this file, see "Mute with a deadline" above |
 | `SPEAK_MICROPHONE_IGNORE` | empty | bundle IDs or program names that do not count for the pause while the microphone is busy, separated by spaces; applies only in this file, see "Pause while the microphone is busy" below |
@@ -955,6 +988,38 @@ sentences off.
 - **Subagents speak no interim sentences:** their text does not trigger MessageDisplay.
 - **In the terminal** the marker must stand on one line, because the hook runs line by line there.
 
+## Vocal sounds: laughing, sighing, hm
+
+If a voice has recorded vocal sounds ([README](../../README.md), "Your own voice"), the service
+plays them at any spot of a speech marker or an interim sentence. The sound stands as one word in
+square brackets:
+
+```
+<!-- speak: The test is green. [laugh] It really was just a comma. -->
+```
+
+- **The name is the file name without the number.** Upper and lower case do not matter, `[Laugh]`
+  also finds `laugh_1.wav`. The voices that come along have no vocal sounds.
+- **If the sound is missing, the bracket is dropped** together with the extra space, and the
+  sentence sounds in one piece. That applies to every single word in square brackets. Numbers
+  (`[1]`), several words and links stay in the text.
+- **It is best placed between two sentences or at a comma.** In the middle of a sentence the model
+  computes both halves separately, and each gets a melody of its own.
+- **Short parts of a sentence cost time.** A part under 20 characters next to a vocal sound ("Oh,
+  [sigh] …") would often stay silent on its own. The service therefore computes it with a filler
+  sentence behind it and cuts that off in the pause; this takes about a second (Mac mini M4 Pro,
+  measured in Stimmwerk with German sentences).
+- **No single exclamation right after it.** If a sentence begins with a name and an exclamation mark
+  ("Anna! Just imagine, …"), the voice sometimes slips up and sounds strange, even without a vocal
+  sound before it: in 4 of 17 runs with one German voice, with a comma instead of the exclamation
+  mark in none of 12 (Stimmwerk, 2026-12-23). Not checked with the English voices.
+- **The service tells several recordings apart by file.** If the same recording lies under two
+  numbers, it comes up more often, but can then sound twice in a row.
+- **The tempo does not apply to the vocal sound**, `SPEAK_LOUDER` and the volume slider do.
+- **In a question and with `replay --full`** a word in brackets is ordinary text and is read without
+  the brackets.
+- **In remote mode** the recordings lie on the computer that computes.
+
 ## Lower other sounds
 
 Only with the Mac app, off by default. Turned on in the menu of the app ("Lower other sounds")
@@ -1201,19 +1266,22 @@ itself. The hook gives it an ID (environment `SPEAK_CHAIN`, to the service as th
 and writes moments in milliseconds:
 
 - **`playback.log`:** a line `Chain:` of the hook (stdin read, waiting for the transcript with
-  its outcome, handover), with device choice one of the background process (device choice with
-  its kind `choice`: `immediate`, `all` or `deadline`, waiting for `playback.lock`, call of
-  `speak.sh`, path), on the way over another device one more at the end. Text and values from `tool_input` do not go into it, only name and ID of the
-  tool call.
+  its outcome, handover, for an approval with `call`, whether the hook found its call: `found`,
+  `none`, `several` or `marker`), with device choice one of the background process (device choice
+  with its kind `choice`: `immediate`, `all` or `deadline`, waiting for `playback.lock`, call of
+  `speak.sh`, path), on the way over another device one more at the end. Text and values from
+  `tool_input` do not go into it, only name and ID of the tool call.
 - **`speech_service.log`:** per job a line `Received:` and exactly one end line `Job:` with
   `reason` (done, aborted, paused, silent, stopped, superseded, expired, error) and the moments
   from the receipt: queue, microphone query, lock of the player, first chunk computed, start of the player
   with its reason and buffer level, first audible sound at the DAC (`sound_ms`) and the silence
   at the start of the sound. Plus `first_streamed`, the compute time per second of audio by which
   the service decides on streaming (`stream_factor`), the starts of the player (`starts`, more
-  than one means an underrun) and the time without sound after it (`gaps_ms`). Jobs without an
-  ID, such as from other devices, get both lines too; so the evaluation shows behind whom a job
-  waited.
+  than one means an underrun) and the time without sound after it (`gaps_ms`). If the service waits
+  for the result of a call, the receipt carries `watched`; if the result ended the announcement, the
+  end line `superseded` also carries `settled`, and `result_ms` says when the service found it. The
+  approval of a subagent carries `subagent` in the receipt. Jobs without an ID, such as from other
+  devices, get both lines too; so the evaluation shows behind whom a job waited.
 
 `tools/chain.py` joins both and prints median and p90 per link and event, plus the share of the
 links in the slowest 10 %, the first chunk and the underruns split by streaming, and what does
@@ -1238,17 +1306,21 @@ service on another device writes its own log without the ID of this hook.
 
 | Symptom | Cause | Remedy |
 |---|---|---|
-| Local answers stay silent, `check` reports "Audio output failing", the symbol of the app carries an exclamation mark | The service could not open a stream for several jobs in a row, not even after a restart of PortAudio: the output device is missing, or Core Audio hangs. Delivered jobs of other devices go on. On 2026-12-10 (on Stimmwerk) every local answer stayed silent for twelve hours this way (`PaErrorCode -9986`, before it `'!obj'`); back then the restart did not exist yet, which fixes a dead device ID | Check the output device; `./speak.sh --quit` or in the app with ⌥ "Quit service", the next job starts it again. If `check` reports that PortAudio hangs, only a restart of the service helps, if need be of coreaudiod |
+| Local answers stay silent, `check` reports "Audio output failing", the symbol of the app carries an exclamation mark | The service could not open a stream for several jobs in a row, not even after a restart of PortAudio: the output device is missing, or Core Audio hangs. Delivered jobs of other devices go on. On 2026-12-10 (on Stimmwerk) every local answer stayed silent for twelve hours this way (`PaErrorCode -9986`, before it `'!obj'`); back then the restart did not exist yet, which fixes a dead device ID | Check the output device; `./speak.sh --quit` or in the app with ⌥ "Quit service", the next job starts it again. If even the restart of PortAudio hangs, the service restarts itself as a whole; if Core Audio itself hangs, `check` names that in a message of its own (below) |
+| No answer sounds any more, `--status` permanently reports `"speaking": true` | A call to the audio output did not return. In the night to 2026-12-24 (on Stimmwerk) all answers stayed silent for nine minutes this way: the service aborted a stream at the very moment it ended on its own, and two threads in Core Audio waited for each other | The service detects that and restarts itself after about 10 s, what was waiting sounds afterwards. `check` names the restart and the trace for it. If it stays silent: `/voicemill-debug` or `./speak.sh --quit` |
 | Nothing to hear, although `speech_service.log` reports every job with `audio_s` above 0 and `"aborted": false` | The sound output of the Mac hangs below voicemill. On 2026-12-07 (on Stimmwerk) it was SoundSource: Music and the browser sounded, Python, `afplay` and Telegram stayed silent, also over the built-in speaker | Quit SoundSource and start it again; after that the running service sounded again without a restart of its own. Cross-check: `afplay /System/Library/Sounds/Ping.aiff` |
+| The start of an announcement is missing, above all shortly after the start of the service, although `speech_service.log` reports the job with `"reason": "done"` | SoundSource mutes the sound of every program and plays it on itself. With a new process the start got lost, up to whole sounds of 3 s (measured in Stimmwerk on 2026-12-23 over BlackHole, SoundSource 6.3.1, macOS 27.3) | In SoundSource under Settings > Audio exclude the program the service starts from, say the terminal or T3 Code; after that every sound from T3 Code arrived in full. Volume and effects from SoundSource then no longer apply to this program. With a service from the terminal or the Mac app, which is called "python3.12" in SoundSource, the exclusion has not been tried |
 | No notice when Claude asks or waits for an approval | Hooks PreToolUse and PermissionRequest missing and the approval came before about six seconds were over, or the session is not in conversation mode | `check`; the reason is in the lines `Announcement … without sound` and `Notice … without sound` on stderr of the hooks. In remote mode they need the same variables as the stop hook |
 | Question only as "Claude has a question for you." | PreToolUse hook missing, the announcement would be longer than 400 characters, or the text looked like credentials (then a line in `playback.log`) | `check`, `register --announce-waiting` |
 | No sound when Claude stops at the usage limit or at an error of the API | StopFailure hook missing (older setup), the same abort sounded within the ten minutes before, or Claude runs with `claude -p` | `check` (notice), `register`; the lines `Abort by error …` in `playback.log` name the reason |
 | "Done, the answer is in the text." although a marker is there | The marker stands in backticks, in a code block, in a quote or in the middle of the text and counts as an example; or a code block before it is not closed | line `Speech marker only as an example` in `playback.log`; the marker belongs alone on the last line |
 | A bot or a scheduled run speaks, or its answers end with `<!-- speak: … -->` | The service loads the user's settings, and the SessionStart hook turns the mode on | `SPEAK_OFF=1` in the environment of the service, such as `Environment=` in its systemd unit; then restart the service |
 | No sound, `./speak.sh --status` reports `"state": "off"` | Hooks missing or not taking effect | check the hook entries; log `~/Library/Logs/voicemill/speech_service.log` |
-| `Model cannot be loaded: … No Metal device available` | The service was started from a sandbox | `./speak.sh --quit` in the terminal; the hook takes over the next start |
-| `Model cannot be loaded: … no CUDA-capable device is detected` (Linux) | Card not visible, say in a sandbox, in a container without a graphics card or with an empty `CUDA_VISIBLE_DEVICES` | check `nvidia-smi` in the same context, start the service in the terminal |
-| `… out of memory` (Linux) | The graphics card is full, say because `narrate.sh` and the service compute at the same time | `./speak.sh --quit`, then again |
+| `Model cannot be loaded: … No Metal device available` | The service was started from a sandbox | Nothing more: the next job replaces the service. If that comes from the sandbox again, start the service once in the terminal |
+| `Model cannot be loaded: … no CUDA-capable device is detected` (Linux) | Card not visible, say in a sandbox, in a container without a graphics card or with an empty `CUDA_VISIBLE_DEVICES` | check `nvidia-smi` in the same context; the next job starts the service again |
+| `… out of memory` (Linux) | The graphics card is full, say because `narrate.sh` and the service compute at the same time | Make room, then again. If the loading failed, the next job starts the service again; if a running service fails, `./speak.sh --quit` first |
+| Everything stays silent on this Mac, `check` reports "Core Audio has not responded since …", `--status` names `"hung": true` under `core_audio` | The sound service of macOS (coreaudiod) hangs. On 2026-12-24 (on Stimmwerk) that lasted from 01:47 to 09:25. The service asks it in a process of its own as soon as the audio output takes longer than 10 s to load or counts as failing, and reports the hang after a good 45 s, after errors only once a second probe fails | Answers for other devices go on. Here answers wait for 5 minutes and questions for 30, `--wait` ends with an error. A restart of the service does not help. First look whether macOS is waiting for a permission; otherwise "Restart Core Audio …" in the app or `sudo killall coreaudiod`, both cut off running calls and recordings. Only if the message stays: `sudo killall -9 coreaudiod`. voicemill never restarts Core Audio on its own |
+| No sound, `playback.log` has `Reply without sound, speak.sh: …` | The service did not accept the answer | The reason stands behind it, say an unknown voice; `check` names wrong settings |
 | No sound although the service runs | The answer carries no speech marker | call `/speak` again |
 | Output breaks off in the middle of a sentence | stop word, or `SPEAK_INTERRUPT=1` and a new input or the report of a background agent in the same session | intended with the stop word; otherwise remove `SPEAK_INTERRUPT` |
 | The voice lags behind the text | several inputs in a short time, the answers are queued | "Shh" empties the queue of the session |

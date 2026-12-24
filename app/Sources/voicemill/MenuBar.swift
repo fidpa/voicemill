@@ -54,6 +54,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private lazy var shortcutsEntry = entry(Texts.shortcutsSetUp, #selector(shortcutsSetUp),
                                             Identity.symbolSetUp)
     private var shortcutsRunning = false
+    /// Visible only while the service reports Core Audio as hanging (CoreAudio.swift)
+    private lazy var coreAudioEntry = entry(Texts.coreAudioRestart, #selector(coreAudioRestart),
+                                            Identity.symbolCoreAudio)
+    private var coreAudioRunning = false
+    private let notification = CoreAudioNotification()
+    private lazy var notificationEntry = entry(Texts.coreAudioNotify,
+                                               #selector(notificationToggle),
+                                               Identity.symbolCoreAudioNotify)
     private let voicesMenu = NSMenu()
     private let tempoMenu = NSMenu()
     /// Entries whose title shows the value that applies ("Voice: coworker")
@@ -88,7 +96,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
                                         Identity.symbolLogin)
 
     func start() {
-        state.changed = { [weak self] in self?.symbolSet() }
+        state.changed = { [weak self] in
+            self?.symbolSet()
+            self?.coreAudioShow()
+        }
+        notification.changed = { [weak self] in self?.coreAudioShow() }
         state.watch()
         symbolSet()
         item.menu = menuBuild()
@@ -137,6 +149,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         statusLine.isEnabled = false
         MenuBar.symbol(statusLine, Identity.symbolStatus)
         menu.addItem(statusLine)
+        coreAudioEntry.isHidden = true
+        menu.addItem(coreAudioEntry)
         menu.addItem(.separator())
         menu.addItem(volumeEntry())
         menu.addItem(muteEntry)
@@ -167,6 +181,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         duckLevelRow = row
         menu.addItem(row)
         menu.addItem(shortcutsEntry)
+        menu.addItem(notificationEntry)
         let modeMenu = NSMenu()
         markerEntry.toolTip = Texts.markerHelp
         modeMenu.addItem(markerEntry)
@@ -286,6 +301,19 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Entry for the restart and switch of the notification; reports the hang if it is on
+    private func coreAudioShow() {
+        coreAudioEntry.isHidden = state.coreAudioHung != true
+        coreAudioEntry.isEnabled = !coreAudioRunning
+        coreAudioEntry.action = coreAudioRunning ? nil : #selector(coreAudioRestart)
+        let blocked = notification.on && notification.denied
+        notificationEntry.state = notification.on && !blocked ? .on : .off
+        notificationEntry.title = blocked ? Texts.coreAudioNotifyOff : Texts.coreAudioNotify
+        notificationEntry.toolTip = blocked ? Texts.coreAudioNotifyDenied
+            : Texts.coreAudioNotifyHelp
+        notification.reconcile(state.coreAudioHung)
+    }
+
     /// For the end of the app: stop the watch and dissolve the tap
     func beforeEnd() {
         ducker.stopBeforeEnd()
@@ -313,6 +341,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         // The switch may also have changed in the terminal
         ducker.reconcile()
         duckShow()
+        coreAudioShow()
+        notification.permissionRead()
         loginEntry.state = SMAppService.mainApp.status == .enabled ? .on : .off
         let option = NSEvent.modifierFlags.contains(.option)
         quitServiceEntry.isHidden = !option
@@ -756,14 +786,20 @@ final class MenuBar: NSObject, NSMenuDelegate {
            let busy = microphone["busy"] as? [String], !busy.isEmpty {
             phase = Texts.servicePaused(busy)
         }
-        // A failing audio output comes first: every reply that should play here stays silent. An
-        // older core does not know the field
+        // A failing or hanging audio output comes first: every reply that should play here stays
+        // silent. An older core does not know the field
         var help = ""
-        if let output = status["output"] as? [String: Any], output["failing"] as? Bool == true {
+        if let output = status["output"] as? [String: Any],
+           output["failing"] as? Bool == true || output["hung"] as? Bool == true {
             let since = (output["since_ms"] as? Double)
                 .map { Date(timeIntervalSince1970: $0 / 1000) }
             phase = Texts.outputFailing(since)
             help = Texts.outputFailingHelp
+        }
+        // If coreaudiod itself hangs, "Quit service" does not help
+        if (status["core_audio"] as? [String: Any])?["hung"] as? Bool == true {
+            phase = Texts.coreAudioStatus
+            help = Texts.coreAudioStatusHelp
         }
         let version = status["version"] as? String ?? ""
         let fromApp = (status["core"] as? String ?? "").contains(".app/Contents/Resources/")
@@ -821,8 +857,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// Result of set --json: the value that applies to the Stop hook afterwards (nil: not set),
     /// and whether it is the chosen one. A core before v0.6.0 returns no effective; then the
     /// chosen value applies if nothing overrides, else the previous one stays
-    private static func applied(_ json: [String: Any], chosen: String?,
-                                previous: String?) -> (effective: String?, takesEffect: Bool) {
+    static func applied(_ json: [String: Any], chosen: String?,
+                        previous: String?) -> (effective: String?, takesEffect: Bool) {
         let sources = json["overridden"] as? [String] ?? []
         let effective = json.keys.contains("effective") ? json["effective"] as? String
             : (sources.isEmpty ? chosen : previous)
@@ -933,6 +969,44 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 self.report(Texts.errorTitle,
                             run.rc == 2 ? Texts.duckCoreTooOld : run.message)
             }
+        }
+    }
+
+    /// Restart coreaudiod on a click: first the warning, then the password dialog of macOS.
+    /// Whether it helped, the service says afterwards; the app reports only a cancel and errors
+    @objc private func coreAudioRestart() {
+        guard !coreAudioRunning else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = Texts.coreAudioRestartTitle
+        alert.informativeText = Texts.coreAudioRestartText
+        alert.addButton(withTitle: Texts.restart)
+        alert.addButton(withTitle: Texts.cancel)
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        // It may have resolved itself during the warning; then the restart would only cut the sound
+        state.read()
+        guard state.coreAudioHung == true else { return }
+        coreAudioRunning = true
+        coreAudioShow()
+        Call.start(CoreAudioRestart.process()) { run in
+            self.coreAudioRunning = false
+            self.coreAudioShow()
+            if run.rc == 0 { return }
+            if CoreAudioRestart.cancelled(run) {
+                self.report(Texts.coreAudioCancelled, "")
+            } else if run.error.contains("(\(CoreAudioRestart.notFound))") {
+                self.report(Texts.errorTitle, Texts.coreAudioMissing)
+            } else {
+                self.report(Texts.errorTitle, "\(run.message)\n\n\(Texts.coreAudioByHand)")
+            }
+        }
+    }
+
+    @objc private func notificationToggle() {
+        notification.toggle { reason in
+            self.coreAudioShow()
+            if let reason { self.report(Texts.coreAudioNotify, reason) }
         }
     }
 
@@ -1061,7 +1135,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 let lead = ["error": "ERROR: ", "notice": "Notice: "][z["level"] as? String ?? ""]
                 return "\(z["area"] ?? ""): \(lead ?? "")\(z["text"] ?? "")"
             }
-            let problems = json["problems"] as? Int ?? 0
+            // Without the field the check did not run, for instance because the registered clone is
+            // gone
+            guard let problems = json["problems"] as? Int else {
+                return self.report(Texts.errorTitle, run.message)
+            }
             self.report(Texts.checkTitle,
                         ([problems == 0 ? Texts.checkAllPresent : Texts.checkProblems(problems)]
                          + lines).joined(separator: "\n"))
@@ -1072,9 +1150,13 @@ final class MenuBar: NSObject, NSMenuDelegate {
         let bundle = Core.bundle
         Call.start(bundle.process(bundle.hookScript, ["unregister", "--json"])) { run in
             let json = run.json
+            guard run.rc == 0 else {
+                let conflicts = json["conflicts"] as? [String] ?? []
+                return self.report(Texts.errorTitle, conflicts.isEmpty
+                    ? run.message : conflicts.joined(separator: "\n"))
+            }
             guard json["change"] as? Bool == true else {
-                return self.report(Texts.removeTitle,
-                                   json.isEmpty ? run.message : Texts.removeNothing)
+                return self.report(Texts.removeTitle, Texts.removeNothing)
             }
             let alert = NSAlert()
             alert.messageText = Texts.removeTitle

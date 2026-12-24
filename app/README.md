@@ -67,6 +67,8 @@ of the setup calls a command of the core and reads its JSON:
 | Menu "Conversation mode" > "Show the speech marker in apps" | `claude_speak.py marker on --json`, `marker off --json`; the hook for it is registered in the setup ("Allow showing the speech marker in apps", `register --display`) |
 | Menu "Conversation mode" > "Fixed announcements" | "Keep in stock" `claude_speak.py stock on --json`, `stock off --json`; "Re-record last" `stock redo-last --json`; "Re-record all" `stock clear --json` |
 | Menu "History" | `claude_speak.py history --json --count 25`, a click `replay --id …`, with ⌥ `replay --full --id …` (the whole reply; gray "short version only" where the field `full` is false; a core without the field shows no alternative), "Delete history …" `history --delete --json` |
+| "Restart Core Audio …", only while the service reports it as hanging | no command of the core: `osascript` with the password dialog of macOS (`CoreAudio.swift`) |
+| Menu "Notify when Core Audio hangs" | no command of the core: notifications of macOS (`CoreAudio.swift`) |
 | Menu "Check"; at start the choice of the core, voice and tempo | `claude_speak.py check --json` |
 
 **Which core speaks:** if the hooks point to a clone (`hooks_core` from `check --json`), the app
@@ -98,8 +100,9 @@ tempo of the device the session runs on applies, not that of the Mac with the ap
 socket (docstring of `tools/speech_service.py`); the app watches this directory and
 `~/.cache/voicemill/mute` instead of asking in a loop. The four pipes stand as an outline for
 "off", filled for "ready", with a dot for "loading" or "speaking", with a slash for "muted",
-with an exclamation mark at the top right while the service reports its audio output as failing;
-the status line then names the time from which answers on this Mac stay silent.
+with an exclamation mark at the top right while the service reports its audio output as failing or
+Core Audio as hanging; the status line then names the time from which answers on this Mac stay
+silent, or says "Core Audio hangs, no sound here".
 If the mute switch has a deadline (`/speak mute 30m`), the menu entry reads, say, "Mute until
 17:30". At the deadline nobody deletes the file; the app then reads it anew once, with a timer
 on the wall clock that survives sleep, and after waking up. An expired deadline counts as
@@ -114,6 +117,18 @@ does not know the deadline and stays muted afterwards until a newer computer pla
 "Mute" unmutes it again. If the hooks point to a clone that does not know the duration yet, the
 app reports that instead of quietly doing nothing. Which devices ssh did not reach the menu
 does not show; that is in `playback.log`.
+
+**Hanging Core Audio:** if the sound service of macOS (coreaudiod) does not respond, nothing plays
+on the Mac any more, and a restart of the speech service does not help. The service detects that and
+writes it as `core_audio` into the state file. Then "Restart Core Audio …" stands below the status
+line. The entry warns first, because the restart cuts off running calls and recordings; after that
+macOS asks for the password. The app neither sees nor stores it. The command is a fixed text: it
+ends coreaudiod with SIGTERM, waits for up to 5 s and uses SIGKILL only if the same process is still
+running; macOS starts it again on its own. By itself the app never restarts coreaudiod. "Notify when
+Core Audio hangs" is off by default. When it is turned on, macOS asks for permission; after that one
+notification without a sound comes per hang, as long as the app is running. If a service reports that
+Core Audio responds again, it disappears. Whether the password dialog appears while coreaudiod hangs
+has not been tried; the command for the terminal is in `check`.
 
 **Volume:** the slider at the top of the menu turns down only the voice of voicemill, not the
 volume of the Mac. Through `volume` it writes a number from 0 to 100 to

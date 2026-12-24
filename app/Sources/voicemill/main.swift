@@ -5,7 +5,8 @@
 // ~/Library/Caches/voicemill/speech_service.sock, which a clone and the hooks use as well. Built
 // by app/build.sh with xcrun swiftc, without an Xcode project. Texts are in Texts.swift, names
 // and paths in Identity.swift, the symbol in Symbol.swift, the menu in MenuBar.swift, the setup
-// window in Setup.swift, the lowering of other sounds in Ducker.swift.
+// window in Setup.swift, the lowering of other sounds in Ducker.swift, the restart of Core Audio
+// and the notification about it in CoreAudio.swift.
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {

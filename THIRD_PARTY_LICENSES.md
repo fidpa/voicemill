@@ -178,10 +178,11 @@ Visual C++ runtime by Microsoft.
 
 The DMG of the Mac app (`app/`) passes on what above is only fetched: its own Python and the
 packages from `app/packages.lock`, without PyMuPDF.
-`app/build.sh` puts the license files of all packages into
-`voicemill.app/Contents/Resources/Licenses/`. The app, too, loads the models only on the first
-start. The source code of the app is the tag of the respective release, including
-`app/build.sh`, `app/sign.sh` and `app/packages.lock`.
+`app/build.sh` puts the license files of the packages into
+`voicemill.app/Contents/Resources/Licenses/`. kernels, sentencepiece and tokenizers bring none of
+their own; the text of the Apache License 2.0 they are under lies there with transformers. The app,
+too, loads the models only on the first start. The source code of the app is the tag of the
+respective release, including `app/build.sh`, `app/sign.sh` and `app/packages.lock`.
 
 | Component | License |
 |-------------|--------|

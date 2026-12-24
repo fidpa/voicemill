@@ -5,6 +5,116 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-24: A hanging speech service restarts itself, answered questions fall silent, vocal sounds
+
+Ported from Stimmwerk v0.52.0 to v0.57.0.
+
+### Added
+
+- **The speech service detects a hang and restarts itself.** If a call to the audio output does not
+  return for 10 seconds, or a job the service plays itself makes no progress for 60 seconds, a new
+  service takes over and speaks what was still waiting. Deliveries to other devices that are running
+  break off. After two restarts in ten minutes only the next job starts a service again. In Stimmwerk
+  a real hang on a Mac mini M4 Pro was over after 13 seconds, and all three waiting jobs arrived; a
+  hang while restarting PortAudio is checked only with the tests.
+- **A trace for every hang**, `hang-<time>-<PID>.txt` next to the log, names where every thread
+  stood. The last three stay. `--status` names `standstill` and `recovered`, `check` reports both in
+  words, the Mac app shows a hang like a failing audio output.
+- **If Core Audio hangs, the speech service goes on delivering to other devices and says so.** It
+  loads the model separately from the audio output and reports the hang after a good 45 seconds, in
+  the log, in `--status` (field `core_audio`), in `check` and at the symbol of the app. Answers on
+  the Mac itself wait up to 5 minutes, questions up to 30; `--wait` ends with an error. Checked only
+  with an artificially blocked loading of the audio output, not with a real hang of coreaudiod.
+- **Mac app: "Restart Core Audio …"**, visible only during a hang, with a warning and the password
+  dialog of macOS. voicemill never restarts Core Audio on its own. Whether the dialog appears during
+  a real hang is open; `check` names the command for the terminal.
+- **Mac app: "Notify when Core Audio hangs"**, off by default, one notification per hang.
+- **`/voicemill-debug`** looks for the cause in Claude Code when the voice stays silent, and restarts
+  a hanging service. The link to `integrations/claude-code/voicemill-debug.md` is created once by
+  hand, `register` does not do it.
+- **Vocal sounds in conversation mode.** If a speech marker contains `[laugh]`, the service plays a
+  recording from `<voice>/vocals/` at this spot, with several never the same one twice in a row. If
+  the voice does not have the sound, the bracket is dropped. The voices that come along have none.
+  `narrate.sh` and the web page still read the word in brackets as text.
+- **`speak.sh --until-result ID --transcript FILE`** ends a job as soon as the result of this tool
+  call stands in the transcript of Claude Code, with `--success-only` only on success, with
+  `--result-from MS` only from that moment on. **`speak.sh --subagent`** marks a job from a subagent;
+  `--supersede` ends it only if the new job is marked the same way.
+- **`check` reports three more values with which the voice stays silent or speaks differently than
+  set**: a `SPEAK_VOICE` that does not exist, a `SPEAK_LOUDER` outside 0 to 15 and a `SPEAK_IDLE`
+  that is not a number of seconds. `set` now rejects the last two. `SPEAK_IDLE=2h` silently counted
+  as 1800 seconds before.
+- `tools/microphone.py --probe` checks whether Core Audio responds.
+
+### Changed
+
+- **A question falls silent as soon as it is answered**, about 0.1 seconds after the answer, even in
+  the middle of a word. Before, the announcement went on until the same session sent its next answer.
+  No new hook is needed. In the terminal that also applies to an accepted plan; in T3 Code the
+  announcement of a plan ends with the next answer as before.
+- **The announcement of an approval ends with the approved command.** Claude Code does not report the
+  granting itself, so with a long command it plays to the end.
+- **The read-aloud text reports what it leaves out** before the first chapter and from the glossary
+  or a bibliography on, with page and word count, and the size of the footnotes (`readaloud.py`
+  1.1.0). It begins at the first chapter only if "1.1 …" or "2 …" follows, otherwise it reads the
+  whole text.
+- **After a failed loading of the model the next job restarts the service.** Before, the service
+  rejected every job until it ended after its idle time, even if the cause was gone.
+- **If the audio output cannot be loaded, say because PortAudio is missing, the service stays ready
+  for deliveries**, and the next local job tries again.
+- **`--quit` also ends a service that does not respond.** It asks first and otherwise ends it hard;
+  that takes up to 20 seconds. On Windows it only asks.
+- **`speak.sh --wait` ends with exit 1 if the job failed because of an error.** The error stood only
+  in the JSON output before.
+- **A word in square brackets** the voice reads without the brackets in a question and with `replay
+  --full`. In a speech marker it counts as a vocal sound and is dropped if there is none; numbers,
+  several words and links stay.
+- The Mac app contains kernels 0.19.1 instead of 0.19.3, the same version as Stimmwerk.
+
+### Fixed
+
+- **Answers stayed silent until someone ended the service.** If the service aborted an output at the
+  very moment it ended on its own, two threads in Core Audio waited for each other. The service now
+  waits for up to 0.5 seconds for the output to end by itself before it aborts. In 1218 aborts over a
+  virtual output device none hung any more, before it was 3 of 1045 (measured in Stimmwerk).
+- **The approval of a subagent goes on sounding when the main thread finishes.** Before, the answer of
+  the main thread broke off the announcement although the subagent was still waiting.
+- **The read-aloud text no longer loses text without a message** (`readaloud.py` 1.1.0,
+  `pdf_to_text.py` 1.3.1): a footnote "1 See …" or a sentence such as "1 May 1950 was …" counted as
+  the first chapter; a "Glossary" in the table of contents ended the text; text next to a table, boxes
+  that arrive as a table with one row, and a heading before "Figure 3 shows …" were missing; if
+  Tesseract failed, the scanned pages were missing; and in PDFs with many footnotes the last lines of
+  a page were missing.
+- **Footnotes are also left out if the footnote rule is drawn as a line** (`pdf_to_text.py` 1.3.1).
+- **Settings no longer get lost when two programs write at the same time.** Two calls of `register`,
+  `unregister` or `set`, say from the app and a session, now run one after the other. If Claude Code
+  changes `settings.json` meanwhile, `register` stops and leaves its version in place.
+- **Narrating no longer loses a finished MP3** (`narrate.sh`). If ffmpeg or the run breaks off, the old
+  MP3 stays intact. If two inputs such as `chapter.txt` and `chapter.md` would give the same MP3, the
+  call ends before computing with a message.
+- **A read-aloud text comes into being whole or not at all**, as do the audio files of `speak.sh --file`
+  and `/speak file`: if someone stopped the output or computing failed, the call reported the half
+  file as a success. If another computer does the computing, it needs this version too.
+- **A repeated `setup.sh` keeps the old environment until the new one is checked.** Without a network
+  it was deleted before, after Ctrl+C half of one was left. On Windows that is checked only with
+  fakes.
+- **If the service does not accept an answer, the reason is in `playback.log`.**
+- **The Mac app shows errors it kept to itself before**, in "Check", "Remove" and in the setup when
+  the listening test, the registration or saving the voice failed.
+- **`replay --full` goes on reading after a mentioned `<!--`.** Before, the rest of the answer was
+  dropped without a notice.
+- **The filter for credentials recognizes names such as `DB_PASSWORD=` and `OPENAI_API_KEY=`**,
+  `"password": "…"` in JSON and keys of Stripe and Google. Before, the hook spoke such a value along in
+  a speech marker or an approval. `replay --full` also leaves out credentials in backticks, headings
+  and after names in bold.
+- **The CI turns red if a test fails on Linux.** Before, only the exit code of `tee` counted there.
+
+### Security
+
+- **PyMuPDF 1.26.7 instead of 1.26.6** because of CVE-2026-3029: the command `embed-extract` of
+  PyMuPDF could write files outside the target folder. voicemill does not call it. An existing clone
+  gets the new version with `./setup.sh`; the Mac app does not contain PyMuPDF.
+
 ## [0.16.0] - 2026-12-23: Web page for narrating, a younger voice, no credentials in the history during solo
 
 Ported from Stimmwerk v0.51.0 to v0.52.0.
@@ -899,6 +1009,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.17.0]: https://github.com/fidpa/voicemill/releases/tag/v0.17.0
 [0.16.0]: https://github.com/fidpa/voicemill/releases/tag/v0.16.0
 [0.15.0]: https://github.com/fidpa/voicemill/releases/tag/v0.15.0
 [0.14.0]: https://github.com/fidpa/voicemill/releases/tag/v0.14.0

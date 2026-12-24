@@ -74,6 +74,7 @@ class SetupScript(unittest.TestCase):
         fake(self.bin, "uv", f'''echo "uv $*" >> "{self.log}"
 if [ "$1" = venv ]; then
   for a; do target="$a"; done
+  [ -e "$target" ] && exit 2  # as uv without --clear
   mkdir -p "$target/Scripts"
   cat > "$target/Scripts/python.exe" <<'PY'
 #!/bin/sh
@@ -101,9 +102,15 @@ exit 0''')
         self.assertEqual(r.returncode, 0, r.stderr)
         log = self.log.read_text(encoding="utf-8")
         self.assertIn("requirements-windows.txt", log)
-        self.assertIn("UV_VENV_CLEAR", (REPO / "setup.sh").read_text(encoding="utf-8"))
         commands = [line.split()[-1] for line in self.calls()]
         self.assertEqual(commands, ["llama", "devices", "load", "probe"])
+        # Update: first ends the service, then replaces the .venv
+        self.log.unlink()
+        r = self.run_setup()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        commands = [line.split()[-1] for line in self.calls()]
+        self.assertEqual(commands, ["--quit", "llama", "devices", "load", "probe"])
+        self.assertEqual([p.name for p in self.repo.glob(".venv*")], [".venv"])
 
     def test_without_vulkan_card_remote_mode_and_no_venv(self):
         self.fail("qwen_gguf.py", "devices")

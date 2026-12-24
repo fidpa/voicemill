@@ -9,7 +9,8 @@ an abort).
 Usage:
     .venv/bin/python tools/speech_service.py [-v VOICE] [-t TEMPO] [--louder DB] [--keep-breath]
         [--wait | --deliver | --file] [--source ID [--announce TEXT]] [--priority]
-        [--supersede MS] [--interim MS] [--fixed PART] [TEXT | -]
+        [--supersede MS] [--subagent] [--interim MS] [--fixed PART]
+        [--until-result ID --transcript FILE [--success-only] [--result-from MS]] [TEXT | -]
     .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]] | --status
     .venv/bin/python tools/speech_service.py --quit | --prestart
     .venv/bin/python tools/speech_service.py --projects | --project-mute NAME DEADLINE
@@ -22,8 +23,8 @@ Design:
       ~/Library/Caches/voicemill, on Linux under ~/.cache/voicemill). The first call starts it
       in the background; after IDLE seconds without a job it ends itself and frees the memory
       again (on the graphics card on Linux up to about 7 GB, measured on Stimmwerk on
-      2026-11-30). Only speak counts as a job, not stop or status. SPEECH_SERVICE_IDLE in the environment or in the settings
-      file of the hook script sets another time (idle_default).
+      2026-11-30). Only speak counts as a job, not stop or status. SPEECH_SERVICE_IDLE in the
+      environment or in the settings file of the hook script sets another time (idle_default).
     - The call returns as soon as the job is accepted (except with --wait). Jobs are
       spoken in order; --stop aborts the current output and drops the queue. With
       --source, jobs carry an ID of the caller, and --stop --source hits only that
@@ -46,10 +47,20 @@ Design:
       later ends when it is taken (_take). Ordinary answers and delivered jobs stay. Measured
       2026-12-08 to 2026-12-17 on Stimmwerk: questions sound for 29 s in the median, and in 49
       cases the next job of the same session came while its announcement was still sounding.
+      With --subagent (approval of a subagent) a job stays when the main thread moves on; only a
+      job that carries --subagent itself supersedes it.
     - --interim MS marks an interim sentence of the hook script ("I am taking a quick look", MS as
       with --supersede). It waits like an answer and has no priority. As long as it is not
       sounding, a job with --supersede and a younger interim sentence of the same source end it,
       and after INTERIM_MAX it expires; once it is sounding, it plays to the end.
+    - --until-result ID --transcript FILE (questions, plans and approvals of the hook script)
+      ends the job as soon as the result of the tool call ID stands in the transcript: the
+      question is answered, the approved command is done. A thread of its own looks every
+      RESULT_TICK seconds as long as the job waits or sounds (_result_await), and hits only this
+      job (_settle). Without a result found it plays to the end as usual. --success-only skips a
+      result with an error: T3 Code ends a plan that way at once, long before the decision.
+      --result-from MS skips a result from before MS: for an approval it belongs to an earlier
+      equal command and only reached the transcript late.
     - --fixed names a fixed part of the text, such as "Claude is waiting for your approval for
       a command:". The service computes it once, checks the recording and stores it in the
       stock under STOCK_DIR; after that it plays it without computing (stock.py,
@@ -58,6 +69,11 @@ Design:
       previous one is already playing. Short sentences are merged with the next one,
       otherwise the output sounds choppy. Synthesis, check per chunk and voice clone
       come from qwen.py, so that there is only one Qwen path.
+    - A word in square brackets stands for a recorded sound of the voice, such as [laugh]
+      (vocals.py). It becomes a chunk of its own with finished audio (_with_vocals), as loud as
+      the speech; pausing, the microphone pause, delivering and LAST_PCM treat it like a
+      sentence. If the voice does not have it, the bracket drops away. A short part of a sentence
+      next to it is computed with a filler sentence that is cut off again (vocals.speak_short).
     - Streaming (BlockStream, from mlx-audio 0.6.4 on, not on Windows, only at tempo 1): Every
       sentence comes in blocks of 0.32 s, the first sound after 0.7 to 0.9 s instead of after
       the whole first sentence. Breath and limiter compute over a window, the service starts
@@ -79,13 +95,27 @@ Design:
     - Playback via the AudioPlayer of mlx-audio (sounddevice, buffered), on the device from
       SPEAK_OUTPUT (choose_output), else the default device. If the stream does not open, the
       service restarts PortAudio once per job and tries again; a run of such jobs it reports
-      as failing (OUTPUT_RESTART). With --deliver the service plays
-      nothing but writes the audio sentence by sentence as 16-bit PCM (24 kHz, mono) to
-      stdout. Called over ssh, a Mac or a Linux computer with an NVIDIA card computes this way
-      for another device that plays the audio itself; queue and stop per source still
-      apply. If such a call comes over ssh and with --source, it writes the text into the
-      history of this computer (note_foreign_job), so that the answers of the other devices
-      also stand here in the menu of the app.
+      as failing (OUTPUT_RESTART).
+    - If a call to the audio output does not return, if the restart of PortAudio hangs or if an
+      own job makes no progress (standstill.py: CALL_DEADLINE, PROGRESS_DEADLINE), the service
+      starts itself anew (_supervise, _recover): it puts a trace next to the log, writes the
+      waiting jobs to speech_service.handover next to the socket, starts a successor and ends
+      without cleaning up. The successor reads the file, deletes it and speaks on. Deliveries to
+      other devices break off then. --quit reaches its goal in that case too (quit_service).
+    - The audio output loads separately from the model (_sound_import), because its import waits
+      for coreaudiod. If it is still missing after standstill.SOUND_WAIT, the service is ready
+      all the same and serves deliveries; local jobs wait for it, at most MICROPHONE_MAX,
+      questions MICROPHONE_MAX_PRIORITY. Whether coreaudiod hangs is checked on macOS by a probe
+      in a process of its own (standstill.CoreAudio); the service reports it and never restarts
+      coreaudiod itself. As long as it hangs, the service does not end when idle, and --wait ends
+      with an error.
+    - With --deliver the service plays nothing but writes the audio sentence by sentence as
+      16-bit PCM (24 kHz, mono) to stdout. Called over ssh, a Mac or a Linux computer with an
+      NVIDIA card computes this way for another device that plays the audio itself; queue and stop
+      per source still apply. If such a call comes over ssh and with --source, it writes the text
+      into the history of this computer (note_foreign_job), so that the answers of the other
+      devices also stand here in the menu of the app; a repeat from the history (source
+      HISTORY_SOURCE) does not.
       With --file the call stores the audio as MP3 (via soundfile, else as WAV) in FILE_DIR
       and prints the path, for interfaces that play an audio file inside the answer
       (such as T3 Code on a phone). What the service plays itself it stores as PCM in
@@ -115,9 +145,10 @@ Design:
       job an ID (environment CHAIN_VARIABLE, "<8 hex> <epoch ms>"), the call passes it on as
       the field chain. The service writes one line "Received: {...}" per job and exactly one
       end line "Job: {...}" with reason (done, aborted, paused, silent, stopped, superseded,
-      expired, error) and points in time in ms from receipt, up to the first audible sound at the DAC
-      (field sound_ms); also without an ID. Evaluated by chain.py. If the voice has additional
-      references (qwen.load_manners), the field manners counts the chunks per recording.
+      expired, error, handed_over) and points in time in ms from receipt, up to the first audible
+      sound at the DAC (field sound_ms); also without an ID. Evaluated by chain.py. If the voice
+      has additional references (qwen.load_manners), the field manners counts the chunks per
+      recording.
       The volume of this device (file VOLUME next to it, 0 to 100 percent) it applies when
       playing (with_volume) and reads again while it plays; audio for --deliver, --file and
       LAST_PCM stays unchanged.
@@ -147,8 +178,9 @@ Design:
 Protocol: one JSON line per connection, one JSON line as the reply.
     {"cmd": "speak", "text": "...", "voice": "narrator", "tempo": 1.2, "louder": 0,
      "source": "", "announce": "", "keep_breath": false, "wait": false, "priority": false,
-     "project": "", "origin": "", "fixed": "", "supersede": 0, "interim": 0, "chain": "",
-     "chain_send_ms": 0, "chain_service_started": false}
+     "project": "", "origin": "", "fixed": "", "supersede": 0, "interim": 0,
+     "result_file": "", "result_id": "", "success_only": false, "result_from": 0,
+     "subagent": false, "chain": "", "chain_send_ms": 0, "chain_service_started": false}
     {"cmd": "stop", "source": "", "else_current": false} | {"cmd": "status"} | {"cmd": "quit"}
     chain and the two fields after it only serve the log; a chain that does not follow the
     pattern "<8 hex> <13 digits>" the service skips without rejecting the job.
@@ -162,7 +194,14 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     output names the own audio output: failing (from OUTPUT_FAILING_AFTER local jobs in a row
     without a stream on), failures_in_row, since_ms (epoch ms of the first of them or null),
     message (the last one), restarts (successful restarts of PortAudio since the start) and
-    hung (PortAudio hung at the restart, the service opens no stream any more).
+    hung (PortAudio hung at the restart, the service opens no stream any more, or the service
+    stands still).
+    standstill is null or names what it hangs on: call ("start", "stop", "abort" for the audio
+    output, "restart" for that of PortAudio, "job" for a job without progress) and since_s.
+    core_audio names hung (true: coreaudiod does not respond, nothing plays here; false: it
+    responds; null: not checked or unknown) and since_ms (epoch ms, at least since then, else
+    null). recovered is null or names the restart this service came from: time_ms, call and
+    trace.
     last_job (like the result with wait) names under breaths the attenuated breaths; null
     means nothing was attenuated (keep_breath, attenuation off or failed).
     If a job was paused for a priority job, its first part carries "paused": true, the
@@ -171,16 +210,22 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     "supersede" is a whole number (epoch ms, 0 off) and only acts with "source": priority jobs
     of the same source that are older end with reason superseded. Older means: earlier by
     supersede or interim, else by the clock time from chain, else by the receipt; a value after
-    the receipt counts as the receipt. "interim" (epoch ms, 0 off) likewise only acts with
+    the receipt counts as the receipt. A job with "subagent" stays, unless the superseding one
+    carries it too. "interim" (epoch ms, 0 off) likewise only acts with
     "source": the job is an interim sentence (--interim) and ends with reason superseded or
     expired if it does not sound in time; with "deliver" the caller decides about that. It is
     computed in one piece and brought to the level of the answers (_level_match), the correction
     per chunk stands as level_match_db in the end line.
+    "result_file" and "result_id" only act together and not with "deliver": once the result of
+    this tool call stands in the file (--until-result), the job ends with reason superseded and
+    "settled": true; "success_only" does not count a result with is_error, "result_from" (epoch
+    ms, 0 off) none from before.
     On Windows every request also carries "token" from the address file.
     Next to the socket, as long as the service runs, lies speech_service.state with one JSON
     line {"state": "loading" | "ready" | "speaking" | "error", "pid": ..., "version": ...,
-    "core": ...}, in the pause while the microphone is busy also "microphone_busy": [programs],
-    with a failing audio output "output_failing": {"since_ms": ..., "failures_in_row": ...},
+    "core": ...}, plus "core_audio" as in the status, in the pause while the microphone is busy
+    also "microphone_busy": [programs], with a failing or hanging audio output
+    "output_failing": {"since_ms": ..., "failures_in_row": ...},
     replaced with every change and deleted at the end. The Mac app watches it;
     after a crash it stays behind, and the pid then points to no process.
     A stop with source aborts only the jobs with the same source, without source all.
@@ -202,6 +247,8 @@ Protocol: one JSON line per connection, one JSON line as the reply.
 
 import argparse
 import collections
+import contextlib
+import datetime
 import hashlib
 import hmac
 import importlib.metadata
@@ -230,7 +277,9 @@ from pathlib import Path
 import file_lock
 import numpy as np
 import qwen
+import standstill
 import stock
+import vocals
 
 SCRIPT = Path(__file__).resolve()
 # Windows: TCP on 127.0.0.1 with a token instead of a Unix socket, playback only via deliver
@@ -264,7 +313,8 @@ OUTPUT_NAME = "SPEAK_OUTPUT"
 # False turns that off). If OUTPUT_FAILING_AFTER local jobs in a row fail even so, the output
 # counts as failing: status, state file and check report it until a stream opens again. If
 # the restart hangs longer than PORTAUDIO_DEADLINE (Core Audio hung on 2026-12-03), the service
-# does not touch PortAudio again until its end
+# does not touch PortAudio again until its end, and the supervision restarts it as a whole
+# (Service._recover)
 OUTPUT_RESTART = True
 OUTPUT_FAILING_AFTER = 2
 PORTAUDIO_DEADLINE = 5.0
@@ -277,6 +327,20 @@ IDLE_NAME = "SPEECH_SERVICE_IDLE"
 IDLE_MIN = 60.0
 START_WAIT = 15.0  # seconds a call waits for the freshly started service
 QUIT_WAIT = 10.0  # seconds --quit waits for the end of the service
+# A hanging call to the audio output holds the lock of the player (standstill.py). So that the end
+# comes all the same: this long quit waits in the service for the stop, the cleaning up for the
+# player, --quit for the reply, and this long the process may still live after the cleaning up
+QUIT_STOP = 2.0
+QUIT_PLAYER = 3.0
+QUIT_REPLY = 5.0
+QUIT_REST = 5.0
+# As long as the audio output is not loaded (Service.without_sound), the speaker looks this often
+# for it and for waiting local jobs; a delivery wakes it at once
+WITHOUT_SOUND_ROUND = 0.25
+# This long flush waits for the stream with an empty buffer to end by itself before it aborts it
+# (Player._run_out). Measured on Stimmwerk on 2026-12-24 over BlackHole: median 0.19 s, at most
+# 0.34 s
+FLUSH_DEADLINE = 0.5
 CORE_REST = 5.0  # seconds without a job before the service ends because of a replaced core
 MIN_SENTENCE = 40  # shorter sentences are merged with the next one
 PAUSE_SENTENCE = 0.25
@@ -334,6 +398,16 @@ STREAM_LEAD_IN = 0.5
 # Stimmwerk) median 0.42, p90 0.73
 STREAM_MAX = 0.8
 STREAM_JOBS = 10
+
+# Vocal sounds (vocals.py): pause in seconds before a sound in the middle of a sentence and after
+# every sound; the chunk after it begins with at most stock.START_KEEP of silence
+VOCAL_PAUSE = 0.12
+# The level of a vocal sound may be corrected by this many dB. More than LEVEL_MATCH_MAX, because
+# recordings from another run lie further off (measured on Stimmwerk up to 6.3 dB above the voice)
+VOCAL_MAX = 15.0
+# If a job begins with a vocal sound and is streamed, the player starts only with this much audio
+# in the buffer: until the first block of the sentence after it 0.7 to 0.9 s pass
+VOCAL_LEAD_IN = 1.0
 # History (note_foreign_job): written with history_note from the hook script, so that format
 # and place stand only there. In the bundle it lies at the same place (app/build.sh)
 HISTORY_SCRIPT = SCRIPT.parents[1] / "integrations" / "claude-code" / "claude_speak.py"
@@ -368,6 +442,13 @@ _deadlines_state: dict[str, tuple] = {}
 # "<8 hex> <epoch ms of the call>", as in the hook script. The service writes one line Received
 # and one end line Job per job into the log; a value that does not fit stays empty
 CHAIN_VARIABLE = "SPEAK_CHAIN"
+# Mark of a call with --deliver that first collects the whole audio (claude_speak.py file on a
+# device without .venv): if the end is missing, it should fail. A player on the other hand plays
+# already, there it stays with exit 0
+WHOLE_VARIABLE = "SPEAK_WHOLE_SOUND"  # as in the hook script
+# Stands behind the audio of a complete job if the request carries final. From the end of the
+# connection alone an abort (stop, error while computing) cannot be told
+FINAL = b"\x00voicemill-end\x00"
 CHAIN_PATTERN = re.compile(r"[0-9a-f]{8} \d{13}")
 # The first sample above this amount counts as audible (-40 dBFS). Measured on Stimmwerk on
 # 2026-12-07: the silence before the voice lies at most at 0.0002, the onset rises above 0.01
@@ -511,6 +592,54 @@ def with_volume(base):
             self.restart_tried = False
             self.open_error = None
             self.blocked = False
+            # Running calls to the audio output, per thread (name, begin), for the supervision of
+            # the service: if one does not return, its thread holds the player lock, and whoever
+            # asked the player would hang likewise. last_block: last callback
+            self.calls = {}
+            self.last_block = 0.0
+            self._ran_out = None  # the stream whose end _run_out already waited for
+
+        @contextlib.contextmanager
+        def _call(self, name):
+            """Notes a call to the audio output in calls. start_stream itself calls stop_stream
+            on an underrun; then the outer one counts."""
+            me = threading.get_ident()
+            if me in self.calls:
+                yield
+                return
+            self.calls[me] = (name, time.monotonic())
+            try:
+                yield
+            finally:
+                self.calls.pop(me, None)
+
+        def _run_out(self):
+            """With an empty buffer the stream ends by itself (CallbackStop). Wait for that at
+            most FLUSH_DEADLINE, once per stream: a stop from outside at the same moment can hang
+            in Core Audio (standstill.py). Nothing can be heard during that time."""
+            stream = self.stream
+            done = getattr(self, "drain_event", None)
+            if stream is None or done is None or stream is self._ran_out:
+                return
+            self._ran_out = stream
+            if not done.wait(FLUSH_DEADLINE):
+                log.info("Stream does not end by itself after %g s, abort", FLUSH_DEADLINE)
+
+        def stop_stream(self, *, abort=False):
+            with self._call("abort" if abort else "stop"):
+                if not self.playing:
+                    # The callback has triggered the end already, say on an underrun
+                    self._run_out()
+                super().stop_stream(abort=abort)
+
+        def flush(self):
+            with self._call("abort"):
+                buffer = getattr(self, "audio_buffer", None)
+                if buffer is not None:
+                    with self.buffer_lock:
+                        buffer.clear()
+                    self._run_out()
+                super().flush()
 
         def _open(self):
             """Open the stream of the AudioPlayer; if that fails, restart PortAudio once per job
@@ -530,6 +659,8 @@ def with_volume(base):
                 self.restart_tried = True
                 if not self.restart(e):
                     raise
+                # The restart has its own deadline (PORTAUDIO_DEADLINE) and does not count here
+                self.calls[threading.get_ident()] = ("start", time.monotonic())
                 try:
                     super().start_stream()
                 except Exception as e2:  # as above, after the restart
@@ -561,7 +692,8 @@ def with_volume(base):
                         "factor": round(self.factor * self.fade, 3)}
             except Exception:  # every error of the measurement, the start comes first
                 pass
-            self._open()
+            with self._call("start"):
+                self._open()
             if first:
                 try:
                     stream = self.stream
@@ -573,6 +705,7 @@ def with_volume(base):
                     pass
 
         def callback(self, outdata, frames, time_info, status):
+            self.last_block = time.monotonic()
             if self.first_block is None:
                 # Only note times, nothing else, and never an exception: sounddevice creates the
                 # callback with error=paAbort, the stream would break off for all sessions
@@ -638,6 +771,11 @@ MICROPHONE_MAX_PRIORITY = 1800.0  # the same for questions, the youngest per sou
 # This old an interim sentence may be (field interim) when its turn comes; after that it
 # expires. As in the hook script, a test keeps both the same
 INTERIM_MAX = 20
+# Waiting for the result of a tool call (--until-result): distance between two looks into the
+# transcript and how much of the end the first look reads. The result stands there 0.03 to 0.12 s
+# after the answer (measured on Stimmwerk on 2026-12-23)
+RESULT_TICK = 0.1
+RESULT_WINDOW = 2 * 1024 * 1024
 # Level of an interim sentence (_level_match): target in dB against the loudness of the recording
 # of the voice, and the largest correction up and down. Measured on Stimmwerk on 2026-12-22 on
 # nine voices with 16 short sentences and five answers each, after 8 dB of gain: distance to the
@@ -1222,6 +1360,69 @@ def _chain_read(request: dict) -> tuple[str, int]:
     return ident, int(ms)
 
 
+class ResultReader:
+    """Searches the transcript of a session (one JSON line per entry) for the result of the tool
+    call ident (--until-result). The first call of read sees the last RESULT_WINDOW bytes, every
+    further one only what was added. The ID in the call itself or in a text does not count, with
+    from_ms (--result-from) neither does a result from before."""
+
+    def __init__(self, path: str, ident: str, from_ms: int = 0):
+        self.path = path
+        self.ident = ident
+        self.from_ms = from_ms
+        self._position: int | None = None
+        self._rest = b""  # last line, as long as its line end is missing
+
+    def read(self) -> str:
+        """"success" or "error" (is_error) as soon as the result stands there, else empty.
+        OSError if the file is missing."""
+        size = os.stat(self.path).st_size
+        if self._position is None or size < self._position:
+            self._position, self._rest = max(0, size - RESULT_WINDOW), b""
+        if size == self._position:
+            return ""
+        with open(self.path, "rb") as file:
+            file.seek(self._position)
+            new = file.read(size - self._position)
+        self._position += len(new)
+        *lines, self._rest = (self._rest + new).split(b"\n")
+        wanted = self.ident.encode()
+        for line in lines:
+            if wanted in line:
+                found = self._check(line)
+                if found:
+                    return found
+        return ""
+
+    def _check(self, line: bytes) -> str:
+        try:
+            entry = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            return ""  # also the cut-off first line of the window
+        msg = entry.get("message") if isinstance(entry, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list) or entry.get("type") != "user":
+            return ""
+        for block in content:
+            if (isinstance(block, dict) and block.get("type") == "tool_result"
+                    and block.get("tool_use_id") == self.ident
+                    and self._new_enough(entry)):
+                return "error" if block.get("is_error") else "success"
+        return ""
+
+    def _new_enough(self, entry: dict) -> bool:
+        """With from_ms an entry without a readable timestamp does not count: in doubt the
+        announcement sounds to the end."""
+        if not self.from_ms:
+            return True
+        try:
+            moment = datetime.datetime.fromisoformat(
+                str(entry.get("timestamp")).replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        return moment.timestamp() * 1000 >= self.from_ms
+
+
 @dataclass
 class Job:
     text: str
@@ -1286,6 +1487,9 @@ class Job:
     # this hit, and its end line then carries the reason superseded
     supersede_ms: int = 0
     superseded: bool = False
+    # Field subagent of the request: approval of a subagent. It can still be open when the main
+    # thread moves on; only a job that is marked the same way itself supersedes it
+    subagent: bool = False
     # Field interim of the request (start of the hook in epoch ms, 0 without): an interim sentence
     # before longer work. As long as it is not sounding, every job with supersede and every
     # younger interim sentence of its source ends it, and after INTERIM_MAX it expires
@@ -1293,6 +1497,17 @@ class Job:
     # Interim sentence, also a delivered one (there interim_ms stays 0): compute in one piece and
     # bring to the level of the answers (Service._level_match)
     level_match: bool = False
+    # Fields result_file and result_id of the request: the service waits for the result of the
+    # tool call (Service._result_await). settled carries the point in time of the find
+    # (time.monotonic), else it is empty; a continuation shares the list like abort
+    watched: bool = False
+    settled: list = field(default_factory=list)
+    # The plan contained a vocal sound (Service._with_vocals): short parts of sentences next to it
+    # need the filler sentence, also in a continuation in which no such sound is left
+    with_vocals: bool = False
+    # The request as it arrived, for the handover to a successor (Service._open_jobs); empty for
+    # a job that did not come over the protocol
+    request: dict = field(default_factory=dict)
 
     def over(self, round: int) -> bool:
         return self.round != round or self.abort.is_set()
@@ -1330,6 +1545,25 @@ class JobQueue(queue.Queue):
         ordered = sorted(self.queue, key=lambda a: (a.level, a.number))
         self.queue.clear()
         self.queue.extend(ordered)
+
+    def has_delivery(self) -> bool:
+        with self.mutex:
+            return any(a.target is not None for a in self.queue)
+
+    def delivery(self, timeout: float) -> Job:
+        """Like get, but only a delivered job. The others stay in their place, so that stop,
+        superseding and handover find them. queue.Empty after timeout seconds."""
+        end = time.monotonic() + timeout
+        with self.not_empty:
+            while True:
+                for i, job in enumerate(self.queue):
+                    if job.target is not None:
+                        del self.queue[i]
+                        return job
+                rest = end - time.monotonic()
+                if rest <= 0:
+                    raise queue.Empty
+                self.not_empty.wait(rest)
 
 
 @dataclass
@@ -1382,6 +1616,8 @@ class Service:
         # because two jobs of the same source overtook each other. Not via _stopped, that would
         # hit the superseding job too
         self._superseded: dict[str, int] = {}
+        # The same boundary for jobs with subagent; only one of the same kind sets it
+        self._superseded_subagent: dict[str, int] = {}
         # Stop comes from a connection thread, playback runs in the speaker thread;
         # without a lock both close the same stream (AttributeError in stop_stream).
         # Every access that starts or closes the stream therefore runs under it.
@@ -1391,6 +1627,7 @@ class Service:
         self.breath = "loading"  # "on", "missing", after an error "error", without model "unchecked"
         self.attenuate = None  # from breath.py, set after the model is loaded
         self.stock = stock.Stock(STOCK_DIR, STOCK_SWITCH)
+        self.vocals = vocals.Vocals()
         # State of the breath detection for the key in the stock, set with attenuate
         self.breath_ident = ""
         self._voice_lufs: dict[str, float | None] = {}  # loudness of the recording, _level_match
@@ -1433,19 +1670,54 @@ class Service:
         self.output_message = ""
         self.portaudio_restarts = 0
         self.portaudio_hung = False
+        self._portaudio_since = 0.0  # begin of the restart that hung (monotonic)
+        self._supervised = False  # _supervise is running
+        # Import of the audio output in a thread of its own (_sound_import): begin (monotonic, 0:
+        # not running), result, message and time of the last error. without_sound: the service is
+        # ready but has no player and serves only deliveries
+        self._sound_load = 0.0
+        self._sound_done = threading.Event()
+        self._sound_class: type | None = None
+        self._sound_error = ""
+        self._sound_error_time = 0.0
+        self.without_sound = False
+        # Whether coreaudiod responds; only the supervision calls round()
+        self.core_audio = standstill.CoreAudio(
+            [sys.executable, "-I", "-B", str(SCRIPT.with_name("microphone.py")), "--probe"])
+        # Supervision (_supervise, standstill.py): last progress of the speaker, accepted jobs
+        # without an end line (also those that wait for the player lock before the queue), time of
+        # the last stop for all, times of the restarts (epoch s) and what the predecessor left
+        # behind. exit_now can be swapped for the tests
+        self._progress = time.monotonic()
+        self._accepted: dict[int, Job] = {}
+        self._stop_all = -1.0
+        self._restarts: list[float] = []
+        self.recovered: dict | None = None
+        self.exit_now = os._exit
 
     # Network
-    def run(self) -> int:
+    def run(self, successor: bool = False) -> int:
+        """successor: a hanging service has started this one and frees the lock only with its
+        end; then it waits for that (SUCCESSOR_WAIT)."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # The lock belongs to the running service as long as it lives; the kernel frees it at
         # process end. A second start (two callers at once) ends here, and a leftover socket
         # without the lock is safely orphaned. The file hangs on self, because CPython would
         # otherwise close the descriptor by refcount and lose the lock.
-        self._lock = open(self.path.with_suffix(".lock"), "w")
-        if not file_lock.try_lock(self._lock):
-            self._lock.close()
-            log.info("Service already running: %s", self.path)
-            return 0
+        # Opened for appending, so that a second start does not delete the PID of the first one
+        self._lock = open(self.path.with_suffix(".lock"), "a+", encoding="utf-8")
+        deadline = time.monotonic() + (standstill.SUCCESSOR_WAIT if successor else 0.0)
+        while not file_lock.try_lock(self._lock):
+            if time.monotonic() >= deadline:
+                self._lock.close()
+                log.info("Service already running: %s", self.path)
+                return 0
+            time.sleep(0.05)
+        if not WINDOWS:
+            # For --quit when the service does not reply (standstill.service_pid)
+            self._lock.truncate(0)
+            self._lock.write(str(os.getpid()))
+            self._lock.flush()
         server = None
         try:
             # Inside try, so that an error while setting up (path too long, sandbox) also
@@ -1462,6 +1734,8 @@ class Service:
             self._state_report()
 
             threading.Thread(target=self._speaker, daemon=True).start()
+            self._take_from_predecessor()
+            threading.Thread(target=self._supervise, name="supervision", daemon=True).start()
             while not self.end.is_set():
                 try:
                     conn, _ = server.accept()
@@ -1483,11 +1757,18 @@ class Service:
             else:
                 self.path.unlink(missing_ok=True)
             self.state_file().unlink(missing_ok=True)
-            if self.player is not None:
-                self.player.flush()
+            player_free = self.player is None or _limited(self.player.flush, QUIT_PLAYER)
             if self.model is not None and hasattr(self.model, "release"):
                 # Windows: ends the decoder process and frees the graphics card
                 self.model.release()
+            if self._sound_load and not self._sound_done.wait(QUIT_PLAYER):
+                player_free = False
+            if not player_free:
+                # sys.exit would call Pa_Terminate via sounddevice and hang there likewise. The
+                # lock falls only with the process
+                log.error("Audio output does not respond after %g s, the service ends without it",
+                          QUIT_PLAYER)
+                self.exit_now(0)
             # Only after removing the socket: as long as the lock holds, no second service
             # starts that would still find the socket
             self._lock.close()
@@ -1541,8 +1822,12 @@ class Service:
                        "core": str(SCRIPT)}
             if self.pause:
                 content["microphone_busy"] = list(self.microphone_busy)
-            if self._output_failing():
-                content["output_failing"] = {"since_ms": self.output_since_ms,
+            hanging = self._standstill()
+            content["core_audio"] = core_audio = self._core_audio_status()
+            if hanging is not None or core_audio["hung"] or self._output_failing():
+                since = (_ms_epoch() - hanging["since_s"] * 1000 if hanging is not None
+                         else core_audio["since_ms"] or self.output_since_ms)
+                content["output_failing"] = {"since_ms": since,
                                              "failures_in_row": self.output_failures}
             target = self.state_file()
             new = target.with_name(f".{target.name}.{os.getpid()}")
@@ -1554,7 +1839,9 @@ class Service:
                 new.unlink(missing_ok=True)
 
     def _idle_over(self) -> bool:
-        return (not self.speaking and self.jobs.empty()
+        # If coreaudiod hangs, the service stays: a new one would not get to the sound, and with
+        # the end the message would disappear
+        return (not self.speaking and self.jobs.empty() and not self.core_audio.hung
                 and time.monotonic() - self.active > self.idle)
 
     def _core_replaced(self) -> bool:
@@ -1604,7 +1891,8 @@ class Service:
                     "queue": self.jobs.qsize(), "last_job": self.last,
                     "version": self.version, "core": str(SCRIPT), "breath": self.breath,
                     "microphone": self._microphone_status(), "project": self._speaking_project(),
-                    "output": self._output_status()}
+                    "output": self._output_status(), "standstill": self._standstill(),
+                    "core_audio": self._core_audio_status(), "recovered": self.recovered}
         if cmd == "stop":
             try:
                 source = _field(request, "source", str, "")
@@ -1613,7 +1901,10 @@ class Service:
                 return {"ok": False, "error": str(e)}
             return {"ok": True, "hit": self._stop(source, else_current)}
         if cmd == "quit":
-            self._stop()
+            if request.get("error_only") is True and self.state != "error":
+                return {"ok": False, "error": "The service has no load error"}
+            # Limited: if the audio output hangs, the player lock cannot be had
+            _limited(self._stop, QUIT_STOP)
             self.end.set()
             return {"ok": True}
         if cmd != "speak":
@@ -1639,10 +1930,16 @@ class Service:
             fixed = _field(request, "fixed", str, "").strip()
             supersede = _field(request, "supersede", int, 0)
             interim = _field(request, "interim", int, 0)
+            result_file = _field(request, "result_file", str, "")
+            result_id = _field(request, "result_id", str, "")
+            success_only = _field(request, "success_only", bool, False)
+            result_from = _field(request, "result_from", int, 0)
+            subagent = _field(request, "subagent", bool, False)
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": str(e)}
-        if supersede < 0 or interim < 0:
-            return {"ok": False, "error": "supersede and interim must not be negative"}
+        if supersede < 0 or interim < 0 or result_from < 0:
+            return {"ok": False, "error": "supersede, interim and result_from must not be "
+                                          "negative"}
         if deliver and (wait or conn is None):
             return {"ok": False, "error": "deliver does not work together with wait"}
         if WINDOWS and not deliver:
@@ -1668,14 +1965,21 @@ class Service:
                   project=project, origin=origin, fixed_text=fixed,
                   supersede_ms=supersede if source else 0,
                   interim_ms=interim if source and not deliver else 0,
-                  level_match=bool(interim and source))
+                  level_match=bool(interim and source), subagent=subagent,
+                  watched=bool(result_file and result_id) and not deliver,
+                  request=request)
+        self._accepted[id(job)] = job
         self._received_report(job, request)
         if job.supersede_ms or job.interim_ms:
             # Before queueing: the new job thus does not stand among the hit ones
             self._supersede(job)
         if deliver:
             return self._deliver(job, conn)
-        self.jobs.put(job)
+        self._enqueue(job)
+        if job.watched:
+            threading.Thread(target=self._result_await, name="result", daemon=True,
+                             args=(job, ResultReader(result_file, result_id, result_from),
+                                   success_only)).start()
         if wait:
             while not job.done.wait(1.0):
                 if self.end.is_set():
@@ -1683,11 +1987,21 @@ class Service:
             return {"ok": True, "job": job.result}
         return {"ok": True, "queue": self.jobs.qsize()}
 
+    def _enqueue(self, job: Job) -> None:
+        self.jobs.put(job)
+        if self.state == "error":
+            # The loading failed since the check in _handle: the speaker has ended and may have
+            # emptied the queue already, the job would stay in it forever
+            self._stop()
+
     def _deliver(self, job: Job, conn: socket.socket) -> None:
         """Send the header line, queue the job and keep the connection open until the
         speaker has sent the audio. Then _connection closes it, and the caller sees from the
         end of file that nothing more comes."""
         header = {"ok": True, "format": "s16le", "rate": qwen.SAMPLE_RATE, "channels": 1}
+        final = job.request.get("final") is True
+        if final:
+            header["final"] = True  # an older service does not know the field
         try:
             conn.sendall((json.dumps(header) + "\n").encode())
         except OSError:
@@ -1696,10 +2010,15 @@ class Service:
         # A chunk of audio can take longer than the 10 s for requests, and sendall
         # waits as long as the caller does not read
         conn.settimeout(DELIVER_TIMEOUT)
-        self.jobs.put(job)
+        self._enqueue(job)
         while not job.done.wait(1.0):
             if self.end.is_set():
                 break
+        if final and job.done.is_set() and not job.result.get("aborted"):
+            try:
+                conn.sendall(FINAL)
+            except OSError:
+                pass  # the caller is gone
         return None
 
     # Timing points of the chain: per job one line at receipt and exactly one at the end, also
@@ -1717,6 +2036,10 @@ class Service:
             values["supersede"] = True
         if job.interim_ms:
             values["interim"] = True
+        if job.subagent:
+            values["subagent"] = True
+        if job.watched:
+            values["watched"] = True
         if job.chain:
             values["chain"] = job.chain
             values["client_ms"] = job.received_ms - job.chain_call_ms
@@ -1728,17 +2051,23 @@ class Service:
 
     def _end(self, job: Job, reason: str, values: dict | None = None) -> None:
         """End line Job with reason (done, aborted, paused, silent, stopped, superseded, expired,
-        error), at most once per job; values come first (a finished job has its times as
-        before). A superseded job reports superseded instead of aborted or stopped; if it still
-        played to the end, it stays done."""
+        error, handed_over), at most once per job; values come first (a finished job has its
+        times as before). A superseded job reports superseded instead of aborted or stopped; if
+        it still played to the end, it stays done. If the result of its call ended it, settled
+        stands there too, and result_ms says when it was found."""
         if job.end_reported:
             return
         job.end_reported = True
-        if job.superseded and reason in ("aborted", "stopped"):
+        self._accepted.pop(id(job), None)
+        if (job.superseded or job.settled) and reason in ("aborted", "stopped"):
             reason = "superseded"
+        if job.settled:
+            job.times.setdefault("result", job.settled[0])
         job.times.setdefault("end", time.monotonic())
         line = dict(values or {})
         line.update({"nr": job.nr, "reason": reason, "received_ms": job.received_ms})
+        if job.settled and reason == "superseded":
+            line["settled"] = True
         if job.chain:
             line["chain"] = job.chain
         if job.continuation:
@@ -1811,6 +2140,12 @@ class Service:
         # Everything under the player lock: the speaker queues audio only under it and checks
         # then whether its job is over. Without it the speaker could start the next job
         # between marking and flush, and the flush hit that job's audio
+        # The time already before it: if the audio output hangs, this stop does not get the lock,
+        # and the successor would otherwise speak what the user has stopped (_open_jobs)
+        if source:
+            self._stopped[source] = time.monotonic()
+        else:
+            self._stop_all = time.monotonic()
         with self._player_lock:
             if source:
                 # The time first: a job the speaker has already taken from the queue but not
@@ -1854,7 +2189,10 @@ class Service:
                         # It shares the result with the original, which did not say aborted
                         # yet; --wait would otherwise report a finished answer
                         queued.result["aborted"] = True
-                    # After a load error this stop empties the queue
+                    # After a load error this stop empties the queue; with the reason, otherwise
+                    # --wait would take the job for stopped
+                    if self.state == "error":
+                        queued.result["error"] = self.error
                     self._end(queued, "error" if self.state == "error" else "stopped")
                     queued.done.set()
                 current = self.current
@@ -1883,11 +2221,14 @@ class Service:
         shares abort with its original.
         Older interim sentences of the source end likewise, but only as long as they are not
         sounding: the short sentence would otherwise end in the middle of a word. If new is an
-        interim sentence itself, it hits only older interim sentences; an open question stays."""
+        interim sentence itself, it hits only older interim sentences; an open question stays.
+        The approval of a subagent (subagent) stays if new comes from the main thread: the
+        subagent may still be waiting."""
         source, moment = new.source, new.created_ms
         only_interim = not new.supersede_ms
-        if not only_interim and moment > self._superseded.get(source, 0):
-            self._superseded[source] = moment
+        if not only_interim:
+            for limit in (self._superseded, *([self._superseded_subagent] if new.subagent else [])):
+                limit[source] = max(moment, limit.get(source, 0))
         hit = 0
         with self._player_lock:
             with self.jobs.mutex:
@@ -1901,7 +2242,8 @@ class Service:
                 if job.interim_ms:
                     if "enqueued" in job.times:
                         continue  # sounding already; set under the player lock
-                elif only_interim or not job.priority:
+                elif (only_interim or not job.priority
+                        or (job.subagent and not new.subagent)):
                     continue
                 job.superseded = True
                 job.abort.set()
@@ -1910,6 +2252,41 @@ class Service:
                     self.player.flush()
         if hit:
             log.info("%d job(s) of the same source superseded", hit)
+
+    def _result_await(self, job: Job, reader: ResultReader,
+                      success_only: bool) -> None:
+        """A thread of its own per job with --until-result: ends it as soon as the result of its
+        call stands in the transcript. Ends with the job; also with the service and after a load
+        error, because then nobody sets done any more. Only the result found makes the job
+        silent: if the file is not readable, it plays to the end, likewise with success_only
+        after an error."""
+        while not self.end.is_set() and self.state != "error":
+            try:
+                found = reader.read()
+            except (OSError, ValueError) as e:
+                log.error("Transcript not readable (%s), job %d plays to the end",
+                          type(e).__name__, job.nr)
+                return
+            if found:
+                if found == "success" or not success_only:
+                    self._settle(job)
+                return
+            if job.done.wait(RESULT_TICK):
+                return
+
+    def _settle(self, job: Job) -> None:
+        """End exactly this job, whether it waits, is fetched or sounds. Under the player lock
+        like _supersede. flush only if it plays itself or its continuation; that is another
+        object, therefore the comparison via the shared abort."""
+        with self._player_lock:
+            if job.done.is_set() or job.over(self.round):
+                return
+            job.settled.append(time.monotonic())
+            job.abort.set()
+            current = self.current
+            if (current is not None and current.abort is job.abort
+                    and self.player is not None):
+                self.player.flush()
 
     def _interim_expired(self, job: Job) -> bool:
         """Whether an interim sentence is too old to sound any more (INTERIM_MAX)."""
@@ -1964,8 +2341,9 @@ class Service:
         self.current = job
         if job.source and job.received <= self._stopped.get(job.source, -1.0):
             job.abort.set()
+        limit = self._superseded_subagent if job.subagent else self._superseded
         if ((job.priority or job.interim_ms) and job.source
-                and job.created_ms < self._superseded.get(job.source, 0)):
+                and job.created_ms < limit.get(job.source, 0)):
             # A younger job of the same source has superseded it already
             job.superseded = True
             job.abort.set()
@@ -1990,7 +2368,9 @@ class Service:
             # Heavy imports only here: the socket is already up, and the caller does not
             # have to wait for loading. On Windows the service does not play itself
             if not WINDOWS:
-                from mlx_audio.tts.audio_player import AudioPlayer
+                # The package here, so that not two threads import it at the same time
+                import mlx_audio.tts  # noqa: F401
+                self._sound_import()
 
             model = self.model = qwen.load_tts_model()
         except Exception as e:  # every loading error should reach the caller
@@ -2008,36 +2388,37 @@ class Service:
                              if self.attenuate is not None else None)
         self.stream_on = stream_possible()
         self.after_load = True
-        self.load_time = time.monotonic() - start
         if not WINDOWS:
-            choose_output()
-            self.player = with_volume(AudioPlayer)(sample_rate=qwen.SAMPLE_RATE)
-            self.player.restart = self._portaudio_restart
-            self.player.opened = self._output_opened
-            threading.Thread(target=self._volume_watch, daemon=True).start()
-            if self.platform == "darwin":
-                # Loads microphone.py in its own thread; the speaker never asks Core Audio itself
-                if self._microphone_load() is not None:
-                    threading.Thread(target=self._microphone_watch, daemon=True).start()
-            else:
-                self.microphone_state = "unknown"
+            self._sound_await()
+            self.without_sound = not self._player_build()
+        self.load_time = time.monotonic() - start
         self.state = "ready"
         self._state_report()
-        log.info("Model loaded in %.1f s, streaming %s", self.load_time,
-                 "on" if self.stream_on else "off")
+        log.info("Model loaded in %.1f s, streaming %s%s", self.load_time,
+                 "on" if self.stream_on else "off",
+                 ", still without audio output, only deliveries" if self.without_sound else "")
 
         # Per voice (ref_audio, ref_text, additional references from qwen.load_manners)
         refs: dict[str, tuple] = {}
         while not self.end.is_set():
             if self._microphone_holds():
                 continue
+            if self.without_sound and self._player_build():
+                self.without_sound = False
+                self._state_report()
+                log.info("Audio output loaded, local jobs run")
             try:
-                job = self.jobs.get(timeout=1.0)
+                if self.without_sound:
+                    self._without_sound_clean_up()
+                    job = self.jobs.delivery(timeout=WITHOUT_SOUND_ROUND)
+                else:
+                    job = self.jobs.get(timeout=1.0)
             except queue.Empty:
                 continue
             # Timing points: fetched at the first fetching, microphone after the putting back
             # that lets it through (back counts the rounds before), takeover after that
             job.times.setdefault("fetched", time.monotonic())
+            self._progress = time.monotonic()
             self.in_progress = job
             # A muted project before putting back: otherwise it would wait out the pause while
             # the microphone is busy and then expire
@@ -2067,6 +2448,13 @@ class Service:
                 job.times["begin"] = job.begin
                 if job.fixed_text and job.plan is None:
                     job.plan = self._plan_with_stock(job)
+                if job.plan is None and vocals.VOCAL.search(job.text):
+                    job.plan = self._with_vocals(job, job.text)
+                    if not job.plan and job.target is not None:
+                        # Only a vocal sound the voice does not have: a breath of silence, because
+                        # a player without input ends with an error
+                        job.plan = [("", True, np.zeros(qwen.SAMPLE_RATE // 10, np.float32))]
+                        job.announce = ""
                 if job.plan is not None:
                     job.plan = plan_with_announcement(job, self.last_source,
                                                       self._stock_for(job))
@@ -2106,14 +2494,252 @@ class Service:
                     job.done.set()
                 self._state_report()
 
+    # Loading the audio output, separately from the model
+    def _sound_import(self) -> None:
+        """Import AudioPlayer in a thread of its own. It pulls in sounddevice, and that import
+        calls Pa_Initialize: if coreaudiod hangs, it does not return. Model and breath do not need
+        it. Result and end stand in fields of their own, not in sys.modules, because a half-loaded
+        module stands there too."""
+        self._sound_error = ""
+        self._sound_done.clear()
+        self._sound_load = time.monotonic()
+
+        def load() -> None:
+            try:
+                from mlx_audio.tts.audio_player import AudioPlayer
+                choose_output()
+                self._sound_class = AudioPlayer
+            # Broad: without PortAudio (OSError), without the package or with an error from
+            # PortAudio the reason should reach the local jobs, the thread otherwise ends silently
+            except Exception as e:
+                self._sound_error = f"Audio output not loadable: {e}"
+                self._sound_error_time = time.monotonic()
+                if self.output_since_ms is None:
+                    self.output_since_ms = _ms_epoch()
+                log.error("%s; deliveries to other devices go on", self._sound_error)
+            finally:
+                self._sound_load = 0.0
+                self._sound_done.set()
+
+        threading.Thread(target=load, name="sound", daemon=True).start()
+
+    def _sound_await(self) -> None:
+        """After the model wait for the import at most until SOUND_WAIT after its begin, so that
+        the order stays at a normal start; a delivery does not need it."""
+        deadline = self._sound_load + standstill.SOUND_WAIT
+        while (not self._sound_done.wait(0.05) and time.monotonic() < deadline
+               and not self.end.is_set() and not self.jobs.has_delivery()):
+            pass
+
+    def _player_build(self) -> bool:
+        """Create the player together with its watches as soon as the import is done. Not yet as
+        long as coreaudiod hangs or a probe is open: on 2026-12-24 (on Stimmwerk) the import came
+        back without it responding again, and the first job would then hang in the player."""
+        if not self._sound_done.is_set() or self._sound_class is None or self.core_audio.open():
+            return False
+        self.player = with_volume(self._sound_class)(sample_rate=qwen.SAMPLE_RATE)
+        self.player.restart = self._portaudio_restart
+        self.player.opened = self._output_opened
+        if not self.output_failures:
+            self.output_since_ms = None
+        if self.platform == "darwin" and self.core_audio.hung is None:
+            self.core_audio.healthy()
+        threading.Thread(target=self._volume_watch, daemon=True).start()
+        if self.platform == "darwin":
+            # Loads microphone.py in its own thread; the speaker never asks Core Audio itself
+            if self._microphone_load() is not None:
+                threading.Thread(target=self._microphone_watch, daemon=True).start()
+        else:
+            self.microphone_state = "unknown"
+        return True
+
+    def _without_sound_clean_up(self) -> None:
+        """Local jobs as long as the player is missing: end stopped ones, let those that are too
+        old expire (_waiting_clean_up). If coreaudiod hangs, one with --wait ends at once with an
+        error, otherwise the caller would wait for minutes. If the import failed, all that came
+        before it end with the reason; a later job triggers a new attempt, as a new service does
+        otherwise after a load error."""
+        self._waiting_clean_up(local_only=True)
+        with self.jobs.mutex:
+            local = [a for a in self.jobs.queue if a.target is None]
+        if self._sound_error and self._sound_done.is_set():
+            gone = [a for a in local if a.received <= self._sound_error_time]
+            reason = self._sound_error
+            if len(gone) < len(local):
+                self._sound_import()
+        elif self.core_audio.hung:
+            gone = [a for a in local if a.request.get("wait") is True]
+            reason = "Core Audio does not respond, nothing plays here"
+        else:
+            return
+        with self.jobs.mutex:
+            # A stop for all may have fetched and ended them meanwhile
+            gone = [a for a in gone if any(a is b for b in self.jobs.queue)]
+            stays = [a for a in self.jobs.queue if not any(a is b for b in gone)]
+            self.jobs.queue.clear()
+            self.jobs.queue.extend(stays)
+        for a in gone:
+            a.result.update({"aborted": True, "error": reason})
+            self._end(a, "error")
+            a.done.set()
+
+    def _core_audio_status(self) -> dict:
+        """hung: true, false (has responded) or null (not checked or unknown)."""
+        state = self.core_audio
+        hung, since = state.hung, state.since
+        return {"hung": hung,
+                "since_ms": (_ms_epoch() - round((time.monotonic() - since) * 1000)
+                             if hung else None)}
+
+    def _core_audio_suspicion(self) -> float:
+        """Since when something points to a hanging coreaudiod (monotonic), else 0: the import of
+        the audio output takes longer than SOUND_WAIT, or it counts as failing."""
+        now = time.monotonic()
+        if (begin := self._sound_load) and now - begin >= standstill.SOUND_WAIT:
+            return begin
+        return now if self._output_failing() else 0.0
+
     # Audio output (OUTPUT_RESTART, OUTPUT_FAILING_AFTER)
     def _output_failing(self) -> bool:
-        return self.output_failures >= OUTPUT_FAILING_AFTER
+        return bool(self._sound_error) or self.output_failures >= OUTPUT_FAILING_AFTER
 
     def _output_status(self) -> dict:
         return {"failing": self._output_failing(), "failures_in_row": self.output_failures,
-                "since_ms": self.output_since_ms, "message": self.output_message,
-                "restarts": self.portaudio_restarts, "hung": self.portaudio_hung}
+                "since_ms": self.output_since_ms,
+                "message": self._sound_error or self.output_message,
+                "restarts": self.portaudio_restarts,
+                "hung": self.portaudio_hung or self._standstill() is not None}
+
+    # Supervision of a service that stands still (standstill.py)
+    def _standstill(self, deadline: float = standstill.CALL_REPORT) -> dict | None:
+        """Whether the service stands still: {"call", "since_s"}, else None. call names the call
+        to the audio output that has not returned for deadline seconds (start, stop, abort),
+        "restart" if that of PortAudio hung (it has already waited with PORTAUDIO_DEADLINE), or
+        "job" if the running job has made no progress for PROGRESS_DEADLINE. An import of the
+        audio output that hangs does not belong to it: the service works on, and a new one would
+        hang likewise (_core_audio_suspicion). Takes no lock, because the hanging thread holds
+        that of the player right now. A job that waits for the lock of the device or the end of
+        the pause does not stand still; for a delivered one the caller decides how fast it goes
+        (DELIVER_TIMEOUT)."""
+        now = time.monotonic()
+        if self.portaudio_hung:
+            return {"call": "restart", "since_s": round(now - self._portaudio_since)}
+        calls = getattr(self.player, "calls", None)
+        if isinstance(calls, dict):
+            for name, begin in list(calls.values()):
+                if now - begin >= deadline:
+                    return {"call": name, "since_s": round(now - begin)}
+        job = self.in_progress
+        if job is None or job.target is not None or job.waiting or self.pause:
+            return None
+        block = getattr(self.player, "last_block", 0.0)
+        last = max(self._progress, block if isinstance(block, float) else 0.0)
+        if now - last >= standstill.PROGRESS_DEADLINE:
+            return {"call": "job", "since_s": round(now - last)}
+        return None
+
+    def _supervise(self) -> None:
+        """A thread of its own as long as the service runs: reports a standstill in the state file
+        (symbol of the app) and restarts the service from CALL_DEADLINE on (_recover). On macOS it
+        also asks whether coreaudiod responds as soon as something speaks against it, and only
+        reports."""
+        reported = False
+        core_audio = self.core_audio.hung
+        self._supervised = True
+        while not self.end.wait(standstill.ROUND):
+            state = self._standstill()
+            hanging = state is not None
+            if self.platform == "darwin":
+                self.core_audio.round(self._core_audio_suspicion())
+            if hanging != reported or self.core_audio.hung is not core_audio:
+                reported, core_audio = hanging, self.core_audio.hung
+                self._state_report()
+            finding = self._standstill(standstill.CALL_DEADLINE) if hanging else None
+            if finding is not None:
+                self._recover(finding)
+
+    def _open_jobs(self) -> list[dict]:
+        """Requests of the jobs the successor should speak, in the order of their receipt: what
+        waits, also before the queue for the player lock. Not among them are stopped and
+        superseded ones and delivered ones, whose connection ends with this process. The running
+        one only if no block of it was at the device yet, and only once: it could trigger the
+        standstill itself. Muted projects, solo and old interim sentences the successor sorts out
+        as usual; priority and superseding act there via the same fields."""
+        with self.jobs.mutex:
+            everything = {id(a): a for a in self.jobs.queue}
+        everything.update({id(a): a for a in list(self._accepted.values())})
+        running = self.in_progress
+        if running is not None:
+            everything[id(running)] = running
+        open_ones = []
+        for a in sorted(everything.values(), key=lambda a: a.received):
+            if (not a.request or a.target is not None or a.end_reported or a.over(self.round)
+                    or a.received <= self._stop_all
+                    or (a.source and a.received <= self._stopped.get(a.source, -1.0))):
+                continue
+            request = {**a.request, "wait": False, "deliver": False}
+            if a is running:
+                if (getattr(self.player, "first_block", None) is not None
+                        or request.get("repeated")):
+                    continue
+                request["repeated"] = True
+            if a.continuation:
+                request["text"] = a.text  # only the rest that has not sounded yet
+            open_ones.append(request)
+            self._end(a, "handed_over")
+        if running is not None:
+            self._end(running, "aborted")  # without effect if it is handed over
+        return open_ones
+
+    def _recover(self, finding: dict) -> None:
+        """The service stands still: trace, waiting jobs to a successor, then the end without
+        cleaning up. No other way is left (standstill.py). After RESTART_MAX restarts within
+        RESTART_WINDOW no successor starts any more; the handover is then taken by the service
+        that the next job starts."""
+        log.error("Service stands still for %d s (%s), %d job(s) open; trace, then "
+                  "restart", finding["since_s"], finding["call"], len(self._accepted))
+        file = standstill.trace(LOG_DIR)
+        # sample takes seconds: if the call came loose meanwhile, it goes on without a restart
+        if self.end.is_set() or self._standstill(standstill.CALL_DEADLINE) is None:
+            log.warning("The call returned after all, no restart")
+            return
+        now = time.time()
+        earlier = [t for t in self._restarts if 0 <= now - t < standstill.RESTART_WINDOW]
+        open_ones = self._open_jobs()
+        standstill.hand_over(self.path, {
+            "jobs": open_ones, "last_source": self.last_source,
+            "restarts": [*earlier, now],
+            "recovered": {"time_ms": _ms_epoch(), "call": finding["call"],
+                          "trace": str(file) if file is not None else ""}})
+        self.path.unlink(missing_ok=True)
+        self.state_file().unlink(missing_ok=True)
+        if len(earlier) >= standstill.RESTART_MAX:
+            log.error("Already %d restarts in %g min, the next job starts the service",
+                      len(earlier), standstill.RESTART_WINDOW / 60)
+        else:
+            try:
+                with open(DEFAULT_LOG, "a", encoding="utf-8") as log_file:
+                    _service_process(log_file, self.idle)
+                log.warning("Successor started, %d job(s) handed over", len(open_ones))
+            except OSError as e:
+                log.error("Successor cannot be started: %s", e)
+        self.exit_now(standstill.EXIT_RC)
+
+    def _take_from_predecessor(self) -> None:
+        """Accept again what a hanging predecessor left behind."""
+        content = standstill.take_over(self.path)
+        if not content:
+            return
+        self._restarts = [t for t in content.get("restarts") or [] if isinstance(t, float)]
+        self.last_source = str(content.get("last_source") or "")
+        recovered = content.get("recovered")
+        self.recovered = recovered if isinstance(recovered, dict) else None
+        jobs = content.get("jobs") or []
+        log.info("Predecessor hung, %d job(s) taken over", len(jobs))
+        for request in jobs:
+            reply = self._handle(request)
+            if not (reply or {}).get("ok"):
+                log.error("Job taken over was rejected: %s", (reply or {}).get("error"))
 
     def _output_failed(self, error: Exception) -> None:
         """In the speaker thread: a local job ended because no stream could be opened, not even
@@ -2169,11 +2795,16 @@ class Service:
         thread.start()
         thread.join(PORTAUDIO_DEADLINE)
         if thread.is_alive():
+            self._portaudio_since = start
             self.portaudio_hung = True
             if self.player is not None:
                 self.player.blocked = True
             log.error("PortAudio does not answer after %g s; the service opens no stream any "
-                      "more, speak.sh --quit restarts it", PORTAUDIO_DEADLINE)
+                      "more", PORTAUDIO_DEADLINE)
+            if self._supervised:
+                # The supervision restarts the service (_recover). Until then the job stays in
+                # progress, so that the successor speaks it; if it does not come, it ends as error
+                self.end.wait(standstill.SUPERVISION_WAIT)
             return False
         if result[0] is not None:
             log.error("PortAudio not restarted: %s", result[0])
@@ -2220,18 +2851,47 @@ class Service:
             log.info("Stock: fixed part not in the text")
             return None
         before = job.text[:position].strip()
-        after = chunks(job.text[position + len(fixed):].strip())
+        # Vocal sounds only before it, in the text of the marker; after it follows the wording of
+        # a question
+        after = chunks(vocals.remove(job.text[position + len(fixed):]).strip())
         if after and len(after[0][0]) < SHORT_ALONE:
             return None
-        front = chunks(before) if before else []
-        if front:
-            front[-1] = (front[-1][0], False)
+        front = self._with_vocals(job, before, True) if before else []
         parts = chunks(fixed)
         if after:
             parts[-1] = (parts[-1][0], False)
         lead_in = not front
         return [*front, *(self._fixed_chunk(job, sentence, paragraph_end, lead_in and not i)
                           for i, (sentence, paragraph_end) in enumerate(parts)), *after]
+
+    def _with_vocals(self, job: Job, text: str, more: bool = False) -> list[tuple]:
+        """Plan for text like chunks, every vocal sound in it as a chunk of its own with finished
+        audio including the pause (vocals.py). A sound in the middle of a sentence splits it
+        without a paragraph pause coming into being. more: something follows text, the last pause
+        is then that between sentences."""
+        parts = vocals.split(text, lambda name: self.vocals.sound(job.voice, name))
+        plan: list[tuple] = []
+        for i, part in enumerate(parts):
+            after = parts[i + 1] if i + 1 < len(parts) else None
+            if isinstance(part, str):
+                sentences = chunks(part)
+                if sentences and (more if after is None else not vocals.ends_with_paragraph(part)):
+                    sentences[-1] = (sentences[-1][0], False)
+                plan += sentences
+                continue
+            name, sound = part
+            job.with_vocals = True
+            count = job.measurement.setdefault("vocals", {})
+            count[name] = count.get(name, 0) + 1
+            sound = amplify(sound, job.louder + self._level_match(sound, job.voice, VOCAL_MAX))
+            paragraph_end = (not more if after is None
+                             else isinstance(after, str) and vocals.begins_with_paragraph(after))
+            pause = np.zeros(int(qwen.SAMPLE_RATE * (PAUSE_PARAGRAPH if paragraph_end
+                                                     else VOCAL_PAUSE)), np.float32)
+            # An array of its own per sound: _pause recognizes chunks in the buffer by identity
+            plan.append((f"[{name}]", paragraph_end,
+                         np.ascontiguousarray(np.concatenate([sound, pause]), np.float32)))
+        return plan
 
     def _stock_for(self, job: Job):
         """For plan_with_announcement: the joined chunk "Announcement Sentence" always stands in
@@ -2338,6 +2998,7 @@ class Service:
                 _end_hung(content)
                 time.sleep(LOCK_ROUND)
         finally:
+            self._progress = time.monotonic()
             job.waiting = False
         if (waited := time.monotonic() - begin) >= LOCK_ROUND:
             log.info("Waited %.1f s for the player lock", waited)
@@ -2425,8 +3086,9 @@ class Service:
             project=job.project, origin=job.origin, fixed=job.fixed, nr=job.nr,
             chain=job.chain, chain_call_ms=job.chain_call_ms,
             received_ms=job.received_ms, supersede_ms=job.supersede_ms,
-            interim_ms=job.interim_ms,
-            level_match=job.level_match)
+            interim_ms=job.interim_ms, subagent=job.subagent,
+            level_match=job.level_match, settled=job.settled,
+            with_vocals=job.with_vocals, request=job.request)
         # Queue first, then mark as paused: otherwise nobody would set done if something went
         # wrong in between
         self.jobs.put(continuation)
@@ -2662,6 +3324,7 @@ class Service:
             # The lock first: whoever sees pause False finds it free already
             self.device_lock.release("pause")
             with self._player_lock:
+                self._progress = time.monotonic()
                 self.pause = False
                 if self.player is not None and hasattr(self.player, "fade"):
                     self.player.fade = 1.0
@@ -2694,6 +3357,11 @@ class Service:
         wait longer than MICROPHONE_MAX. Questions (level PRIORITY) only after
         MICROPHONE_MAX_PRIORITY, and only the youngest per source: so the queue empties even if
         the microphone stays busy."""
+        self._waiting_clean_up()
+
+    def _waiting_clean_up(self, local_only: bool = False) -> None:
+        """Rules of _pause_clean_up. local_only: without a player (_without_sound_clean_up), there
+        deliveries run and do not expire."""
         now = time.monotonic()
         gone, expired = [], []
         with self.jobs.mutex:
@@ -2702,6 +3370,8 @@ class Service:
                 if a.level == PRIORITY and a.number > getattr(youngest.get(a.source), "number", 0):
                     youngest[a.source] = a
             for a in self.jobs.queue:
+                if local_only and a.target is not None:
+                    continue
                 if a.over(self.round) or (
                         a.source and a.received <= self._stopped.get(a.source, -1.0)):
                     gone.append(a)
@@ -2715,7 +3385,8 @@ class Service:
             for a in gone:
                 self.jobs.queue.remove(a)
         for a in expired:
-            log.info("Job expired after %.0f s of pause: %.60s", now - a.waiting_since, a.text)
+            log.info("Job expired after %.0f s %s: %.60s", now - a.waiting_since,
+                     "without audio output" if local_only else "of pause", a.text)
             # Before _take, which would report stopped otherwise; one end line per job
             self._end(a, "expired")
         for a in gone:
@@ -2755,10 +3426,13 @@ class Service:
         recording = (ref_audio, ref_text)
         choice = ["recording"] * len(plan)
         if manners and not job.level_match:
-            choice = [("recording" if e[0] in job.fixed else m) for e, m
-                      in zip(plan, qwen.choose_manners([e[0] for e in plan], manners),
-                             strict=True)]
-            job.measurement["manners"] = {m: choice.count(m) for m in dict.fromkeys(choice)}
+            # A vocal sound does not count, it is not computed
+            spoken = [i for i, e in enumerate(plan) if not vocals.is_vocal(e)]
+            for i, m in zip(spoken, qwen.choose_manners([plan[i][0] for i in spoken],
+                                                        manners), strict=True):
+                choice[i] = "recording" if plan[i][0] in job.fixed else m
+            choice = [choice[i] if i in spoken else "" for i in range(len(plan))]
+            job.measurement["manners"] = {m: choice.count(m) for m in dict.fromkeys(choice) if m}
         # Per sentence in the buffer: [audio, sentence, paragraph_end, taken_back, marked for
         # the pause], for _pause and LAST_PCM (what the speaker gets). On the service, so that
         # the watch of the microphone can mark at the begin of the pause (_buffer_take_back)
@@ -2786,9 +3460,23 @@ class Service:
             job.measurement["stream_factor"] = round(factor, 2)
         for i, entry in enumerate(plan):
             sentence, paragraph_end = entry[0], entry[1]
-            ref_audio, ref_text = recording if choice[i] == "recording" else manners[choice[i]]
-            # Audio of a sentence that _pause took back from the buffer computed already
+            self._progress = time.monotonic()
+            ref_audio, ref_text = (recording if choice[i] in ("recording", "")
+                                   else manners[choice[i]])
+            # Audio of a vocal sound or of a sentence that _pause took back from the buffer
+            # computed already
             precomputed = entry[2] if len(entry) > 2 else None
+            is_vocal = vocals.is_vocal(entry)
+            after_vocal = i > 0 and vocals.is_vocal(plan[i - 1])
+            short = (job.with_vocals and precomputed is None and len(sentence) < SHORT_ALONE
+                     and sentence not in job.fixed)
+            if paragraph_end:
+                pause = PAUSE_PARAGRAPH
+            elif (i + 1 < len(plan) and vocals.is_vocal(plan[i + 1])
+                    and not sentence.endswith((".", "!", "?", "…"))):
+                pause = VOCAL_PAUSE  # in the middle of a sentence
+            else:
+                pause = PAUSE_SENTENCE
             if job.target is None and _muted():
                 # Also for a job that arrived after the stop of the mute switch
                 log.info("Muted, job ended without sound")
@@ -2801,9 +3489,10 @@ class Service:
             if (i and may_pause and self._priority_waiting(job)
                     and self._pause(job, plan[i:], enqueued)):
                 break
-            if stream and precomputed is None and sentence not in job.fixed:
+            if stream and precomputed is None and sentence not in job.fixed and not short:
                 g = self._stream(model, job, sentence, paragraph_end, ref_audio, ref_text,
-                                 enqueued, plan[i + 1:], attenuate is not None)
+                                 enqueued, plan[i + 1:], attenuate is not None, pause,
+                                 after_vocal)
                 compute += g.compute
                 breath += g.breath
                 computed_s += g.computed_s
@@ -2823,11 +3512,24 @@ class Service:
             raw = None  # computed fixed chunk without pause, for the stock
             if precomputed is not None:
                 audio = precomputed
+                if (is_vocal and "computed" not in job.times
+                        and LAST_PCM.with_name(DUCK).exists()):
+                    audio = np.concatenate([np.zeros(int(qwen.SAMPLE_RATE * DUCK_LEAD_IN),
+                                                     np.float32), audio])
             else:
                 t = time.monotonic()
                 audio = None
                 try:
-                    for _ in range(qwen.MAX_ATTEMPTS):
+                    if short:
+                        audio = vocals.speak_short(
+                            lambda text, r=ref_audio, w=ref_text: (
+                                None if job.over(self.round) else qwen.synthesize_chunk(
+                                    model, text, r, w, abort=job.abort)), sentence)
+                        if audio is None:
+                            log.info("Filler sentence cannot be cut off, without it: %.40s",
+                                     sentence)
+                    for _ in range(qwen.MAX_ATTEMPTS if audio is None else 0):
+                        self._progress = time.monotonic()
                         audio = qwen.synthesize_chunk(model, sentence, ref_audio, ref_text,
                                                       abort=job.abort)
                         if audio is not None:
@@ -2867,13 +3569,12 @@ class Service:
                 audio = postprocess(audio, job.tempo, db, path)
                 if sentence in job.fixed:
                     raw = audio
-                if "computed" not in job.times:
+                if "computed" not in job.times or after_vocal:
                     # Before the first sound lie about 0.4 s of silence in the median, which count
                     # until the first sound. Shortened like a recording in the stock, only in the
-                    # first chunk: in the later ones the silence belongs to the rhythm between the
-                    # sentences
+                    # first chunk and after a vocal sound: in the others the silence belongs to the
+                    # rhythm between the sentences
                     audio = stock.trim(audio)
-                pause = PAUSE_PARAGRAPH if paragraph_end else PAUSE_SENTENCE
                 # float32 and contiguous: then queue_audio queues exactly this object, and
                 # _pause recognizes it in the buffer
                 audio = np.ascontiguousarray(np.concatenate(
@@ -2881,7 +3582,7 @@ class Service:
             if "computed" not in job.times:
                 job.times["computed"] = time.monotonic()
                 job.measurement["first_chars"] = len(sentence)
-                job.measurement["first_stock"] = precomputed is not None
+                job.measurement["first_stock"] = precomputed is not None and not is_vocal
                 if stream:
                     job.measurement["first_streamed"] = False
                 silence = _silence_ms(audio)
@@ -2909,7 +3610,11 @@ class Service:
                             job.times["enqueued"] = time.monotonic()
                         self.player.queue_audio(audio)
                         enqueued.append([audio, sentence, paragraph_end, False, False])
-                        if stream:
+                        # If the job begins with a short vocal sound, only the sentence after it
+                        # starts the player, otherwise a gap would sound in between
+                        if stream and (not is_vocal or i + 1 == len(plan)
+                                       or self.player.buffered_samples()
+                                       >= VOCAL_LEAD_IN * qwen.SAMPLE_RATE):
                             self._stream_start()
                         if (precomputed is not None and sentence in job.fixed
                                 and not self.player.playing):
@@ -2934,6 +3639,7 @@ class Service:
                 # count the answer before and the announcement along
                 start = job.begin if job.continuation else job.received
                 first_audio = time.monotonic() - start
+        self._progress = time.monotonic()
         if job.target is None:
             # A short job never reaches the buffer limit of the player, then only
             # wait_for_drain starts the stream. That happens here under the lock: without it
@@ -2984,16 +3690,20 @@ class Service:
                   else "aborted" if values["aborted"] else "done")
         # The first job after loading does not count: the model only warms up, measured in the
         # bundle 1.79 s per second of audio against about 0.4 otherwise, and this one value
-        # blocked streaming afterwards
-        if reason == "done" and computed_s >= 1.0 and not self.after_load:
+        # blocked streaming afterwards. Nor does one with vocal sounds: its short parts of sentences
+        # and filler sentences cost more per second of audio (measured on Stimmwerk 0.66 to 0.82)
+        # without the service being slower
+        if (reason == "done" and computed_s >= 1.0 and not self.after_load
+                and not job.with_vocals):
             self._stream_factors.append(compute / computed_s)
         self.after_load = False
         self._end(job, reason, values)
 
-    def _level_match(self, audio: np.ndarray, voice: str) -> float:
-        """Correction in dB for a sentence that sounds alone: to the level the answers with this
-        voice have (LEVEL_MATCH_OFFSET to the recording of the voice), at most LEVEL_MATCH_MAX up
-        or down. It is added to louder, therefore SPEAK_LOUDER and the volume slider act as
+    def _level_match(self, audio: np.ndarray, voice: str,
+                     at_most: float = LEVEL_MATCH_MAX) -> float:
+        """Correction in dB for a sentence that sounds alone, or a vocal sound: to the level the
+        answers with this voice have (LEVEL_MATCH_OFFSET to the recording of the voice), by at
+        most at_most up or down. It is added to louder, therefore SPEAK_LOUDER and the volume slider act as
         usual. 0 if something cannot be measured."""
         if voice not in self._voice_lufs:
             try:
@@ -3008,8 +3718,7 @@ class Service:
         target, actual = self._voice_lufs[voice], loudness(audio)
         if target is None or actual is None:
             return 0.0
-        return max(-LEVEL_MATCH_MAX,
-                   min(LEVEL_MATCH_MAX, target + LEVEL_MATCH_OFFSET - actual))
+        return max(-at_most, min(at_most, target + LEVEL_MATCH_OFFSET - actual))
 
     # Streaming (BlockStream)
     def _stream_factor(self) -> float | None:
@@ -3030,7 +3739,8 @@ class Service:
         player.start_stream()
 
     def _stream(self, model, job: Job, sentence: str, paragraph_end: bool, ref_audio,
-                ref_text: str, enqueued: list, rest: list, attenuated: bool) -> Streamed:
+                ref_text: str, enqueued: list, rest: list, attenuated: bool,
+                pause: float, trim: bool = False) -> Streamed:
         """One chunk via qwen.synthesize_stream: every part that BlockStream releases goes to
         the player or the caller as soon as it is there. The entry in enqueued comes into being
         with the first part and carries the parts in the sixth field; its audio is what of it is
@@ -3039,11 +3749,12 @@ class Service:
         synthesize_chunk dropped it before it sounded). An error of the model goes to the caller
         as with synthesize_chunk, without a second attempt, so that no part sounds twice. If the
         pause while the microphone is busy begins, the chunk is computed to the end and goes
-        with its whole audio into the continuation."""
+        with its whole audio into the continuation. pause is the seconds of silence behind it;
+        trim shortens the silence in front as in the first chunk."""
         g = Streamed()
         sr = qwen.SAMPLE_RATE
         block_stream = BlockStream(self.breath_gains if attenuated else None, job.louder,
-                                   "computed" not in job.times)
+                                   trim or "computed" not in job.times)
         # Plus the silence that stock.check tolerates before the first sound: else even "Yes."
         # with 0.4 s of silence at the front would count as derailed
         limit = (stock.S_PER_CHAR_MAX * len(sentence) + stock.START_SILENCE_MAX) * sr
@@ -3055,12 +3766,12 @@ class Service:
             while not g.end and not derailed:
                 t = time.monotonic()
                 block = next(generator, None)
-                g.compute += time.monotonic() - t
+                self._progress = time.monotonic()
+                g.compute += self._progress - t
                 if block is None:
                     if not len(block_stream.raw):
                         g.end = "empty"
                         return g
-                    pause = PAUSE_PARAGRAPH if paragraph_end else PAUSE_SENTENCE
                     parts = [block_stream.end(), np.zeros(int(sr * pause), np.float32)]
                 else:
                     if job.target is None and _muted():
@@ -3434,22 +4145,28 @@ def _reachable(path: Path) -> bool:
 
 
 def await_end(path: Path, deadline: float = QUIT_WAIT) -> bool:
-    """After "quit": wait until the service frees its lock; True as soon as it is free. It
-    still accepts connections for up to a second after end.set() and closes them without a
-    reply; a call right after would otherwise report "unknown error". It removes the socket
-    before the lock, so waiting for the socket alone was not enough: a new service in this
-    gap found the lock still taken and ended."""
-    end = time.monotonic() + deadline
-    while True:
+    """After "quit": wait until the service frees its lock; True as soon as it is free."""
+    return standstill.lock_free(path, deadline)
+
+
+def quit_service(path: Path) -> int:
+    """--quit: ask the service, and if it does not reply or does not end, end it the hard way.
+    Also without a socket: a service from before this version removed it at the end and could then
+    keep hanging with the lock. On Windows it stays with the asking."""
+    reply: dict = {}
+    if _reachable(path):
         try:
-            with open(path.with_suffix(".lock"), "a") as file:
-                if file_lock.try_lock(file):
-                    return True
-        except OSError:
-            return not path.exists()
-        if time.monotonic() > end:
-            return False
-        time.sleep(0.1)
+            reply = send({"cmd": "quit"}, QUIT_REPLY)
+        except (OSError, ValueError) as e:
+            log.warning("Service does not reply to quit: %s", e or type(e).__name__)
+    elif WINDOWS or await_end(path, 0.0):
+        return 0
+    if reply.get("ok") and await_end(path):
+        return 0
+    if WINDOWS:
+        log.error("Service not ended after %g s", QUIT_WAIT)
+        return 1
+    return 0 if standstill.hard_quit(path) else 1
 
 
 def send(request: dict, timeout: float | None = 10.0) -> dict:
@@ -3458,11 +4175,13 @@ def send(request: dict, timeout: float | None = 10.0) -> dict:
         return json.loads(_read_line(s) or "{}")
 
 
-def receive(request: dict, output, counted: list | None = None) -> int:
+def receive(request: dict, output, counted: list | None = None,
+            header_line: dict | None = None) -> int:
     """Send a job with deliver and write the audio to output until the service closes the
     connection. Meant for a call over ssh whose stdout a player on another device reads.
     counted gets the bytes of audio that arrived appended: zero means the service ended the
-    job without audio (stopped, project muted)."""
+    job without audio (stopped, project muted). header_line gets the fields of the header
+    line."""
     with connect(None) as s:
         s.sendall(_request_line({**request, "deliver": True}))
         # Read the header line by hand: _read_line reads in large pieces and would otherwise
@@ -3478,6 +4197,8 @@ def receive(request: dict, output, counted: list | None = None) -> int:
         if not reply.get("ok"):
             log.error("%s", reply.get("error", "unknown error"))
             return 1
+        if header_line is not None:
+            header_line.update(reply)
         try:
             # What came along after the header line first; then read until the end. Mostly
             # the header line comes alone, the first audio only seconds later
@@ -3504,17 +4225,33 @@ def receive(request: dict, output, counted: list | None = None) -> int:
     return 0
 
 
+def whole_fetch(request: dict) -> bytes | None:
+    """The whole audio of a job as with --deliver; None with a message if none came or if it broke
+    off in the middle of the text. A service that started before the update does not send FINAL
+    and shows that in the header line; then the end of the connection counts as before."""
+    buffer, header = io.BytesIO(), {}
+    if receive({**request, "final": True}, buffer, header_line=header) != 0:
+        return None
+    sound = buffer.getvalue()
+    if header.get("final"):
+        if not sound.endswith(FINAL):
+            log.error("Audio incomplete: the job was stopped or failed, see %s",
+                      DEFAULT_LOG)
+            return None
+        sound = sound[:-len(FINAL)]
+    if not sound:
+        log.error("No audio delivered")
+        return None
+    return sound
+
+
 def file_write(request: dict) -> Path | None:
     """Fetch the audio as with --deliver and store it as MP3 (via soundfile) in FILE_DIR, if
     libsndfile cannot write MP3, as WAV.
     Meant for interfaces that play an audio file inside the answer, say on a phone.
-    This call deletes files older than FILE_AGE; None if no audio came."""
-    buffer = io.BytesIO()
-    if receive(request, buffer) != 0:
-        return None
-    pcm = buffer.getvalue()
-    if not pcm:
-        log.error("No audio delivered")
+    This call deletes files older than FILE_AGE; None if no audio or not the whole audio came."""
+    pcm = whole_fetch(request)
+    if pcm is None:
         return None
     FILE_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -3593,18 +4330,32 @@ def _log_detach() -> None:
             handler.setStream(copy)
 
 
-def _service_process(log_file) -> None:
-    """Start the service as a process of its own, without inherited input and output of the
-    caller (otherwise Claude Code, say, waits for the end of the pipe). On Windows without a
-    console window, in a process group of its own, with UTF-8 and if possible outside the job
-    object of the caller, which would otherwise end the service together with the hook; if the
-    job does not allow that, without this breakaway."""
+def _limited(call, deadline: float) -> bool:
+    """call in a thread of its own, at most deadline seconds; False if it still runs then. For
+    calls that would never return on a hanging audio output."""
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    thread.join(deadline)
+    return not thread.is_alive()
+
+
+def _service_process(log_file, successor_idle: float | None = None) -> None:
+    """Start the service as a process of its own, with successor_idle as the successor of a hanging
+    one with its idle time; without inherited input and output of the caller (otherwise Claude Code,
+    say, waits for the end of the pipe). On Windows without a console window, in a process group of
+    its own, with UTF-8 and if possible outside the job object of the caller, which would otherwise
+    end the service together with the hook; if the job does not allow that, without this
+    breakaway."""
     command = [sys.executable, str(SCRIPT), "--serve"]
     # Without the mark and the ID of the job that starts the service: both apply per job
     # (fields project, origin and chain)
     env = {k: v for k, v in os.environ.items()
-           if k not in (PROJECT_VARIABLE, ORIGIN_VARIABLE, CHAIN_VARIABLE, INTERIM_VARIABLE)}
+           if k not in (PROJECT_VARIABLE, ORIGIN_VARIABLE, CHAIN_VARIABLE, INTERIM_VARIABLE,
+                        WHOLE_VARIABLE)}
     env["HF_HUB_VERBOSITY"] = "error"
+    if successor_idle is not None:
+        env[standstill.SUCCESSOR] = "1"
+        command += ["--idle", str(successor_idle)]
     if not WINDOWS:
         subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
                          start_new_session=True, env=env)
@@ -3619,12 +4370,28 @@ def _service_process(log_file) -> None:
                          creationflags=flags, env=env)
 
 
+def _quit_after_load_error(path: Path) -> bool:
+    """A service that could not load its model rejects every job. It stays up, so that status,
+    check and app show the reason; the next job replaces it, because the cause (full graphics
+    card, start in a sandbox) may be gone. True if it ended. error_only: two calls at once must
+    not end each other's successor."""
+    try:
+        if send({"cmd": "status"}, timeout=2.0).get("state") != "error":
+            return False
+        if not send({"cmd": "quit", "error_only": True}, QUIT_REPLY).get("ok"):
+            return False
+    except (OSError, ValueError):
+        return False  # hangs or is just ending; the job itself reports it
+    log.warning("Service with a load error ended, new attempt")
+    return await_end(path)
+
+
 def service_start(wait: bool = True, started: list | None = None) -> bool:
     """Start the service in the background if it is not running; True as soon as it is
     reachable. Without wait the call returns right after the start (--prestart). started gets
     True appended if this call had to start it (timing point of the chain)."""
     path = socket_path()
-    if _reachable(path):
+    if _reachable(path) and not _quit_after_load_error(path):
         return True
     if started is not None:
         started.append(True)
@@ -3705,10 +4472,25 @@ def main() -> int:
                         help="with --source: end priority jobs of this source that came into "
                              "being before MS (epoch milliseconds, such as the start of the "
                              "hook); a question is done when the session moves on")
+    parser.add_argument("--subagent", action="store_true",
+                        help="approval of a subagent: --supersede without --subagent does not end "
+                             "it, because the subagent may still be waiting")
     parser.add_argument("--interim", type=int, default=0, metavar="MS",
                         help="with --source: interim sentence that came into being at MS (epoch "
                              "milliseconds); as long as it is not sounding, it is dropped once "
                              f"the source has moved on, and after {INTERIM_MAX} s")
+    parser.add_argument("--until-result", default="", metavar="ID",
+                        help="with --transcript: end the job as soon as the result of the tool "
+                             "call ID stands there, such as the answer to a question; not with "
+                             "--deliver and --file")
+    parser.add_argument("--transcript", default="", metavar="FILE",
+                        help="transcript of the session for --until-result")
+    parser.add_argument("--success-only", action="store_true",
+                        help="with --until-result: a result with an error does not end the "
+                             "job")
+    parser.add_argument("--result-from", type=int, default=0, metavar="MS",
+                        help="with --until-result: only a result from MS (epoch milliseconds) on "
+                             "ends the job, such as from the start of the hook on")
     parser.add_argument("--fixed", default="", metavar="PART",
                         help="fixed part of the text, such as the start of an approval: the "
                              "service plays it from the stock once it is computed")
@@ -3722,7 +4504,14 @@ def main() -> int:
     if args.serve:
         _log_detach()
         idle = args.idle if args.idle is not None else idle_default()
-        return Service(socket_path(), idle).run()
+        successor = os.environ.pop(standstill.SUCCESSOR, "") == "1"
+        rc = Service(socket_path(), idle).run(successor)
+        # sounddevice ends PortAudio only when the interpreter exits; if it hangs there, the
+        # process would stay up without socket and lock
+        rest = threading.Timer(QUIT_REST, os._exit, (rc,))
+        rest.daemon = True
+        rest.start()
+        return rc
 
     if (args.projects or args.project_mute or args.project_unmute is not None
             or args.projects_unmute or args.project_solo or args.project_solo_off is not None
@@ -3739,7 +4528,10 @@ def main() -> int:
             return 1
         return 0
 
-    if args.stop or args.status or args.quit:
+    if args.quit:
+        return quit_service(socket_path())
+
+    if args.stop or args.status:
         else_current = args.stop and args.else_current
         if not _reachable(socket_path()):
             if args.status:
@@ -3747,24 +4539,33 @@ def main() -> int:
             elif else_current:
                 print("none")
             return 0
-        cmd = "stop" if args.stop else "status" if args.status else "quit"
-        request = {"cmd": cmd, "source": args.source}
+        request = {"cmd": "stop" if args.stop else "status", "source": args.source}
         if else_current:
             request["else_current"] = True
-        reply = send(request)
+        try:
+            reply = send(request)
+        except (OSError, ValueError) as e:
+            log.error("Service does not reply: %s", e or type(e).__name__)
+            return 1
         if args.status:
             print(json.dumps(reply, ensure_ascii=False, indent=2))
         elif else_current:
             # A service that started before the update does not know the field
             print(reply.get("hit", "unknown"))
-        elif args.quit and reply.get("ok") and not await_end(socket_path()):
-            log.error("Service not ended after %g s", QUIT_WAIT)
-            return 1
         return 0 if reply.get("ok") else 1
 
     if args.deliver + args.wait + args.file > 1:
         log.error("--wait, --deliver and --file exclude each other")
         return 1
+    if args.until_result or args.transcript or args.success_only or args.result_from:
+        # Otherwise the watching would be missing silently, and the caller would not notice
+        if not (args.until_result and args.transcript):
+            log.error("--until-result and --transcript only work together; --success-only and "
+                      "--result-from need both")
+            return 1
+        if args.deliver or args.file:
+            log.error("--until-result does not work with --deliver or --file")
+            return 1
     if not 0.5 <= args.tempo <= 2.0:
         log.error("Tempo %s is not between 0.5 and 2.0", args.tempo)
         return 1
@@ -3822,12 +4623,19 @@ def main() -> int:
         request["priority"] = True
     if args.supersede > 0 and args.source:
         request["supersede"] = args.supersede
+    if args.subagent:
+        request["subagent"] = True
     interim = args.interim
     if args.deliver and not interim and re.fullmatch(r"[0-9]{1,15}",
                                                      os.environ.get(INTERIM_VARIABLE, "")):
         interim = int(os.environ[INTERIM_VARIABLE])
     if interim > 0 and args.source:
         request["interim"] = interim
+    if args.until_result and args.transcript:
+        request["result_id"] = args.until_result
+        request["result_file"] = os.path.abspath(args.transcript)
+        request["success_only"] = args.success_only
+        request["result_from"] = max(0, args.result_from)
     if args.fixed.strip():
         request["fixed"] = args.fixed
     if project and not args.file:
@@ -3838,6 +4646,13 @@ def main() -> int:
         entry_id = note_foreign_job(text, args.voice, args.source, args.announce, origin)
         counted: list = []
         try:
+            if os.environ.get(WHOLE_VARIABLE) == "1":
+                sound = whole_fetch(request)
+                if sound is None:
+                    return 1
+                sys.stdout.buffer.write(sound)
+                sys.stdout.buffer.flush()
+                return 0
             rc = receive(request, sys.stdout.buffer, counted)
         except (OSError, ValueError) as e:
             log.error("Service does not reply: %s", e)
@@ -3874,7 +4689,11 @@ def main() -> int:
         log.error("%s", reply.get("error", "unknown error"))
         return 1
     if args.wait:
-        print(json.dumps(reply.get("job", {}), ensure_ascii=False))
+        result = reply.get("job") or {}
+        print(json.dumps(result, ensure_ascii=False))
+        if result.get("error"):
+            log.error("%s", result["error"])
+            return 1
     return 0
 
 

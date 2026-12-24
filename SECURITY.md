@@ -67,6 +67,8 @@ when you need it and end it afterwards.
 | the audio spoken last | `~/.cache/voicemill/last.pcm` | file 600 | until the next spoken answer |
 | Audio files from `--file` and `/speak file` | `~/Library/Caches/voicemill/files/`, on Linux `~/.cache/voicemill/files/` | folder 700 | 7 days; the next file tidies up |
 | Logs of the speech service and the web page; messages of the speech service can contain the beginning of a sentence | `~/Library/Logs/voicemill/`, on Linux and Windows `~/.local/state/voicemill/` | system default | the speech service keeps at most four files of 2 MB, the web page empties its log at the start once it is larger than 1 MB |
+| Traces of a hanging speech service: stacks of all threads with paths and loaded libraries, without the spoken texts | `hang-<time>-<PID>.txt` next to the logs | system default | the last three |
+| Handover to the successor of a hanging speech service: the texts of the waiting jobs verbatim | `speech_service.handover` next to the socket | file 600 | until the next start of the service, usually a few seconds; older than two minutes it expires there unspoken |
 | State of conversation mode: mode per session, muted and solo projects with their names, the log `playback.log` without the spoken texts | `~/.cache/voicemill/`, on Linux partly `$XDG_RUNTIME_DIR/voicemill/` | system default | `playback.log` at most four files of 2 MB |
 | your own voices: recording and spoken text | `~/.config/voicemill/voices/` | as you created them | until you delete them |
 
@@ -109,9 +111,9 @@ computes. voicemill uses the network for:
 
 - **Hooks:** `register` first only shows what would change in `~/.claude/settings.json`, and writes
   only with `--apply`. With the check value from the preview it writes only if the file has stayed
-  the same since then, without a check value it writes without this control. After that Claude Code
-  starts the hook script in every session. So whoever may write to the folder of voicemill decides
-  what runs there.
+  the same since then, without a check value only if it does not change during the call. After that
+  Claude Code starts the hook script in every session. So whoever may write to the folder of
+  voicemill decides what runs there.
 - **Credentials:** If a speech marker looks like a key or a password, the hook speaks a fixed
   sentence instead and does not take the answer into the history. It checks interim sentences and
   what it announces for questions and approvals in the same way. It recognizes only common forms,
@@ -120,6 +122,14 @@ computes. voicemill uses the network for:
   hook leaves out suspicious paragraphs.
 - **Listening in:** Claude speaks aloud. Whoever is in the room hears project names and contents
   too. `/speak mute` switches the sound off.
+
+### Elevated rights
+
+voicemill runs without administrator rights and sets none up, neither in `sudoers` nor as a helper
+service. The only exception is "Restart Core Audio …" in the Mac app: the entry appears only while
+the sound service of macOS hangs, and works only on a click. macOS asks for the password, voicemill
+neither sees nor stores it. What runs with these rights is a fixed command without inserted values
+that only ends the process `coreaudiod` (`app/Sources/voicemill/CoreAudio.swift`).
 
 ## What voicemill does not protect against
 

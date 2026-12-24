@@ -1,5 +1,7 @@
 # Python environment, created by setup.sh
 .venv/
+.venv.old/
+.venv.gone/
 __pycache__/
 *.pyc
 

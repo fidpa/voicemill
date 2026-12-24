@@ -11,9 +11,10 @@ Usage:
     .venv/bin/python tools/readaloud.py script.pdf -o read.txt
     ./narrate.sh script_readaloud.txt                          # narrate afterwards
 
-Ported from hoerfassung.py 1.3.0 of Stimmwerk, which was tried on German non-fiction
-with numbered sections. The rules here are written for English text and have been tried
-only on the sample PDF in tests/ so far.
+Ported from hoerfassung.py 1.5.0 of Stimmwerk, which was tried on German non-fiction
+with numbered sections. The rules here are written for English text. Beside the sample PDF
+in tests/, seven public English PDFs (papers, two NIST documents, a court opinion) were
+compared with the previous version on 2026-12-24.
 
 What happens:
     - One line per section; headings and paragraphs end with punctuation.
@@ -35,16 +36,23 @@ Checking the result: transcribe the MP3 back with Whisper and compare it with th
 spoken text; a speech recognizer often writes back the right spelling even when a word
 only sounds roughly right, so listen as well.
 
-Version: 1.0.0
-Date: 2026-11-28
+Version: 1.1.0
+Date: 2026-12-24
 
 Changelog:
+    v1.1.0 (2026-12-24): changes of hoerfassung.py 1.5.0 (Stimmwerk v0.56.0): a footnote or
+                         sentence with "1 …" no longer counts as the first chapter, an entry
+                         "Glossary" in the table of contents no longer ends the text; what is
+                         left out before and after the main part and as footnotes stands on
+                         stderr. Boxes made of one table row and headings before "Figure 3
+                         shows …" stay. The file is written whole or not at all
     v1.0.0 (2026-11-28): English port of hoerfassung.py 1.3.0 (Stimmwerk v0.16.2);
                          German rules (gender forms, case endings, German law codes) and
                          the Piper branch left out, see PORTING.md
 """
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -140,8 +148,11 @@ _URL_RE = re.compile(r"(?:https?://|www\.)\S+")
 _FOOTREF_RE = re.compile(r"\[\d{1,4}(?:\s*[,–-]\s*\d{1,4})*\]")
 _HEADING_RE = re.compile(r"^(\d{1,2}(?:\.\d{1,2})*)\s+([A-Z\"“].*)$")
 _BACK_MATTER_RE = re.compile(
-    r"^(Glossary.*|Bibliography|References|Works Cited|Index|List of Abbreviations|"
-    r"Table of Cases)$")
+    r"^(Glossary(?:[ :][^.!?]{1,60})?|Bibliography|References|Works Cited|Index|"
+    r"List of Abbreviations|Table of Cases)$")
+# Caption: a colon or a title after the number. "Figure 3 shows that …" is running text, the
+# heading before it has to stay.
+_CAPTION_RE = re.compile(r"^(Figure|Table) \d+(:\s|\s+[^a-z\s])")
 
 
 def _spell_if_listed(word: str) -> str:
@@ -357,6 +368,12 @@ def _join_hyphenated(left: str, right: str) -> str:
 
 
 def _table_text(header: list[str], rows: list[list[str]]) -> str:
+    if not rows:
+        # Notice box: only one row, the table detection takes it for the header. Without a
+        # word these are numbers from a chart, which fall away.
+        if not any(re.search(r"[^\W\d_]{3,}", c) for c in header):
+            return ""
+        return " ".join(_terminate(speakable(c)) for c in header if c)
     sentences = []
     for row in rows:
         parts = []
@@ -379,32 +396,89 @@ def _sentence_case(line: str) -> str:
 
 # --- Document ------------------------------------------------------------------
 
+def _toc_line(p: str) -> bool:
+    return bool(re.search(r"(\.{2,}|…)\s*[\dIVXivx]+$|\s\d+$", p))
+
+
+def _chapter_title(p: str, num: str) -> bool:
+    """Heading "<num> Title", no entry in the table of contents and no whole sentence."""
+    return (re.match(rf"^{re.escape(num)}\s+[A-Z]", p) is not None and len(p) < 220
+            and not re.search(r"[.!]$", p) and not _toc_line(p))
+
+
+def _main_part(flat: list[tuple[int, str]]) -> tuple[int | None, int]:
+    """
+    Limits of the main part in the paragraphs (page, text): start or None, end.
+
+    It starts with "1 Title" if "1.1 Title" follows or, after some text, "2 Title".
+    Otherwise "1 …" can also be a footnote or a sentence ("1 May 1950 was …"; two footnotes
+    stand directly below each other), and the text stays whole. It ends with the glossary,
+    the index or another directory. Without numbered chapters a directory in the first
+    quarter does not count: there it stands before the text, and the whole book would fall
+    away with it.
+    """
+    start = next((k for k, (pi, p) in enumerate(flat)
+                  if pi > 0 and _chapter_title(p, "1")
+                  and (any(_chapter_title(q, "1.1") for _, q in flat[k + 1:])
+                       or any(_chapter_title(q, "2") for _, q in flat[k + 2:]))),
+                 None)
+    total = sum(len(p) for _, p in flat)
+    seen = 0
+    for k, (_, p) in enumerate(flat):
+        if (k > (start or 0) and _BACK_MATTER_RE.match(p) and not _toc_line(p)
+                and (start is not None or 4 * seen >= total)):
+            return start, k
+        seen += len(p)
+    return start, len(flat)
+
+
+def _report_skipped(flat: list[tuple[int, str]], start: int, end: int, labels: list[str]) -> None:
+    """Name on stderr what falls away before and after the main part, with the words of the original."""
+    def words(part: list[tuple[int, str]]) -> int:
+        return sum(len(p.split()) for _, p in part)
+
+    def place(k: int) -> str:
+        pi, p = flat[k]
+        return f'"{p[:60]}"' + (f" ({labels[pi]})" if labels else "")
+
+    if start:
+        print(f"Left out before {place(start)}: {words(flat[:start])} words, "
+              "the title of the cover page stays", file=sys.stderr)
+    if end < len(flat):
+        print(f"Left out from {place(end)} on: {words(flat[end:])} words", file=sys.stderr)
+
+
 def convert(source: str) -> str:
     """Turn text from `pdf_to_text.py --clean --page-markers` into the read-aloud text."""
-    has_markers = re.search(r"^\[(?:PDF page|Page) [^\]]+\]\s*$", source, flags=re.M) is not None
+    labels = re.findall(r"^\[((?:PDF page|Page) [^\]]+)\]\s*$", source, flags=re.M)
+    has_markers = bool(labels)
     pages = re.split(r"^\[(?:PDF page|Page) [^\]]+\]\s*$", source, flags=re.M)
     pages = [[p.strip() for p in pg.split("\n\n") if p.strip()] for pg in pages]
-    if has_markers and not pages[0]:
-        pages = pages[1:]
+    if has_markers:
+        if pages[0]:
+            labels.insert(0, "before the first page marker")
+        else:
+            pages = pages[1:]
 
     # Cut off footnotes (from the footnote rule on)
     bodies = []
+    footnote_pages = footnote_words = 0
     for pg in pages:
         cut = next((k for k, p in enumerate(pg) if re.match(r"^_{5,}$", p)), len(pg))
         bodies.append(pg[:cut])
-
-    def toc_line(p: str) -> bool:
-        return bool(re.search(r"(\.{2,}|…)\s*[\dIVXivx]+$|\s\d+$", p))
+        if cut < len(pg):
+            footnote_pages += 1
+            footnote_words += sum(len(p.split()) for p in pg[cut + 1:])
+    if footnote_pages:
+        print(f"Left out as footnotes: {footnote_words} words on {footnote_pages} "
+              f"{'page' if footnote_pages == 1 else 'pages'}", file=sys.stderr)
 
     flat = [(pi, p) for pi, pg in enumerate(bodies) for p in pg]
-    # The main part starts with chapter "1 Title" (not the entry in the table of contents);
-    # without page markers or numbered sections: the whole text, no cover page
-    start = next((k for k, (pi, p) in enumerate(flat)
-                  if pi > 0 and re.match(r"^1\s+[A-Z]", p) and not toc_line(p)), None)
+    # Without page markers or numbered sections: the whole text, no cover page
+    start, end = _main_part(flat)
     cover = bodies[0] if has_markers and start is not None else []
     start = start or 0
-    end = next((k for k, (_, p) in enumerate(flat) if k > start and _BACK_MATTER_RE.match(p)),
-               len(flat))
+    _report_skipped(flat, start, end, labels)
     body = flat[start:end]
 
     # Join paragraphs, tables and margin notes across page breaks
@@ -423,7 +497,7 @@ def convert(source: str) -> str:
             else:
                 items.append({"kind": "table", "header": header, "rows": rows, "page": pi})
             continue
-        if re.match(r"^(Figure|Table) \d+:?\s", p):
+        if _CAPTION_RE.match(p):
             # Labels from the figure itself ("Deep", "Input Layer"): short paragraphs
             # without punctuation right before the caption fall away
             while (items and items[-1]["kind"] == "para" and items[-1]["page"] == pi
@@ -501,6 +575,22 @@ def _source_text(path: Path) -> str:
         return out.read_text(encoding="utf-8")
 
 
+def _write_whole(target: Path, text: str) -> None:
+    """
+    Write whole or not at all: narrate.sh goes on using an existing read-aloud text without
+    looking at it, half a one would give an audiobook that ends in the middle of the text.
+    """
+    if target.exists() and not target.is_file():  # /dev/stdout: nothing to rename
+        target.write_text(text, encoding="utf-8")
+        return
+    part = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        part.write_text(text, encoding="utf-8")
+        os.replace(part, target)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Prepare a text (PDF or pdf_to_text --clean) for narrate.sh",
@@ -517,7 +607,7 @@ Examples:
                     help="PDF or text from pdf_to_text.py --clean --page-markers")
     ap.add_argument("-o", "--output", type=Path,
                     help="output file (only with exactly one input; default <name>_readaloud.txt)")
-    ap.add_argument("--version", action="version", version="%(prog)s 1.0.0")
+    ap.add_argument("--version", action="version", version="%(prog)s 1.1.0")
     args = ap.parse_args()
 
     if args.output and len(args.sources) > 1:
@@ -529,14 +619,14 @@ Examples:
             print(f"Error: file not found: {source}", file=sys.stderr)
             rc = 1
             continue
+        target = args.output or source.with_name(source.stem + "_readaloud.txt")
         try:
             out = convert(_source_text(source))
+            _write_whole(target, out)
         except (subprocess.CalledProcessError, OSError, UnicodeDecodeError) as e:
             print(f"Error ({source.name}): {e}", file=sys.stderr)
             rc = 1
             continue
-        target = args.output or source.with_name(source.stem + "_readaloud.txt")
-        target.write_text(out, encoding="utf-8")
         print(f"{target}: {len(out.splitlines())} lines, {len(out.split())} words",
               file=sys.stderr)
     return rc

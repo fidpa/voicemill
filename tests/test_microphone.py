@@ -143,6 +143,19 @@ class Output(unittest.TestCase):
         self.assertIn("Device: Logi", out)
         self.assertIn("Result: in use by claude-code", out)
 
+    def test_probe(self):
+        for devices_there, code in ((True, 0), (False, 1)):
+            with mock.patch.object(microphone, "answers", return_value=devices_there):
+                self.assertEqual(microphone.main(["--probe"]), code)
+
+    def test_probe_without_device_or_with_error_does_not_answer(self):
+        for raw, expected in ((b"", False), (None, False), (b"\x01\x00\x00\x00", True)):
+            with mock.patch.object(microphone, "_load", return_value=(None, None, None)), \
+                    mock.patch.object(microphone, "_raw", return_value=raw):
+                self.assertIs(microphone.answers(), expected)
+        with mock.patch.object(microphone, "_load", return_value=None):
+            self.assertFalse(microphone.answers())
+
     def test_wrong_call(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
             microphone.main(["--unknown"])

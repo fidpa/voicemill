@@ -13,7 +13,10 @@
 #   ./speak.sh --source ID --announce "From X." -  # pass an ID of the caller
 #   ./speak.sh --source ID --priority "Question"   # ahead of queued answers of other sources
 #   ./speak.sh --source ID --supersede MS "Text"   # end older questions of the source
+#                                                  # with --subagent also those of a subagent
 #   ./speak.sh --source ID --interim MS "Text"     # interim sentence, dropped if it comes too late
+#   ./speak.sh --until-result ID --transcript FILE [--success-only] [--result-from MS] "Question"
+#                                                  # ends as soon as the answer is in the transcript
 #   ./speak.sh --fixed "Part." "Text Part."        # fixed part from the stock
 #   ./speak.sh --stop [--source ID [--else-current]] | --status | --quit
 #   ./speak.sh --prestart                          # start the service, return at once

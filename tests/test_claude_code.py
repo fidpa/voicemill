@@ -9,6 +9,7 @@ Usage:
     .venv/bin/python -m unittest tests.test_claude_code -v
 """
 
+import datetime
 import hashlib
 import importlib.util
 import io
@@ -46,6 +47,25 @@ START = {"type": "attachment", "attachment": {"type": "hook_additional_context",
 COLOR = {"questions": [{"question": "Which color?", "header": "Color", "multiSelect": False,
                         "options": [{"label": "Red (Recommended)", "description": "warm"},
                                     {"label": "Blue", "description": "cold"}]}]}
+
+
+def _moment(offset: float = 0.0) -> str:
+    """Timestamp as in a transcript, offset in seconds against now."""
+    moment = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=offset)
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _call(ident: str, tool: str, values: dict, offset: float = 0.0) -> dict:
+    """Tool call as it stands in the transcript."""
+    return {"type": "assistant", "timestamp": _moment(offset),
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": ident, "name": tool, "input": values}]}}
+
+
+def _reply(ident: str, offset: float = 0.0) -> dict:
+    """Result of a tool call as it stands in the transcript."""
+    return {"type": "user", "timestamp": _moment(offset), "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": ident, "content": "ok"}]}}
 
 
 def _ps_works() -> bool:
@@ -199,6 +219,11 @@ class Marker(unittest.TestCase):
 AUDIBLE_CASES = [
     ("marker-gone", "Hello.\n\n<!-- speak: Short. -->", "Hello."),
     ("marker-open", "Hello.\n<!-- speak: without an end", "Hello."),
+    ("comment-only-mentioned",
+     "It starts with `<!--`.\n\nWarning: Make a backup first.\n\n<!-- speak: Done. -->",
+     "It starts with.\n\nWarning: Make a backup first."),
+    ("comment-in-the-code-block", "```html\n<!-- open\n```\n\nWarning: Make a backup first.",
+     "There is a code block in the text.\n\nWarning: Make a backup first."),
     ("code-blocks-one-sentence", "Before:\n\n```bash\nls -la\n```\n\n~~~\nx\n~~~\nAfter",
      "Before:\n\nThere is a code block in the text.\n\nAfter."),
     ("code-block-open", "Text\n```\nwithout an end",
@@ -237,6 +262,23 @@ AUDIBLE_CASES = [
      "Normal.\n\nA paragraph is left out.\n\nOn."),
     ("credentials-table", "| a | b |\n|---|---|\n| Password: secret123 | x |",
      "A paragraph is left out."),
+    # The check sees what stands in backticks, and headings too
+    ("credentials-inline-code", "The token is `ghp_abcdefghijklmnopqrstuvwxyz0123`.\n\nOn.",
+     "A paragraph is left out.\n\nOn."),
+    ("credentials-inline-code-password", "The password: `hunter2024x`.",
+     "A paragraph is left out."),
+    ("credentials-escaped", "Take ghp\\_abcdefghijklmnopqrstuvwxyz0123.",
+     "A paragraph is left out."),
+    ("credentials-bold", "**Password:** hunter2024x", "A paragraph is left out."),
+    ("credentials-heading", "## Password: hunter2024x\n\nOn.",
+     "A paragraph is left out.\n\nOn."),
+    ("credentials-list", "- first\n- Password: `hunter2024x`", "A paragraph is left out."),
+    ("credentials-table-inline-code",
+     "| Name | Value |\n|---|---|\n| Password | `hunter2024x` |", "A paragraph is left out."),
+    # What _inline_code leaves out anyway does not take the paragraph along
+    ("commit-and-long-path-stay",
+     "Commit `0123456789abcdef0123456789abcdef01234567` changes "
+     "`/opt/Projects/Voicemill2/integrations/MenuBar.swift`.", "Commit changes MenuBar."),
     ("abbreviations", "It works e.g. like this, i.e. well, etc. After that et al.",
      "It works for example like this, that is well, et cetera. After that and others."),
     ("only-code", "```\nx\n```", "There is a code block in the text."),
@@ -272,6 +314,10 @@ class Credentials(unittest.TestCase):
                      "-----BEGIN OPENSSH PRIVATE KEY-----", "Authorization: Bearer abc.def-123456789",
                      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig",
                      "api_key=abc12345def", "Password: Summer2026!", "TOKEN = 'x9y8z7w6v5'",
+                     "DB_PASSWORD=hunter2024x", "OPENAI_API_KEY=" + "abcd1234efgh",
+                     "SECRET_KEY=" + "abcd1234efgh", "clientSecret: " + "abcd1234efgh",
+                     "Userpassword: Summer2026!", '{"password": "hunter2024x"}',
+                     "sk_" + "live_abcdefghijklmnop1234", "AIza" + "B1c2D3e4F" * 3 + "g5H6i7J8",
                      "Checksum 0123456789abcdef0123456789abcdef",
                      "String QWxhZGRpbjpvcGVuIHNlc2FtZQ9xYmNkZWZnaGlqa2xtbm9w"):
             self.assertTrue(secret_suspected(text), text)
@@ -408,6 +454,15 @@ class Defaults(unittest.TestCase):
         for low, high in limits:
             self.assertEqual((float(low), float(high)), TEMPO_RANGE)
 
+    def test_values_as_in_the_service(self):
+        # Hook script and service are separate; if these values drift apart, check reports "all
+        # there", or file takes half a sound for the whole one
+        from claude_speak import LOUDER_RANGE, WHOLE_VARIABLE
+        service = (SCRIPT.parent.parent.parent / "tools" / "speech_service.py").read_text(
+            encoding="utf-8")
+        self.assertIn(f"\nMAX_LOUDER = {LOUDER_RANGE[1]:.1f}", service)
+        self.assertIn(f'\nWHOLE_VARIABLE = "{WHOLE_VARIABLE}"', service)
+
     def test_mute_durations_of_the_app(self):
         # The menu "Mute for" of the app calls key-mute with minutes; the parser must understand
         # every duration, otherwise the entry would end with exit 2
@@ -450,6 +505,148 @@ class Defaults(unittest.TestCase):
                 self.assertTrue(f'- `{name}`: "' in readme, "README.md, Your own voice")
                 self.assertTrue(f"`voices/{name}.wav`" in licenses, "THIRD_PARTY_LICENSES.md")
                 self.assertTrue(f"`{name}`" in conversation, "integrations/claude-code/README.md")
+
+
+class ResultOfTheCall(unittest.TestCase):
+    """Which call the hook names to the service (--until-result). A wrong match would silence an
+    open approval; in doubt it therefore names none."""
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.VALUES = {"command": "ls"}
+        self.tmp = Path(tempfile.mkdtemp(prefix="result"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.file = self.tmp / "session.jsonl"
+        self.state: Path | None = None
+        self.start = time.time_ns() // 1_000_000
+
+    def _search(self, *entries: dict, wait: float = 0, **extra) -> tuple[str, str | None]:
+        """Every search on its own; self.state sets the folder if several belong together."""
+        self.file.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+        payload = {"tool_name": "Bash", "tool_input": self.VALUES,
+                   "transcript_path": str(self.file), **extra}
+        dir = self.state or Path(tempfile.mkdtemp(dir=self.tmp))
+        with mock.patch.object(self.c, "state_dir", return_value=dir):
+            outcome, result = self.c.result_of_approval(payload, self.start,
+                                                        time.monotonic() + wait)
+        return outcome, result.get("id")
+
+    def test_one_call_belongs_to_one_approval(self):
+        # The first command is approved and still running. Claude is already asking for the
+        # second, identical one, but its call is still missing in the transcript: with the ID of
+        # the first the open approval would fall silent as soon as the first is finished
+        self.state = self.tmp / "state"
+        first = _call("toolu_1", "Bash", self.VALUES, -3)
+        self.assertEqual(self._search(first), ("found", "toolu_1"))
+        self.assertEqual(self._search(first), ("none", None))
+        second = _call("toolu_2", "Bash", self.VALUES)
+        self.assertEqual(self._search(first, second), ("found", "toolu_2"))
+
+    def test_without_a_note_no_id(self):
+        self.state = self.tmp / "file"
+        self.state.write_text("", encoding="utf-8")  # no folder possible
+        with self.assertLogs(self.c.log, "ERROR"):
+            self.assertEqual(self._search(_call("toolu_1", "Bash", self.VALUES)),
+                             ("none", None))
+
+    def test_exactly_one_open_call(self):
+        new = _call("toolu_new", "Bash", self.VALUES, -0.2)
+        # An earlier identical call with a result does not count, even if it was only just now
+        self.assertEqual(self._search(_call("toolu_old", "Bash", self.VALUES, -5),
+                                      _reply("toolu_old", -4), new), ("found", "toolu_new"))
+        # Settled quickly: the result came after the start of the hook, it is its own
+        self.assertEqual(self._search(new, _reply("toolu_new", 5)), ("found", "toolu_new"))
+
+    def test_in_doubt_none(self):
+        old = _call("toolu_old", "Bash", self.VALUES, -5)
+        for name, entries, outcome in (
+                ("only the earlier one", (old, _reply("toolu_old", -4)), "none"),
+                ("two open ones", (old, _call("toolu_new", "Bash", self.VALUES)), "several"),
+                ("too old", (_call("toolu_old", "Bash", self.VALUES, -60),), "none"),
+                ("other input", (_call("toolu_x", "Bash", {"command": "pwd"}),), "none"),
+                ("other tool", (_call("toolu_x", "Read", self.VALUES),), "none"),
+                ("without timestamp", ({**old, "timestamp": None},), "none"),
+                ("copy of a request", ({**old, "type": "api-request-blob"},), "none")):
+            with self.subTest(case=name):
+                self.assertEqual(self._search(*entries), (outcome, None))
+
+    def test_copy_of_a_request_is_no_result(self):
+        # It carries the same blocks without a timestamp (measured on Stimmwerk, 2026-12-23)
+        copy = {"type": "api-request-blob", "message": _reply("toolu_new")["message"]}
+        self.assertEqual(self._search(_call("toolu_new", "Bash", self.VALUES), copy),
+                         ("found", "toolu_new"))
+
+    def test_waits_for_the_new_one_despite_an_earlier_one(self):
+        old = (_call("toolu_old", "Bash", self.VALUES, -5), _reply("toolu_old", -4))
+        new = json.dumps(_call("toolu_new", "Bash", self.VALUES)) + "\n"
+
+        def add_later(_seconds):
+            with open(self.file, "a", encoding="utf-8") as file:
+                file.write(new)
+
+        with mock.patch.object(self.c.time, "sleep", side_effect=add_later) as sleep:
+            self.assertEqual(self._search(*old, wait=5), ("found", "toolu_new"))
+        sleep.assert_called_once()
+
+    def test_transcript_of_the_subagent(self):
+        main = _call("toolu_main", "Bash", self.VALUES)
+        dir = self.tmp / "session" / "subagents"
+        dir.mkdir(parents=True)
+        (dir / "agent-a1.jsonl").write_text(
+            json.dumps(_call("toolu_sub", "Bash", self.VALUES)) + "\n", encoding="utf-8")
+        self.assertEqual(self._search(main, agent_id="a1"), ("found", "toolu_sub"))
+        # If its file is missing or the ID does not fit, the main thread does not count instead
+        for agent in ("a2", "../../session", 7):
+            self.assertEqual(self._search(main, agent_id=agent), ("none", None), agent)
+
+    def test_constant_turns_it_off(self):
+        payload = {"tool_name": "AskUserQuestion", "tool_use_id": "toolu_1",
+                   "transcript_path": str(self.file)}
+        self.assertTrue(self.c.result_options(self.c.result_of_question(payload)))
+        with mock.patch.object(self.c, "WATCH_RESULT", False):
+            self.assertEqual(self.c.result_of_question(payload), {})
+            self.assertEqual(self._search(_call("toolu_new", "Bash", self.VALUES)),
+                             ("none", None))
+
+    def test_options_only_with_both_values(self):
+        good = {"id": "toolu_1", "file": "/x/s.jsonl"}
+        self.assertEqual(self.c.result_options(good),
+                         ["--until-result", "toolu_1", "--transcript", "/x/s.jsonl"])
+        for wrong in (None, {}, "toolu_1", {"id": "toolu_1"}, {**good, "file": "s.jsonl"},
+                      {**good, "id": "--stop"}, {**good, "id": None}, {**good, "file": 3}):
+            self.assertEqual(self.c.result_options(wrong), [], wrong)
+
+    def test_only_to_the_own_speak_sh(self):
+        # As supersede: an older speak.sh on another device would abort at the option
+        c, result = self.c, {"id": "toolu_1", "file": "/x/s.jsonl", "success_only": True}
+        job = {"args": ["-v", "colleague"], "text": "Question.", "source": "abc",
+               "result": result}
+        called, computed = [], []
+
+        def compute_command(args):
+            computed.append(args)
+            raise RuntimeError("Stop after building the command")
+
+        with mock.patch.object(c, "invoke", side_effect=lambda a, t, *_: called.append(a) or 0), \
+                mock.patch.object(c, "compute_command", side_effect=compute_command), \
+                mock.patch.object(c, "state_dir", return_value=self.tmp), \
+                mock.patch.object(c, "muted_since", return_value=None), \
+                mock.patch.object(c, "devices", return_value=["x"]), \
+                mock.patch.object(c, "choose_device", side_effect=["here", "laptop"]), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SPEAK_REMOTE", None)
+            c.play(job)
+            with self.assertRaises(RuntimeError):
+                c.play(job)
+        self.assertEqual(called, [["-v", "colleague", "--until-result", "toolu_1", "--transcript",
+                                   "/x/s.jsonl", "--success-only", "-"]])
+        self.assertNotIn("--until-result", computed[0])
+        with mock.patch.object(c, "playback_start") as start, \
+                mock.patch.dict(os.environ, {"SPEAK_REMOTE": "mac"}):
+            c.render("Question.", "colleague", "abc", result=result)
+        self.assertNotIn("--until-result", start.call_args.args[0])
+        self.assertEqual(start.call_args.args[8], result)
 
 
 class Hook(unittest.TestCase):
@@ -727,7 +924,7 @@ class Hook(unittest.TestCase):
         self.assertTrue(args[4])  # priority, for the branch here in play
         called = []
         with mock.patch.object(claude_speak, "invoke",
-                               side_effect=lambda a, t: called.append(a) or 0), \
+                               side_effect=lambda a, t, *_: called.append(a) or 0), \
                 mock.patch.object(claude_speak, "devices", return_value=["here"]), \
                 mock.patch.object(claude_speak, "choose_device", return_value="here"), \
                 mock.patch.object(claude_speak, "state_dir", return_value=self.tmp), \
@@ -779,7 +976,7 @@ class Hook(unittest.TestCase):
         self.assertEqual(args[6], 123)  # for the branch here in play
         called = []
 
-        def invoke(a, t):
+        def invoke(a, t, *_):
             called.append(a)
             return 0
 
@@ -793,8 +990,11 @@ class Hook(unittest.TestCase):
             for value in (123, 0, True, "123", None):
                 claude_speak.play({"args": ["-v", "colleague"], "text": "Done.",
                                    "source": "abc", "supersede": value})
+            claude_speak.play({"args": [], "text": "Approved?", "source": "abc",
+                               "supersede": 5, "subagent": True})
         self.assertEqual(called, [["-v", "colleague", "--supersede", "123", "-"]]
-                         + [["-v", "colleague", "-"]] * 4)
+                         + [["-v", "colleague", "-"]] * 4
+                         + [["--supersede", "5", "--subagent", "-"]])
         # Another device plays: the sound comes over --deliver, without the option
         computed = []
 
@@ -849,7 +1049,7 @@ class Hook(unittest.TestCase):
         fixed = ["--fixed", "Part."]
         called = []
         with mock.patch.object(claude_speak, "invoke",
-                               side_effect=lambda a, t: called.append(a) or 0), \
+                               side_effect=lambda a, t, *_: called.append(a) or 0), \
                 mock.patch.object(claude_speak, "devices", return_value=[]), \
                 mock.patch.object(claude_speak, "muted_since", return_value=None), \
                 mock.patch.dict(os.environ, {}, clear=False):
@@ -858,7 +1058,7 @@ class Hook(unittest.TestCase):
         self.assertEqual(called[0][-3:], [*fixed, "-"])
         called.clear()
         with mock.patch.object(claude_speak, "invoke",
-                               side_effect=lambda a, t: called.append(a) or 0), \
+                               side_effect=lambda a, t, *_: called.append(a) or 0), \
                 mock.patch.object(claude_speak, "devices", return_value=["here"]), \
                 mock.patch.object(claude_speak, "choose_device", return_value="here"), \
                 mock.patch.object(claude_speak, "state_dir", return_value=self.tmp), \
@@ -1018,18 +1218,69 @@ class Hook(unittest.TestCase):
     # --- question and approval: announce question and approval at once --------------------
 
     def _wait(self, event: str, tool: str, values: dict, *entries: dict,
-              call_there: bool = True) -> str:
+              call_there: bool = True, **extra) -> str:
         """question or approval; call_there: the tool call is in the transcript already,
-        otherwise the hook waits TRANSCRIPT_WAIT seconds for it."""
+        otherwise the hook waits TRANSCRIPT_WAIT seconds for it. The options of the call stand in
+        self.options afterwards."""
         self.log_file.unlink(missing_ok=True)
-        call = {"type": "assistant", "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "toolu_1", "name": tool, "input": values}]}}
+        call = _call("toolu_1", tool, values)
         entries = (*(entries or (START,)), *((call,) if call_there else ()))
+        # As Claude Code: an approval carries no tool_use_id
+        ident = {"tool_use_id": "toolu_1"} if event == "question" else {}
         rc, call = self._run(event, {
-            "session_id": "abc", "tool_name": tool, "tool_input": values,
-            "tool_use_id": "toolu_1", "transcript_path": self._transcript(*entries)})
+            "session_id": "abc", "tool_name": tool, "tool_input": values, **ident,
+            "transcript_path": self._transcript(*entries), **extra})
         self.assertEqual(rc, 0)
-        return call.partition("\n")[2]  # only the spoken text
+        self.options, _, text = call.partition("\n")
+        return text  # only the spoken text
+
+    def test_question_names_its_call_to_the_service(self):
+        watch = f"--until-result toolu_1 --transcript {self.tmp / 'session.jsonl'}"
+        self._wait("question", "AskUserQuestion", COLOR)
+        self.assertIn(f" {watch} ", self.options)
+        self.assertNotIn("--success-only", self.options)
+        # T3 Code ends a plan at once with an error
+        self._wait("question", "ExitPlanMode", {"plan": "Build"})
+        self.assertIn(f" {watch} --success-only ", self.options)
+        # Without a transcript it sounds as before
+        self._wait("question", "AskUserQuestion", COLOR, transcript_path="")
+        self.assertNotIn("--until-result", self.options)
+        self._stop("<!-- speak: Done. -->")
+        self.assertNotIn("--until-result", self.log_file.read_text(encoding="utf-8"))
+
+    def test_approval_names_its_call_to_the_service(self):
+        values = {"command": "ls", "description": "List the files"}
+        self._wait("approval", "Bash", values)
+        # A result from before the start of the hook belongs to an earlier identical command
+        self.assertIn(f" --until-result toolu_1 --transcript {self.tmp / 'session.jsonl'} "
+                      f"--result-from {self.supersede} ", self.options)
+        self.assertNotIn("--subagent", self.options)
+        # From a subagent: the call in its transcript, not an identical one in the main thread
+        dir = self.tmp / "session" / "subagents"
+        dir.mkdir(parents=True)
+        file = dir / "agent-a1.jsonl"
+        file.write_text(json.dumps(_call("toolu_sub", "Bash", values)) + "\n", encoding="utf-8")
+        self._wait("approval", "Bash", values, agent_id="a1")
+        self.assertIn(f" --until-result toolu_sub --transcript {file} ", self.options)
+        # The service spares it when the main thread finishes
+        self.assertIn(" --subagent ", self.options)
+
+    def test_approval_after_a_marker_sounds_to_the_end(self):
+        # The marker there is often a finished answer, and Stop does not speak it again
+        payload = {"type": "user", "message": {"role": "user", "content": "Go on"}}
+        marker = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "<!-- speak: Two ways. -->"}]}}
+        text = self._wait("approval", "Bash", {"command": "ls"}, START, payload, marker)
+        self.assertTrue(text.startswith("Two ways. Claude is waiting"), text)
+        self.assertNotIn("--until-result", self.options)
+        # The call is assigned all the same, the next approval does not get it
+        [note] = (self.tmp / "run" / "voicemill" / "approvals").iterdir()
+        self.assertEqual(note.name, hashlib.sha256(b"toolu_1").hexdigest()[:16])
+        # For a question the sentence before it falls silent too (decided on 2026-12-23)
+        self._run("prompt", {"session_id": "abc", "prompt": "Go on"})
+        text = self._wait("question", "AskUserQuestion", COLOR, START, payload, marker)
+        self.assertTrue(text.startswith("Two ways. Claude asks"), text)
+        self.assertIn("--until-result", self.options)
 
     def test_marker_not_yet_in_the_transcript_sounds_with_the_notification(self):
         # On 2026-12-02 the text before the question was not yet on disk when PreToolUse was
@@ -1148,9 +1399,11 @@ class Hook(unittest.TestCase):
         values = {"command": "ls keyword-directory", "description": "List the keyword"}
         self.assertIn("keyword", self._wait("approval", "Bash", values))
         [line] = self._chains()
+        # The hook found tool_id in the transcript, the input does not name it
         self.assertEqual((line["part"], line["event"], line["tool"],
-                          line["tool_id"], line["transcript"], line["session_k"]),
-                         ("hook", "approval", "Bash", "toolu_1", "main",
+                          line["tool_id"], line["transcript"], line["call"],
+                          line["session_k"]),
+                         ("hook", "approval", "Bash", "toolu_1", "main", "found",
                           hashlib.sha256(b"abc").hexdigest()[:16]))
         row = [line[f"{n}_ms"] for n in ("stdin", "transcript", "before_popen", "handover")]
         self.assertEqual(row, sorted(row))
@@ -1223,6 +1476,36 @@ class Hook(unittest.TestCase):
         self.assertEqual(self._wait("approval", "Bash", values, call_there=False),
                          "Claude is waiting for your approval for a command: List the files.")
         self.assertLess(time.monotonic() - begin, 2.5)
+
+    def test_approval_with_an_old_identical_call_waits_only_briefly(self):
+        # The identical call is there but does not count. The full three seconds would mostly be
+        # in vain here and only hold up the announcement
+        values = {"command": "ls", "description": "List the files"}
+        begin = time.monotonic()
+        self._wait("approval", "Bash", values, START, _call("toolu_old", "Bash", values, -60),
+                   call_there=False)
+        self.assertLess(time.monotonic() - begin, 2.5)
+        self.assertNotIn("--until-result", self.options)
+        [line] = self._chains()
+        self.assertEqual((line["transcript"], line["call"]), ("main", "none"))
+        self.assertNotIn("tool_id", line)
+
+    def test_approval_without_a_readable_transcript_does_not_wait(self):
+        # Missing file and null byte in the path: the announcement comes at once and sounds to the
+        # end. The hook then knows the mode only from its file
+        import claude_speak
+        with mock.patch.object(claude_speak, "state_dir",
+                               return_value=self.tmp / "run" / "voicemill"):
+            claude_speak.mode_write("abc", "on")
+        values = {"command": "ls", "description": "List the files"}
+        for path in (str(self.tmp / "missing.jsonl"), "/x\0.jsonl"):
+            with self.subTest(path=path):
+                begin = time.monotonic()
+                self.assertEqual(
+                    self._wait("approval", "Bash", values, transcript_path=path),
+                    "Claude is waiting for your approval for a command: List the files.")
+                self.assertLess(time.monotonic() - begin, 2)
+                self.assertNotIn("--until-result", self.options)
 
     def test_approval_without_the_call_at_the_subagent_waits(self):
         # Another call in the subagent does not count: in the main thread the waiting stays
@@ -1723,6 +2006,11 @@ class FileWithoutMlx(unittest.TestCase):
         call = self.log_file.read_text(encoding="utf-8")
         self.assertIn("real", call)
         self.assertNotIn("prefix", call)
+
+    def test_demands_the_whole_sound(self):
+        # The mark goes over ssh as env; a break-off there then ends with exit 1
+        self.assertEqual(self._run("Hello.").returncode, 0)
+        self.assertIn("env SPEAK_WHOLE_SOUND=1 ", self.log_file.read_text(encoding="utf-8"))
 
     def test_text_from_stdin_and_empty_text(self):
         run = subprocess.run([sys.executable, str(SCRIPT), "file", "-"], input="From stdin.",
@@ -2487,6 +2775,32 @@ class SettingsFile(unittest.TestCase):
                               text=True, capture_output=True, timeout=30,
                               env={"HOME": str(self.tmp), "PATH": "/usr/bin:/bin",
                                    "VOICEMILL_DIR": str(self.tmp), **(env or {})})
+
+    def _playback(self) -> str:
+        return "".join(p.read_text(encoding="utf-8") for p in self.tmp.rglob("playback.log"))
+
+    def test_failed_handover_stands_in_the_log(self):
+        # Claude Code does not show the stderr of a hook in the background
+        quiet = {"XDG_RUNTIME_DIR": str(self.tmp / "run")}
+        self._stop(quiet)
+        self.assertIn('"handover_ms"', self._playback())
+        self.assertNotIn("without sound", self._playback())
+        (self.tmp / "speak.sh").write_text('echo "Service not reachable" >&2; exit 1\n',
+                                           encoding="utf-8")
+        for file in self.tmp.rglob("playback.log"):
+            file.unlink()
+        self.assertEqual(self._stop(quiet).returncode, 0)
+        self.assertIn("Reply without sound, speak.sh: Service not reachable",
+                      self._playback())
+        self.assertNotIn("Chain:", self._playback())  # would look like a handover
+
+    def test_time_limit_without_the_command_line_in_the_log(self):
+        import claude_speak as c
+        reported: list[str] = []
+        timeout = subprocess.TimeoutExpired(["speak.sh", "--announce", "Secret project"], 30)
+        with mock.patch.object(c.subprocess, "run", side_effect=timeout):
+            self.assertEqual(c.invoke(["-"], "Text", reported.append), 1)
+        self.assertEqual(reported, [f"speak.sh not finished after {c.TIMEOUT} s"])
 
     def test_file_sets_defaults_and_the_environment_comes_first(self):
         self.file.write_text("# voice of this device\nSPEAK_VOICE=lecturer\n"
@@ -3666,6 +3980,16 @@ class DeviceChoice(unittest.TestCase):
         self.assertIn("Device choice immediate missed: office 0 s, chosen here 5 s",
                       "\n".join(lines))
 
+    def test_invalid_speak_idle_is_reported(self):
+        import claude_speak as c
+        for value in ("2h", "nan", "-5", ""):
+            with mock.patch.dict(os.environ, {"SPEAK_IDLE": value}), \
+                    self.assertLogs(c.log, "ERROR") as log_file:
+                self.assertEqual(c.idle_limit(), c.IDLE_MAX, value)
+            self.assertIn("SPEAK_IDLE", log_file.output[0])
+        with mock.patch.dict(os.environ, {"SPEAK_IDLE": "7200"}):
+            self.assertEqual(c.idle_limit(), 7200)
+
     def test_speak_idle_also_limits_the_shortcut(self):
         import claude_speak
         device, _, _ = self._choose(IOREG_NS="7000000000", IDLE_office="5000",
@@ -4165,9 +4489,46 @@ class Output(unittest.TestCase):
             {**status, "output": {**ok, "hung": True}})
         self.assertTrue(problem)
         self.assertIn("PortAudio hung", text)
+        for call, what in (("abort", "the audio output does not respond"),
+                           ("job", "the running job makes no progress")):
+            text, problem, _ = self.c._output_check(
+                {**status, "output": {**ok, "hung": True},
+                 "standstill": {"call": call, "since_s": 7}})
+            self.assertTrue(problem)
+            self.assertTrue(text.startswith(f"Service at a standstill for 7 s, {what}"))
+        self.assertEqual(
+            self.c._output_check({**status, "recovered": {
+                "time_ms": since, "call": "abort", "trace": "/x/hang-1.txt"}}),
+            ("Service hung on 12/10 09:38 and restarted itself, "
+             "trace /x/hang-1.txt", False, True))
+        text, problem, _ = self.c._output_check(
+            {**status, "output": {**ok, "failing": True, "since_ms": since,
+                                  "message": "Audio output not loadable: PortAudio missing"}})
+        self.assertTrue(problem)
+        self.assertTrue(text.startswith("Audio output failing since 09:38 (Audio output not "
+                                        "loadable"))
+        self.assertNotIn("0 local", text)
         self.assertEqual(self.c._output_check({**status, "output": {**ok, "restarts": 2}}),
                          ("Audio output ok, PortAudio restarts: 2 (see the log)",
                           False, False))
+
+    def test_hanging_core_audio(self):
+        since = int(time.mktime((2026, 12, 24, 1, 47, 0, 0, 0, -1)) * 1000)
+        status = {"ok": True, "state": "ready",
+                  "output": {"failing": True, "failures_in_row": 2, "hung": False},
+                  "core_audio": {"hung": True, "since_ms": since}}
+        text, problem, _ = self.c._output_check(status)
+        self.assertTrue(problem)
+        self.assertRegex(text, r"^Core Audio has not responded since (12/24 )?01:47 at the latest")
+        # First SIGTERM, then -9; a restart of the service does not help and is not mentioned
+        self.assertLess(text.index("sudo killall coreaudiod"),
+                        text.index("sudo killall -9 coreaudiod"))
+        self.assertNotIn("--quit", text)
+        for hung in (False, None):
+            status["core_audio"]["hung"] = hung
+            self.assertTrue(self.c._output_check(status)[0].startswith("Audio output failing"))
+            self.assertIsNone(self.c._core_audio_line(status))
+        self.assertIsNone(self.c._core_audio_line([1]))
 
     def test_generations_move_up(self):
         log = self.tmp / "playback.log"
@@ -4764,6 +5125,35 @@ class Setup(unittest.TestCase):
                 self.assertIn("not a number", result["error"])
                 self.assertEqual(conf.read_text(encoding="utf-8"), "SPEAK_TEMPO=2.0\n")
 
+    def test_set_checks_louder_and_idle(self):
+        for name, good, wrong in (
+                ("SPEAK_LOUDER", ("0", "8", "15"), ("loud", "-1", "15.5", "nan")),
+                ("SPEAK_IDLE", ("0", "7200"), ("2h", "-1", "nan", "inf"))):
+            for value in good:
+                self.assertEqual(self._json("set", f"{name}={value}")[0], 0, value)
+            for value in wrong:
+                rc, result = self._json("set", f"{name}={value}")
+                self.assertEqual(rc, 1, value)
+                self.assertIn("not a number", result["error"])
+
+    def test_check_reports_values_that_do_not_apply(self):
+        # Entered by hand, or a voice that no longer exists: with the first two every answer
+        # fails, with the third the default applies silently
+        self._write({"env": {"SPEAK_VOICE": "nobody", "SPEAK_LOUDER": "loud",
+                             "SPEAK_IDLE": "2h"}})
+        errors = {z["area"]: z["text"] for z in
+                  json.loads(self._run("check", "--json").stdout)["lines"]
+                  if z["level"] == "error"}
+        self.assertIn("there is no nobody", errors.get("Voice", ""))
+        self.assertIn("'loud' is not a number", errors.get("Louder", ""))
+        self.assertIn("'2h' is not a number", errors.get("Idle", ""))
+        self._write({"env": {"SPEAK_VOICE": "colleague", "SPEAK_LOUDER": "8",
+                             "SPEAK_IDLE": "7200"}})
+        errors = {z["area"] for z in
+                  json.loads(self._run("check", "--json").stdout)["lines"]
+                  if z["level"] == "error"}
+        self.assertFalse(errors & {"Voice", "Louder", "Idle"}, errors)
+
     def test_set_checks_the_mute_duration(self):
         # Applies only from the file: env in settings.json does not override it
         conf = self.tmp / "xdg" / "voicemill" / "speak.conf"
@@ -4848,6 +5238,100 @@ class Setup(unittest.TestCase):
             self.assertEqual(self._json("unregister", "--apply")[0], 0)
         self.assertEqual(len(list(self.config.glob("settings.json.voicemill-*"))),
                          claude_speak.BACKUPS)
+
+    def _in_process(self, *arguments: str) -> tuple[int, dict]:
+        """As _json, but in the test process, so that a test gets in between the steps."""
+        import claude_speak
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(sys, "stdout", out):
+            command, *rest = [*arguments, "--json"]
+            rc = (claude_speak.config_set(rest) if command == "set"
+                  else claude_speak.setup(command, rest))
+        return rc, json.loads(out.getvalue())
+
+    def test_if_claude_code_writes_in_between_its_version_stays(self):
+        import claude_speak
+        foreign = '{"permissions": {"allow": ["Bash(ls)"]}}'
+        real = os.chmod
+        for previous in ('{"env": {}}', None):
+            for command in ("register",) if previous is None else ("register", "unregister"):
+                with self.subTest(previous=previous, command=command):
+                    shutil.rmtree(self.config)
+                    self.config.mkdir()
+                    if previous is not None:
+                        self._write(previous)
+                    if command == "unregister":
+                        self.assertEqual(self._json("register", "--apply")[0], 0)
+                    backups = sorted(self.config.glob("settings.json.voicemill-*"))
+
+                    def chmod(*args, **kw):  # the last step before replacing
+                        real(*args, **kw)
+                        self._write(foreign)
+
+                    with mock.patch.object(claude_speak.os, "chmod", chmod):
+                        rc, result = self._in_process(command, "--apply")
+                    self.assertEqual(rc, 1)
+                    self.assertIn("differ from the plan", result["error"])
+                    self.assertFalse(result["applied"])
+                    self.assertEqual(self.settings.read_text(encoding="utf-8"), foreign)
+                    # No surplus backup and no intermediate file
+                    self.assertEqual(sorted(self.config.glob("settings.json.voicemill-*")),
+                                     backups)
+                    self.assertEqual(list(self.config.glob(".settings.json*")), [])
+        # The next run takes the new version and adds to it
+        self.assertEqual(self._json("register", "--apply")[0], 0)
+        data = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(data["permissions"], {"allow": ["Bash(ls)"]})
+        self.assertIn("Stop", data["hooks"])
+
+    def test_simultaneous_setups_lose_nothing(self):
+        calls = (["--announce-waiting"], ["--display"], ["--always-on"])
+        for _ in range(3):
+            shutil.rmtree(self.config)
+            self.config.mkdir()
+            runs = [subprocess.Popen([sys.executable, str(SCRIPT), "register", *options,
+                                      "--apply"], stdout=subprocess.PIPE, text=True,
+                                     stderr=subprocess.STDOUT, env=self.env)
+                    for options in calls]
+            outputs = [p.communicate(timeout=30)[0] for p in runs]
+            self.assertEqual([p.returncode for p in runs], [0] * 3, outputs)
+            hooks = json.loads(self.settings.read_text(encoding="utf-8"))["hooks"]
+            self.assertLessEqual({"Notification", "PermissionRequest", "PreToolUse",
+                                  "MessageDisplay", "SessionStart", "Stop"}, set(hooks))
+
+    def test_simultaneous_set_loses_no_line(self):
+        import claude_speak
+        values = {"SPEAK_TEMPO": "1.1", "SPEAK_LOUDER": "3", "SPEAK_IDLE": "7200",
+                  "SPEAK_MUTE_DURATION": "2h", "SPEAK_ANNOUNCE": "0"}
+        self.assertLessEqual(set(values), set(claude_speak.CONFIG_NAMES))
+        file = self.tmp / "xdg" / "voicemill" / "speak.conf"
+        for _ in range(3):
+            file.unlink(missing_ok=True)
+            runs = [subprocess.Popen([sys.executable, str(SCRIPT), "set", f"{n}={w}"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, env=self.env) for n, w in values.items()]
+            outputs = [p.communicate(timeout=30)[0] for p in runs]
+            self.assertEqual([p.returncode for p in runs], [0] * len(values), outputs)
+            self.assertEqual(sorted(file.read_text(encoding="utf-8").splitlines()),
+                             sorted(f"{n}={w}" for n, w in values.items()))
+
+    def test_hanging_lock_does_not_hold_up_forever(self):
+        import claude_speak
+        self._write({"env": {}})
+        for lock, arguments in (
+                (claude_speak.SETUP_LOCK, ("register", "--apply")),
+                (claude_speak.SET_LOCK, ("set", "SPEAK_TEMPO=1.1"))):
+            with self.subTest(lock=lock), \
+                    mock.patch.object(claude_speak, "LOCK_WAIT", 0.2):
+                with mock.patch.dict(os.environ, self.env, clear=True):
+                    holder = claude_speak._alone(lock)
+                with holder:
+                    rc, result = self._in_process(*arguments)
+                self.assertEqual(rc, 1)
+                self.assertIn("locked", result["error"])
+                self.assertEqual(self._in_process(*arguments)[0], 0)  # free again afterwards
+        self.assertEqual(self._json("register")[0], 0)
 
     def test_guard_also_ends_quietly_without_script(self):
         # Python stays, the clone is moved: without the guard exit 2, and Claude Code would
@@ -5001,7 +5485,8 @@ class Setup(unittest.TestCase):
                                app / "integrations" / "claude-code" / "claude_speak.py"), \
                 mock.patch.object(claude_speak, "REPO", app), \
                 mock.patch.object(claude_speak, "in_bundle", return_value=True), \
-                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config)}), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config),
+                                             "HOME": str(self.tmp)}), \
                 mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             rc = claude_speak.setup("register", ["--apply", "--json"])
         self.assertEqual(rc, 1)

@@ -18,10 +18,14 @@ Usage:
     pdf_to_text.py input.pdf --clean          # clean up the layout (running text)
     pdf_to_text.py input.pdf --clean --page-markers  # plus [Page N] per page
 
-Version: 1.3.0
-Date: 2026-10-07
+Version: 1.3.1
+Date: 2026-12-24
 
 Changelog:
+    v1.3.1 (2026-12-24): --clean keeps text beside a table and the last lines of a
+        page with footnotes (their numbers counted as page numbers); if Tesseract
+        fails, a message names the pages without text and the reason, also with -q;
+        a footnote rule drawn as a line counts like one made of underscores
     v1.3.0 (2026-10-07): clean-up mode --clean, page markers
         - --clean rebuilds running text from the line coordinates:
           headers and footers (anchored on page numbers) removed, lines joined
@@ -198,6 +202,8 @@ def _pages_tesseract(
                   file=sys.stderr)
 
         out = []
+        failed: list[int] = []
+        reason = ""
         mat = fitz.Matrix(OCR_ZOOM, OCR_ZOOM)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -215,10 +221,15 @@ def _pages_tesseract(
                 txt_base = os.path.join(tmpdir, f"page_{page_num:04d}")
                 pix.save(img_path)
 
-                subprocess.run(
+                run = subprocess.run(
                     ["tesseract", img_path, txt_base, "-l", lang, "--psm", "1"],
-                    capture_output=True,
+                    capture_output=True, encoding="utf-8", errors="replace", check=False,
                 )
+                if run.returncode != 0:
+                    failed.append(page_num + 1)
+                    reason = run.stderr.strip() or f"exit code {run.returncode}"
+                    out.append("")
+                    continue
 
                 txt_file = txt_base + ".txt"
                 text = ""
@@ -227,6 +238,13 @@ def _pages_tesseract(
                 out.append(text)
 
         pdf.close()
+
+        if failed:  # also with -q: these pages are missing in the result
+            print(f"Tesseract OCR failed, PDF pages without text: "
+                  f"{', '.join(map(str, failed))}. If the language data for \"{lang}\" is missing: "
+                  "English comes with tesseract, other languages with brew install tesseract-lang "
+                  "(Linux: apt install tesseract-ocr-<language>). "
+                  f"Message from Tesseract:\n{reason}", file=sys.stderr)
 
         if not quiet and page_indices:
             done = sum(1 for t in out if t.strip())
@@ -269,12 +287,15 @@ _PAGE_NUMBER_RE = re.compile(
     r"^(?:Page\s+)?(\d{1,4}|[ivxlcdm]{1,7})(?:\s*(?:/|of)\s*\d{1,4})?$",
     re.IGNORECASE,
 )
+_ROMAN_DIGITS = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
 _SUPERSCRIPT_REF_RE = re.compile(r"^\d{1,4}(?:\s*[,–-]\s*\d{1,4})*$")
 _NUMBERING_RE = re.compile(r"^(?:\d{1,3}(?:\.\d{1,3})*\.?|[a-zA-Z]\)|\(?[ivxIVX]{1,5}[.)])$")
 _DOT_LEADER_RE = re.compile(r"(?:\s*\.){4,}\s*")
 _FOOTNOTE_RULE_RE = re.compile(r"^_{5,}$")
 _TOC_END_RE = re.compile(r" \.\.\. \S{1,8}$")  # "Chapter ... 12" / "... IV"
 _FOOTNOTE_START_RE = re.compile(r"^(\d{1,4})\s+(?=\S)")
+# Number at the start of a footnote, alone on its line or before the text; superscript as [n]
+_FOOTNOTE_NUMBER_RE = re.compile(r"^(?:\[\d{1,4}\]|\d{1,4}(?=\s|$))")
 _URL_TAIL_RE = re.compile(r"(?:https?://|www\.)\S*$")
 
 # Bullets that stand as their own text fragment before the entry.
@@ -496,6 +517,45 @@ def _table_markdown(table: Any) -> str | None:
     return "\n".join(out)
 
 
+def _number_value(text: str) -> int:
+    """Value of a page number from _PAGE_NUMBER_RE, Arabic or Roman."""
+    if text.isdigit():
+        return int(text)
+    digits = [_ROMAN_DIGITS[c] for c in text.lower()]
+    return sum(-d if d < after else d for d, after in itertools.zip_longest(digits, digits[1:],
+                                                                            fillvalue=0))
+
+
+def _labels_text(ln: dict[str, Any], lines: list[dict[str, Any]]) -> bool:
+    """True if text stands close to the right of the number: footnote number, axis, list."""
+    middle = (ln["y0"] + ln["y1"]) / 2
+    return any(0 <= other["x0"] - ln["x1"] + 1 < 36 and other["y0"] < middle < other["y1"]
+               for other in lines if other is not ln)
+
+
+def _counting_up(
+    found: list[tuple[int, dict[str, Any], str]], total: int
+) -> list[tuple[int, dict[str, Any], str]]:
+    """
+    Of the numbers in the page margin (page, line, number) only those that count along with
+    the pages.
+
+    A page number grows by one per PDF page, by two with two book pages per PDF page. This has
+    to work out on at least three pages (two in short PDFs), otherwise it is a value from a
+    table or a chart. Several counts are allowed, such as iv and then 1.
+    """
+    def series(page: int, number: str) -> list[tuple[int, int]]:
+        return [(step, _number_value(number) - step * page) for step in (1, 2)]
+
+    pages_of: dict[tuple[int, int], set[int]] = collections.defaultdict(set)
+    for page, _, number in found:
+        for key in series(page, number):
+            pages_of[key].add(page)
+    enough = 3 if total >= 10 else 2
+    return [(page, ln, number) for page, ln, number in found
+            if any(len(pages_of[key]) >= enough for key in series(page, number))]
+
+
 def _detect_running_heads(
     pages_lines: list[list[dict[str, Any]]], heights: list[float]
 ) -> tuple[float | None, float | None, list[str | None]]:
@@ -507,27 +567,35 @@ def _detect_running_heads(
     position is dropped as header (or footer). This also removes running
     titles that appear on one page only.
 
+    Other numbers in the margin must not be an anchor, otherwise the last lines of text of
+    every page fall away. At the bottom a number close before text therefore does not count:
+    footnotes stand there. At the top the page number often stands close before the running
+    title.
+
     Returns (top_cut, bottom_cut, printed_page_number_per_page).
     """
-    top_y, bottom_y = [], []
-    numbers: list[str | None] = []
-    for lines, h in zip(pages_lines, heights, strict=True):
-        found = None
+    top, bottom = [], []
+    for page, (lines, h) in enumerate(zip(pages_lines, heights, strict=True)):
         for ln in lines:
             m = _PAGE_NUMBER_RE.match(ln["text"].strip())
             if not m:
                 continue
             if ln["y1"] < 0.12 * h:
-                top_y.append(ln["y1"])
-                found = found or m.group(1)
-            elif ln["y0"] > 0.88 * h:
-                bottom_y.append(ln["y0"])
-                found = found or m.group(1)
-        numbers.append(found)
+                top.append((page, ln, m.group(1)))
+            elif ln["y0"] > 0.88 * h and not _labels_text(ln, lines):
+                bottom.append((page, ln, m.group(1)))
+    top = _counting_up(top, len(pages_lines))
+    bottom = _counting_up(bottom, len(pages_lines))
+
+    numbers: list[str | None] = [None] * len(pages_lines)
+    for page, _, number in top + bottom:
+        numbers[page] = numbers[page] or number
 
     need = max(2, int(0.3 * len(pages_lines)))
-    top_cut = statistics.median(top_y) + 3 if len(top_y) >= need else None
-    bottom_cut = statistics.median(bottom_y) - 3 if len(bottom_y) >= need else None
+    top_cut = (statistics.median(ln["y1"] for _, ln, _ in top) + 3
+               if len({page for page, _, _ in top}) >= need else None)
+    bottom_cut = (statistics.median(ln["y0"] for _, ln, _ in bottom) - 3
+                  if len({page for page, _, _ in bottom}) >= need else None)
     return top_cut, bottom_cut, numbers
 
 
@@ -628,6 +696,55 @@ def _paragraphs(
             paras[-1] = _join_lines(paras[-1], text, prev_full=True)
         prev = r
     return list(zip(tops, paras, strict=True))
+
+
+def _horizontal_strokes(page: Any) -> list[tuple[float, float, float]]:
+    """Horizontal strokes of a page as (x0, x1, y), drawn as a line or a flat rectangle."""
+    strokes = []
+    for drawing in page.get_drawings():
+        for item in drawing["items"]:
+            if item[0] == "l":
+                (xa, ya), (xb, yb) = item[1], item[2]
+            elif item[0] == "re":
+                xa, ya, xb, yb = item[1]
+            else:
+                continue
+            if abs(yb - ya) < 2 and xa != xb:
+                strokes.append((min(xa, xb), max(xa, xb), (ya + yb) / 2))
+    return strokes
+
+
+def _drawn_footnote_rule(
+    page: Any, lines: list[dict[str, Any]], tables: list[tuple[Any, str]]
+) -> tuple[float, float, float] | None:
+    """
+    Drawn footnote rule as (x0, x1, y), otherwise None.
+
+    Everything below it falls away in the read-aloud text. A stroke therefore counts only if
+    every feature fits: short and alone at its height (otherwise a table line), below it at its
+    left edge a footnote number (otherwise underlined text), and below it only type smaller than
+    the type above it (otherwise running text, also that of a second column), and no table.
+    """
+    strokes = _horizontal_strokes(page)
+    for x0, x1, y in sorted(strokes, key=lambda s: s[2]):
+        if not 30 <= x1 - x0 <= 0.4 * page.rect.width:
+            continue
+        if any(abs(other_y - y) < 2 and (a < x0 - 2 or b > x1 + 2) for a, b, other_y in strokes):
+            continue
+        above, below = [], []
+        for ln in lines:
+            (below if (ln["y0"] + ln["y1"]) / 2 > y else above).append(ln)
+        if not above or not below or any(rect.y1 > y for rect, _ in tables):
+            continue
+        sizes: collections.Counter[float] = collections.Counter()
+        for ln in above:
+            sizes[ln["size"]] += len(ln["text"].strip())
+        if max(ln["size"] for ln in below) > sizes.most_common(1)[0][0] - 0.5:
+            continue
+        if any(abs(ln["x0"] - x0) <= 3 and _FOOTNOTE_NUMBER_RE.match(ln["text"].strip())
+               for ln in below):
+            return x0, x1, y
+    return None
 
 
 def _text_column(pages_lines: list[list[dict[str, Any]]]) -> tuple[float, float]:
@@ -772,6 +889,7 @@ def _pages_clean(
             flow, notes = _split_margin_notes([ln for ln in lines if not in_table(ln)],
                                               columns[i % 2])
             note_spans = [(y0, y1) for y0, y1, _ in notes]
+            rule = _drawn_footnote_rule(page, flow, tables)
 
             # Set the running text section by section between the tables
             items: list[tuple[float, str]] = []
@@ -779,10 +897,21 @@ def _pages_clean(
             for rect, md in [*sorted(tables, key=lambda t: t[0].y0), (None, None)]:
                 y_end = rect.y0 if rect is not None else float("inf")
                 chunk = [ln for ln in flow if cursor <= (ln["y0"] + ln["y1"]) / 2 < y_end]
-                items += _paragraphs(_rows(chunk), note_spans)
+                if rule is not None and cursor <= rule[2] < y_end:
+                    # like a rule of underscores, which _paragraphs and readaloud.py know
+                    x0, x1, y = rule
+                    stroke = {"x0": x0, "x1": x1, "y0": y, "y1": y, "text": "_" * 20,
+                              "sup": False, "size": 0.0, "blocks": set(), "bullet": False}
+                    rows = [*_rows([ln for ln in chunk if (ln["y0"] + ln["y1"]) / 2 <= y]), stroke,
+                            *_rows([ln for ln in chunk if (ln["y0"] + ln["y1"]) / 2 > y])]
+                else:
+                    rows = _rows(chunk)
+                items += _paragraphs(rows, note_spans)
                 if rect is not None and md is not None:
                     items.append((rect.y0, md))
-                    cursor = rect.y1
+                    # Top edge, not bottom edge: lines beside the table belong to the next
+                    # section, those inside the table are already removed by in_table
+                    cursor = rect.y0
 
             # Margin note before the paragraph beside whose start or middle it stands
             for y, _, note in sorted(notes, reverse=True):
@@ -1018,7 +1147,7 @@ Examples:
                              "(with --clean: printed page number)")
     parser.add_argument("-q", "--quiet", action="store_true",
                         help="print no status messages")
-    parser.add_argument("--version", action="version", version="%(prog)s 1.3.0")
+    parser.add_argument("--version", action="version", version="%(prog)s 1.3.1")
 
     args = parser.parse_args()
 

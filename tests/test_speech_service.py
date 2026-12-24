@@ -11,6 +11,7 @@ Usage:
 """
 
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -282,6 +284,21 @@ class StopPerSource(unittest.TestCase):
 MLX_AUDIO = DEPENDENCIES and all(importlib.util.find_spec(m) for m in ("mlx_audio", "sounddevice"))
 
 
+def real_player() -> type:
+    """The AudioPlayer of mlx-audio without touching Core Audio. Its module imports sounddevice,
+    and that calls Pa_Initialize: if coreaudiod hangs, the import never returns, and every run of
+    the suite registers one more client there, next to the service that is speaking right now. The
+    stand-in has no OutputStream, so an access to a device shows up."""
+    import mlx_audio.tts  # noqa: F401  (before the replacement: patch.dict would take the package along)
+
+    sd = types.ModuleType("sounddevice")
+    sd.CallbackStop = type("CallbackStop", (Exception,), {})
+    name = "mlx_audio.tts.audio_player"
+    with unittest.mock.patch.dict(sys.modules, {"sounddevice": sd}):
+        sys.modules.pop(name, None)
+        return importlib.import_module(name).AudioPlayer
+
+
 @unittest.skipUnless(MLX_AUDIO, "mlx-audio missing (only in the .venv on the Mac)")
 class PlayerOnlyUnderLock(unittest.TestCase):
     """The real AudioPlayer of mlx-audio, only without a device: whoever starts or closes the
@@ -291,12 +308,11 @@ class PlayerOnlyUnderLock(unittest.TestCase):
     def test_short_job_starts_the_stream_under_the_lock(self):
         import numpy as np
         import speech_service
-        from mlx_audio.tts.audio_player import AudioPlayer
 
         service = speech_service.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
         without_lock: list[str] = []
 
-        class NoDevice(AudioPlayer):
+        class NoDevice(real_player()):
             def start_stream(self):
                 if not service._player_lock.locked():
                     without_lock.append("start_stream")
@@ -1616,6 +1632,38 @@ class Supersede(unittest.TestCase):
         self.service._supersede(self._job(moment=1))
         self.assertEqual(self.service._superseded["a"], self.T + 10)
 
+    def test_approval_of_a_subagent_stays_at_the_stop_of_the_main_thread(self):
+        # The subagent is still waiting, even when Claude itself is done
+        question = self._job(priority=True)
+        queued = self._job(priority=True, subagent=True)
+        for x in (question, queued):
+            self.service.jobs.put(x)
+        running = self.service.current = self._job(priority=True, subagent=True)
+        player = self.service.player = BufferPlayer()
+        player.queue_audio(self.np.ones(10, self.np.float32))
+        self.service._supersede(self._job(moment=10))
+        self.assertTrue(question.superseded)
+        for x in (queued, running):
+            self.assertFalse(x.superseded or x.over(self.service.round))
+        self.assertEqual(player.buffered_samples(), 10)
+        # Also at the take, if the stop has overtaken it
+        self.assertTrue(self.service._take(self._job(moment=5, priority=True,
+                                                     subagent=True)))
+        # A younger approval from a subagent still supersedes it
+        self.service.current = running
+        self.service._supersede(self._job(moment=20, subagent=True))
+        self.assertTrue(queued.superseded and running.superseded)
+        self.assertEqual(player.buffered_samples(), 0)
+        self.assertFalse(self.service._take(self._job(moment=15, priority=True,
+                                                      subagent=True)))
+
+    def test_paused_approval_stays_marked(self):
+        question = self.service.current = self._job(subagent=True)
+        self.service.player = BufferPlayer()
+        self.service.jobs.put(self._job("b", priority=True))
+        self.assertTrue(self.service._pause(question, [("Rest.", True, None)], []))
+        self.assertTrue(question.rest.subagent)
+
     def test_gap_between_fetching_and_in_progress(self):
         question = self._job(priority=True)
         self.service.jobs.put(question)
@@ -1804,6 +1852,266 @@ class Supersede(unittest.TestCase):
         self.assertEqual(request("--source", "a", "--deliver")["interim"], 1797000000000)
         self.assertNotIn("interim", request("--source", "a"))
         self.assertNotIn("interim", request("--source", "a", "--deliver", value="tomorrow"))
+
+
+@unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
+class Result(unittest.TestCase):
+    """--until-result: a job ends as soon as the result of its tool call stands in the transcript,
+    and only then. In the counter-checks it sounds on: an open question must never fall silent."""
+
+    ID = "toolu_01Question"
+
+    _end_lines = Supersede._end_lines
+
+    def setUp(self):
+        import numpy as np
+        import speech_service
+        self.np = np
+        self.s = speech_service
+        self.service = speech_service.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
+        self.service.state = "ready"
+        self.dir = Path(tempfile.mkdtemp(prefix="result"))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.addCleanup(self.service.end.set)
+        self.file = self.dir / "session.jsonl"
+        self._write(self._entry("assistant", {"type": "tool_use", "id": self.ID,
+                                              "name": "AskUserQuestion", "input": {}}))
+        for name, value in (("LAST_PCM", self.dir / "last.pcm"), ("RESULT_TICK", 0.01)):
+            patch = unittest.mock.patch.object(speech_service, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    @staticmethod
+    def _entry(kind: str, *blocks: dict) -> str:
+        return json.dumps({"type": kind, "message": {"content": list(blocks)}},
+                          ensure_ascii=False) + "\n"
+
+    def _result(self, ident: str = ID, **extra) -> str:
+        return self._entry("user", {"type": "tool_result", "tool_use_id": ident,
+                                    "content": "Blue", **extra})
+
+    def _write(self, text: str) -> None:
+        with open(self.file, "a", encoding="utf-8") as file:
+            file.write(text)
+
+    def _job(self, source: str = "a", **extra):
+        return self.s.Job(text="Claude asks which color it should be. First, red.",
+                          voice="narrator", tempo=1.0, keep_breath=True,
+                          round=self.service.round, source=source, priority=True, **extra)
+
+    def _watch(self, job, success_only: bool = False) -> threading.Thread:
+        worker = threading.Thread(target=self.service._result_await, daemon=True,
+                                  args=(job, self.s.ResultReader(str(self.file), self.ID),
+                                        success_only))
+        worker.start()
+        return worker
+
+    def _sounds_on(self, job, worker, alive: bool = True) -> None:
+        time.sleep(0.1)  # ten rounds
+        self.assertFalse(job.over(self.service.round) or job.settled)
+        self.assertEqual(worker.is_alive(), alive)
+
+    def test_queued_job_is_dropped_only_itself(self):
+        question, second, answer = self._job(), self._job(), self._job()
+        answer.priority = False
+        for x in (question, second, answer):
+            self.service.jobs.put(x)
+        foreign = self.service.current = self._job("b")
+        player = self.service.player = BufferPlayer()
+        player.queue_audio(self.np.ones(10, self.np.float32))
+        worker = self._watch(question)
+        self._sounds_on(question, worker)
+        self._write(self._result())
+        self.assertTrue(_wait_until(question.abort.is_set))
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        for x in (second, answer, foreign):
+            self.assertFalse(x.over(self.service.round) or x.settled)
+        self.assertEqual(player.buffered_samples(), 10)  # the foreign announcement sounds on
+        with self.assertLogs("speech_service", "INFO") as log:
+            self.assertFalse(self.service._take(question))
+        line, = self._end_lines(log)
+        self.assertEqual((line["reason"], line["settled"]), ("superseded", True))
+        self.assertGreaterEqual(line["result_ms"], 0)
+
+    def test_sounding_job_falls_silent(self):
+        question = self.service.current = self._job()
+        player = self.service.player = BufferPlayer()
+        patch = unittest.mock.patch.object(self.s.qwen, "synthesize_chunk",
+                                           return_value=self.np.ones(2400, self.np.float32))
+        patch.start()
+        self.addCleanup(patch.stop)
+        with self.assertLogs("speech_service", "INFO") as log:
+            player_thread = threading.Thread(target=self.service._output,
+                                             args=(None, question, None, "", None), daemon=True)
+            player_thread.start()
+            self.assertTrue(_wait_until(lambda: player.stream is not None))
+            self._watch(question)
+            self._write(self._result())
+            player_thread.join(timeout=5)
+        self.assertFalse(player_thread.is_alive())
+        self.assertEqual(player.buffered_samples(), 0)
+        line, = self._end_lines(log)
+        self.assertEqual((line["reason"], line.get("settled")), ("superseded", True))
+
+    def test_fetched_job_ends_at_the_take(self):
+        question = self._job()  # in no list, as between get and in_progress
+        self._write(self._result())
+        self._watch(question).join(timeout=5)
+        self.assertFalse(self.service._take(question))
+        self.assertTrue(question.done.is_set())
+
+    def test_continuation_after_the_microphone_pause_falls_silent_too(self):
+        question = self._job()
+        rest = self._job(continuation=True, plan=[("Sentence.", True)], abort=question.abort,
+                         done=question.done, result=question.result,
+                         settled=question.settled)
+        self.service.current = rest
+        player = self.service.player = BufferPlayer()
+        player.queue_audio(self.np.ones(10, self.np.float32))
+        self._write(self._result())
+        self._watch(question).join(timeout=5)
+        self.assertEqual(player.buffered_samples(), 0)
+        with self.assertLogs("speech_service", "INFO") as log:
+            self.service._end(rest, "aborted")
+        line, = self._end_lines(log)
+        self.assertEqual((line["reason"], line["settled"], line["continuation"]),
+                         ("superseded", True, True))
+
+    def test_paused_job_passes_settled_on(self):
+        # _pause creates the continuation itself; it must carry the same list
+        question = self.service.current = self._job()
+        question.priority = False
+        self.service.player = BufferPlayer()
+        self.service.jobs.put(self._job("b"))
+        self.assertTrue(self.service._pause(question, [("Rest.", True, None)], []))
+        self.assertIs(question.rest.settled, question.settled)
+
+    def test_other_result_and_mere_mention_end_nothing(self):
+        question = self._job()
+        worker = self._watch(question)
+        self._write(self._result("toolu_02Other"))
+        self._write(self._result("toolu_02Other", content=f"names {self.ID}"))
+        self._write(self._entry("user", {"type": "text", "text": self.ID}))
+        self._write(self._entry("assistant", {"type": "tool_result",
+                                              "tool_use_id": self.ID}))
+        self._write(f"{self.ID} no JSON\n[\"{self.ID}\"]\n")
+        self._sounds_on(question, worker)
+        self._write(self._result())
+        self.assertTrue(_wait_until(question.abort.is_set))
+
+    def test_error_counts_except_with_success_only(self):
+        # Plan in T3 Code: the call ends at once with an error, nothing is decided yet
+        plan, question = self._job(), self._job()
+        self._write(self._result(is_error=True))
+        worker = self._watch(plan, success_only=True)
+        self._sounds_on(plan, worker, alive=False)
+        self._watch(question).join(timeout=5)  # question aborted with Esc
+        self.assertTrue(question.settled)
+
+    def test_unreadable_file_ends_only_the_watching(self):
+        self.file.unlink()
+        question = self._job()
+        with self.assertLogs("speech_service", "ERROR") as log:
+            self._sounds_on(question, self._watch(question), alive=False)
+        self.assertNotIn(str(self.dir), "\n".join(log.output))
+
+    def test_started_line_and_rewritten_file(self):
+        reader = self.s.ResultReader(str(self.file), self.ID)
+        self.assertEqual(reader.read(), "")
+        line = self._result(content="Size “M”")
+        self._write(line[:40])
+        self.assertEqual(reader.read(), "")
+        self._write(line[40:-1])
+        self.assertEqual(reader.read(), "")  # not finished yet without the line end
+        self._write("\n")
+        self.assertEqual(reader.read(), "success")
+        self.file.write_text(self._result(is_error=True), encoding="utf-8")
+        self.assertEqual(reader.read(), "error")
+
+    def test_window_at_the_end_of_large_files(self):
+        with unittest.mock.patch.object(self.s, "RESULT_WINDOW", 400):
+            self._write(self._entry("user", {"type": "text", "text": "é" * 1000}))
+            self._write(self._result())
+            self.assertEqual(self.s.ResultReader(str(self.file), self.ID).read(), "success")
+
+    def test_worker_ends_with_job_service_and_load_error(self):
+        done, end, error = self._job(), self._job(), self._job()
+        worker = self._watch(done)
+        done.done.set()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        worker = self._watch(error)
+        self.service.state = "error"
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.service.state = "ready"
+        worker = self._watch(end)
+        self.service.end.set()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        for x in (done, end, error):
+            self.assertFalse(x.settled)
+
+    def test_request_starts_the_watching(self):
+        request = {"cmd": "speak", "text": "Claude asks.", "source": "a",
+                   "voice": self.s.qwen.DEFAULT_VOICE, "result_file": str(self.file),
+                   "result_id": self.ID}
+        with self.assertLogs("speech_service", "INFO") as log:
+            self.assertTrue(self.service._handle(request)["ok"])
+            without = {k: w for k, w in request.items() if k != "result_id"}
+            self.assertTrue(self.service._handle(without)["ok"])
+        lines = [json.loads(z.split("Received: ", 1)[1]) for z in log.output
+                 if "Received: " in z]
+        self.assertEqual([z.get("watched") for z in lines], [True, None])
+        with_id, without = (self.service.jobs.get_nowait() for _ in range(2))
+        self._write(self._result())
+        self.assertTrue(_wait_until(with_id.abort.is_set))
+        self.assertFalse(without.over(self.service.round))
+        for field, value in (("result_id", 1), ("result_file", True), ("success_only", "no"),
+                             ("result_from", "1"), ("result_from", -1)):
+            self.assertFalse(self.service._handle({**request, field: value})["ok"], field)
+
+    def test_call_sends_the_fields_only_together(self):
+        def request(*args):
+            with unittest.mock.patch.object(self.s, "service_start", return_value=True), \
+                    unittest.mock.patch.object(self.s, "send",
+                                               return_value={"ok": True}) as play, \
+                    unittest.mock.patch.object(sys, "argv", ["speech_service.py", *args,
+                                                             "Question."]):
+                self.s.main()
+            return play.call_args.args[0]
+
+        full = request("--until-result", self.ID, "--transcript", str(self.file), "--success-only")
+        self.assertEqual((full["result_id"], full["result_file"], full["success_only"]),
+                         (self.ID, str(self.file), True))
+        self.assertEqual(full["result_from"], 0)
+        pair = ("--until-result", self.ID, "--transcript", str(self.file))
+        self.assertEqual(request(*pair, "--result-from", "1700000000000")["result_from"],
+                         1700000000000)
+        self.assertNotIn("result_id", request())
+        # Incomplete or without effect: an error instead of an announcement that silently sounds on
+        for wrong in (pair[:2], pair[2:], ("--success-only",), ("--result-from", "5"),
+                      (*pair, "--deliver"), (*pair, "--file")):
+            with self.subTest(args=wrong), \
+                    unittest.mock.patch.object(self.s, "service_start") as start, \
+                    unittest.mock.patch.object(sys, "argv", ["speech_service.py", *wrong, "Q."]), \
+                    self.assertLogs("speech_service", "ERROR"):
+                self.assertEqual(self.s.main(), 1)
+                start.assert_not_called()
+
+    def test_result_from_before_the_approval_does_not_count(self):
+        # The earlier equal command was done already at the start of the hook, its result only
+        # comes into the file late: the open approval sounds on
+        def result(moment) -> str:
+            return json.dumps({**json.loads(self._result()), "timestamp": moment}) + "\n"
+
+        start = 1766500000000  # 2025-12-23T14:26:40Z
+        for moment, expected in (("2025-12-23T14:26:39.900Z", ""), (None, ""), ("yesterday", ""),
+                                 ("2025-12-23T14:26:40.100Z", "success")):
+            self.file.write_text(result(moment), encoding="utf-8")
+            reader = self.s.ResultReader(str(self.file), self.ID, start)
+            self.assertEqual(reader.read(), expected, moment)
 
 
 class Query:
@@ -2334,9 +2642,8 @@ class PriorityWithRealPlayer(unittest.TestCase):
     def _case(self, played: int) -> tuple:
         import numpy as np
         import speech_service
-        from mlx_audio.tts.audio_player import AudioPlayer
 
-        class NoDevice(AudioPlayer):
+        class NoDevice(real_player()):
             def start_stream(self):
                 self.playing = True
 
@@ -2367,9 +2674,8 @@ class PriorityWithRealPlayer(unittest.TestCase):
         sentence back too, recognized by the slice (base) of its audio in the buffer."""
         import numpy as np
         import speech_service
-        from mlx_audio.tts.audio_player import AudioPlayer
 
-        class NoDevice(AudioPlayer):
+        class NoDevice(real_player()):
             def start_stream(self):
                 self.playing = True
 
@@ -2804,7 +3110,7 @@ class File(unittest.TestCase):
         self.patches = [
             unittest.mock.patch.object(speech_service, "FILE_DIR", self.dir),
             unittest.mock.patch.object(speech_service, "receive",
-                                       lambda request, out: out.write(self.sound) and 0),
+                                       lambda request, out, **_: out.write(self.sound) and 0),
         ]
         for p in self.patches:
             p.start()
@@ -2852,6 +3158,182 @@ class File(unittest.TestCase):
         self.assertFalse(old.exists())
         if os.name == "posix":
             self.assertEqual(self.dir.stat().st_mode & 0o777, 0o700)
+
+
+@unittest.skipUnless(DEPENDENCIES and os.name == "posix", "needs numpy, soundfile and Unix sockets")
+class WholeSound(unittest.TestCase):
+    """Calls via main against a real service in the same process: if a job breaks off in the middle
+    of the text, the call ends with exit 1 instead of with half a file. Model, breath model and
+    player are replaced."""
+
+    TEXT = " ".join(f"This is the sentence number {n}, long enough for one chunk."
+                    for n in ("one", "two", "three", "four", "five"))
+
+    def setUp(self):
+        import numpy as np
+        import speech_service
+        self.np, self.s = np, speech_service
+        self.dir = Path(tempfile.mkdtemp(prefix="whole"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+        class Player:
+            def __init__(self, **_):
+                pass
+
+            def flush(self):
+                pass
+
+        def module(name, **content):
+            m = types.ModuleType(name)
+            m.__dict__.update(content)
+            return m
+
+        self.chunks = 0
+        self.at_chunk = lambda nr: None
+        self.load_attempts = 0
+        self.load_errors: list[str] = []
+        qwen = speech_service.qwen
+        for patch in (
+                unittest.mock.patch.dict(sys.modules, {
+                    "mlx_audio": module("mlx_audio"), "mlx_audio.tts": module("mlx_audio.tts"),
+                    "mlx_audio.tts.audio_player": module("mlx_audio.tts.audio_player",
+                                                         AudioPlayer=Player),
+                    "breath": module("breath", attenuate=None, load=lambda: None)}),
+                unittest.mock.patch.dict(os.environ, {
+                    "SPEECH_SERVICE_SOCKET": str(self.dir / "s.sock")}),
+                unittest.mock.patch.object(speech_service, "LOG_DIR", self.dir),
+                unittest.mock.patch.object(speech_service, "DEFAULT_LOG", self.dir / "s.log"),
+                unittest.mock.patch.object(speech_service, "FILE_DIR", self.dir / "files"),
+                unittest.mock.patch.object(speech_service, "STOCK_DIR", self.dir / "stock"),
+                # Mute switch, solo and volume of this computer lie next to it as well
+                unittest.mock.patch.object(speech_service, "LAST_PCM", self.dir / "last.pcm"),
+                unittest.mock.patch.object(speech_service, "choose_output", lambda: None),
+                unittest.mock.patch.object(speech_service, "note_foreign_job", lambda *_: ""),
+                unittest.mock.patch.object(speech_service.Service, "_microphone_load",
+                                           lambda _: None),
+                unittest.mock.patch.object(speech_service, "_service_process", self._start),
+                unittest.mock.patch.object(qwen, "load_tts_model", self._model),
+                unittest.mock.patch.object(qwen, "load_reference", lambda *_: ("G", "g")),
+                unittest.mock.patch.object(qwen, "load_manners", lambda *_: {}),
+                unittest.mock.patch.object(qwen, "synthesize_chunk", self._chunk)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.services: list = []
+        self.addCleanup(self._quit)
+
+    def _quit(self):
+        for service, thread in self.services:
+            service.end.set()
+            thread.join(5)
+
+    def _start(self, *_):
+        service = self.s.Service(self.s.socket_path(), 60)
+        thread = threading.Thread(target=service.run, daemon=True)
+        self.services.append((service, thread))
+        thread.start()
+
+    def _model(self):
+        self.load_attempts += 1
+        if self.load_errors:
+            # Only once a job is waiting: it should carry the reason in its result
+            end = time.monotonic() + 5
+            while self.services[-1][0].jobs.empty() and time.monotonic() < end:
+                time.sleep(0.01)
+            raise RuntimeError(self.load_errors.pop())
+        return object()
+
+    def _chunk(self, *_, **__):
+        self.chunks += 1
+        self.at_chunk(self.chunks)
+        return self.np.full(2400, 0.2, self.np.float32)
+
+    def _main(self, *arguments) -> tuple[int, bytes]:
+        out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with unittest.mock.patch.object(sys, "argv", ["speech_service.py", *arguments]), \
+                unittest.mock.patch.object(sys, "stdout", out), \
+                unittest.mock.patch.object(sys, "stderr", io.StringIO()):
+            rc = self.s.main()
+        out.flush()
+        return rc, out.buffer.getvalue()
+
+    def _error_at_the_first(self, _nr):
+        raise RuntimeError("out of memory")
+
+    def _error_at_the_third(self, nr):
+        if nr == 3:
+            raise RuntimeError("out of memory")
+
+    def _stop_at_the_third(self, nr):
+        if nr == 3:
+            self.s.send({"cmd": "stop"})
+
+    def test_file_only_with_the_whole_sound(self):
+        rc, out = self._main("--file", self.TEXT)
+        self.assertEqual(rc, 0)
+        self.assertTrue(Path(out.decode().strip()).is_file())
+        for abort in (self._error_at_the_third, self._stop_at_the_third):
+            with self.subTest(abort=abort.__name__):
+                self.chunks, self.at_chunk = 0, abort
+                self.assertEqual(self._main("--file", self.TEXT), (1, b""))
+                self.assertEqual(len(list((self.dir / "files").iterdir())), 1)
+
+    def test_deliver_for_a_file_on_another_device(self):
+        rc, whole = self._main("--deliver", self.TEXT)
+        self.assertEqual(rc, 0)
+        with unittest.mock.patch.dict(os.environ, {self.s.WHOLE_VARIABLE: "1"}):
+            self.chunks = 0
+            # The same sound, without the end mark behind it
+            self.assertEqual(self._main("--deliver", self.TEXT), (0, whole))
+            self.chunks, self.at_chunk = 0, self._error_at_the_third
+            self.assertEqual(self._main("--deliver", self.TEXT), (1, b""))
+        # A player has played the start already: exit 0 as before
+        self.chunks = 0
+        rc, part = self._main("--deliver", self.TEXT)
+        self.assertEqual(rc, 0)
+        self.assertTrue(0 < len(part) < len(whole))
+
+    def test_older_service_without_final(self):
+        def receive(_request, output, header_line=None, **__):
+            header_line.update({"ok": True})
+            output.write(b"\x00\x10")
+            return 0
+
+        with unittest.mock.patch.object(self.s, "receive", receive):
+            self.assertEqual(self.s.whole_fetch({}), b"\x00\x10")
+
+    def test_wait_ends_with_1_after_an_error(self):
+        self.at_chunk = self._error_at_the_first
+        rc, out = self._main("--wait", self.TEXT)
+        self.assertEqual((rc, json.loads(out)["error"]), (1, "out of memory"))
+
+    def test_job_while_the_loading_fails(self):
+        # Between the check and the queueing: nobody emptied the queue any more, --wait never
+        # returned
+        service = self.s.Service(self.dir / "t.sock", 60)
+
+        def fails(*_):
+            service.state, service.error = "error", "Card full"
+
+        replies: list = []
+        with unittest.mock.patch.object(service, "_received_report", fails):
+            thread = threading.Thread(daemon=True, target=lambda: replies.append(
+                service._handle({"cmd": "speak", "text": "Sentence.", "wait": True})))
+            thread.start()
+            thread.join(3)
+        self.assertEqual([a["job"].get("error") for a in replies], ["Card full"])
+
+    def test_after_a_load_error_the_next_job_loads_anew(self):
+        self.load_errors = ["Card full"]
+        rc, out = self._main("--wait", "The first sentence.")
+        self.assertEqual(rc, 1)
+        self.assertIn("Card full", json.loads(out)["error"])
+        # The reason stays visible until the next job comes
+        self.assertEqual(self.s.send({"cmd": "status"})["state"], "error")
+        self.assertEqual(self._main("--file", self.TEXT)[0], 0)
+        self.assertEqual((self.load_attempts, len(self.services)), (2, 2))
+        # A second call that had still seen the error does not hit the new service
+        self.assertFalse(self.s.send({"cmd": "quit", "error_only": True})["ok"])
+        self.assertFalse(self.services[1][0].end.is_set())
 
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
@@ -3246,7 +3728,8 @@ class Bundle(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="withoutmodel")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         self.service.path = Path(tmp) / "s.sock"  # state file there, not into /tmp
-        with unittest.mock.patch.dict(sys.modules, {"mlx_audio.tts.audio_player": None}), \
+        modules = {"mlx_audio": types.ModuleType("mlx_audio"), "mlx_audio.tts": None}
+        with unittest.mock.patch.dict(sys.modules, modules), \
                 self.assertLogs("speech_service", "ERROR"):
             self.service._speaker()
         self.assertEqual((self.service.state, self.service.breath), ("error", "unchecked"))
@@ -3887,9 +4370,8 @@ class StreamWithRealPlayer(unittest.TestCase):
     def _case(self, played: int):
         import numpy as np
         import speech_service
-        from mlx_audio.tts.audio_player import AudioPlayer
 
-        class NoDevice(AudioPlayer):
+        class NoDevice(real_player()):
             def start_stream(self):
                 self.playing = True
 

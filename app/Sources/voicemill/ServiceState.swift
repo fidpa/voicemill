@@ -24,6 +24,9 @@ final class ServiceState {
     private(set) var phase = Phase.off
     /// The service reports the audio output as failing (output_failing in the state file)
     private(set) var failing = false
+    /// Whether coreaudiod hangs (hung under core_audio in the state file); nil: unknown, no
+    /// service or one that does not know the field
+    private(set) var coreAudioHung: Bool?
     private(set) var mute = false
     /// End of the deadline of the mute switch; nil without a deadline or when not muted
     private(set) var muteUntil: Date?
@@ -55,6 +58,7 @@ final class ServiceState {
     func read() {
         var new = Phase.off
         var newFailing = false
+        var newCoreAudio: Bool?
         let file = Identity.serviceDir.appendingPathComponent(Identity.stateFile)
         if let data = try? Data(contentsOf: file),
            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -67,14 +71,16 @@ final class ServiceState {
             default: new = .off
             }
             newFailing = object["output_failing"] is [String: Any]
+            newCoreAudio = (object["core_audio"] as? [String: Any])?["hung"] as? Bool
         }
         let (newMute, newUntil) = ServiceState.muteRead()
         let newSolo = ServiceState.soloRead()
         deadlineSet([newUntil, newSolo].compactMap { $0 }.min())
-        if new != phase || newFailing != failing || newMute != mute || newUntil != muteUntil
-            || newSolo != soloUntil {
+        if new != phase || newFailing != failing || newCoreAudio != coreAudioHung
+            || newMute != mute || newUntil != muteUntil || newSolo != soloUntil {
             phase = new
             failing = newFailing
+            coreAudioHung = newCoreAudio
             mute = newMute
             muteUntil = newUntil
             soloUntil = newSolo

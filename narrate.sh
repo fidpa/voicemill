@@ -33,6 +33,7 @@ readonly OWN_VOICES
 readonly DEFAULT_TEMPO="1.20"
 
 TMP_DIR=""
+PART=""  # MP3 in the making, next to its target
 # The models are public; without this Hugging Face asks for a token on every run
 export HF_HUB_VERBOSITY=error
 
@@ -41,6 +42,7 @@ error() { echo "$(date '+%H:%M:%S') ERROR: $*" >&2; }
 
 cleanup() {
     [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]] && rm -rf "${TMP_DIR}"
+    [[ -n "${PART}" ]] && rm -f "${PART}"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -77,6 +79,34 @@ voice_list() {
         [ -e "${f}" ] || continue
         basename "${f}" .wav
     done | sort -u
+}
+
+# Input -> path without extension, the same for all inputs that would give the same MP3
+target_ident() {
+    local dir path small
+    dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)"
+    path="${dir}/$(basename "$1")"
+    # The file systems of macOS and Windows mostly do not tell upper from lower case
+    small="$(printf '%s' "${path}" | tr '[:upper:]' '[:lower:]')"
+    [[ "${path}" -ef "${small}" ]] && path="${small}"
+    printf '%s' "${path%.*}"
+}
+
+# Stops before the first computation if two inputs would give the same MP3
+targets_check() {
+    local src ident i
+    local -a seen=() sources=()
+    for src in "$@"; do
+        ident="$(target_ident "${src}")"
+        for ((i = 0; i < ${#seen[@]}; i++)); do
+            [[ "${seen[i]}" == "${ident}" ]] || continue
+            [[ "${sources[i]}" -ef "${src}" ]] && continue  # named twice, the same result
+            error "${sources[i]} and ${src} would both give ${src%.*}.mp3; call them one by one with -o"
+            return 1
+        done
+        seen+=("${ident}")
+        sources+=("${src}")
+    done
 }
 
 # Input -> text file for qwen.py; path on stdout
@@ -123,8 +153,13 @@ narrate() {
 
     local -a filter=()
     [[ "${tempo}" != "1" && "${tempo}" != "1.0" && "${tempo}" != "1.00" ]] && filter=(-af "atempo=${tempo}")
-    ffmpeg -v error -y -i "${TMP_DIR}/audio.wav" "${filter[@]+"${filter[@]}"}" -codec:a libmp3lame -q:a 2 "${target}" \
-        || { error "MP3 failed: ${src}"; return 1; }
+    # First write next to it, then rename: if ffmpeg aborts, an existing MP3 stays intact.
+    # The extension stays at the end, ffmpeg recognizes the format by it
+    PART="${target%.*}.part-$$.${target##*.}"
+    ffmpeg -v error -y -i "${TMP_DIR}/audio.wav" "${filter[@]+"${filter[@]}"}" -codec:a libmp3lame -q:a 2 "${PART}" \
+        && mv -f "${PART}" "${target}" \
+        || { error "MP3 failed: ${src}"; rm -f "${PART}"; PART=""; return 1; }
+    PART=""
     # Only after the finished MP3, so that no new timings file lies next to an old MP3
     if [[ -n "${timings}" ]]; then
         "${PY}" "${DIR}/tools/timings.py" --voice "${voice}" --tempo "${tempo}" \
@@ -159,6 +194,8 @@ main() {
     command -v ffmpeg >/dev/null 2>&1 || { error "ffmpeg missing (brew install ffmpeg, on Linux apt install ffmpeg)"; exit 1; }
     [[ -f "${DIR}/voices/${voice}.wav" || -f "${OWN_VOICES}/${voice}.wav" ]] || { error "Voice '${voice}' missing; available: $(voice_list | tr '\n' ' ')"; exit 1; }
     awk -v t="${tempo}" 'BEGIN { exit !(t+0 >= 0.5 && t+0 <= 2.0) }' || { error "Tempo ${tempo} is not between 0.5 and 2.0"; exit 1; }
+
+    targets_check "${inputs[@]}" || exit 1
 
     # Explicitly under TMPDIR: macOS mktemp puts -t under /var/folders and ignores
     # TMPDIR, which fails in a sandbox with its own temp directory

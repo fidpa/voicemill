@@ -21,17 +21,52 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ "$(uname -s)" == MINGW* ]] && DIR="$(cygpath -m "${DIR}")"
 readonly DIR
 readonly VENV="${DIR}/.venv"
+readonly VENV_OLD="${VENV}.old"  # the previous environment, while the new one is being created
 readonly DRIVER_MIN=580
 readonly COMPUTE_MIN=75  # compute capability 7.5 times 10, lower limit of MLX via CUDA
 readonly FREE_MIN=6000  # MiB on the card, measured 7.2 GB at the peak (audiobook, Stimmwerk, 2026-11-30)
 readonly GLIBC_MIN=235  # glibc 2.35 times 100: the packages mlx and mlx-cuda-13 are manylinux_2_35
 
 CREATED=0
-# speak.sh and the hook script would take half a .venv for valid; hence remove it
 error() {
     echo "ERROR: $*" >&2
-    [[ "${CREATED}" == 1 ]] && rm -rf "${VENV}"
     exit 1
+}
+
+# At the end, also after Ctrl+C: speak.sh and the hook script would take half a .venv for valid,
+# hence remove it. If there was one before, it applies again
+clean_up() {
+    [[ "${CREATED}" == 1 ]] || return 0
+    rm -rf "${VENV}"
+    if [[ -e "${VENV_OLD}" || -L "${VENV_OLD}" ]]; then
+        mv "${VENV_OLD}" "${VENV}" && echo "The previous environment stays in force." >&2
+    fi
+}
+trap clean_up EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Before creating: the previous .venv waits under VENV_OLD until the new one is checked. If one
+# lies there already, an earlier run was ended hard, and the .venv next to it is only half done
+make_room() {
+    if [[ -e "${VENV_OLD}" || -L "${VENV_OLD}" ]]; then
+        rm -rf "${VENV}" || error "${VENV} cannot be replaced"
+    elif [[ -e "${VENV}" || -L "${VENV}" ]]; then
+        mv "${VENV}" "${VENV_OLD}" \
+            || error "${VENV} cannot be replaced, is a program still using it?"
+    fi
+    CREATED=1
+}
+
+# The new environment is checked and stays, even if something fails afterwards
+take_over() {
+    CREATED=0
+    # Rename first: if the run ends in the middle of deleting, the next one would otherwise take
+    # the rest for the good old environment
+    if [[ -e "${VENV_OLD}" || -L "${VENV_OLD}" ]]; then
+        rm -rf "${VENV}.gone"
+        mv "${VENV_OLD}" "${VENV}.gone" && rm -rf "${VENV}.gone"
+    fi
 }
 
 [[ $# -eq 0 ]] || { echo "Call: $0 (without arguments)" >&2; exit 2; }
@@ -126,11 +161,8 @@ readonly VENV_PY
 
 if command -v uv >/dev/null 2>&1; then
     echo "Creating ${VENV} with uv ..."
-    # A repeated call (update) replaces the .venv. Newer uv versions demand --clear for that and
-    # abort otherwise, older ones do not know the option; the variable is understood by the new
-    # ones, the old ones pass over it and replace anyway
-    UV_VENV_CLEAR=1 uv venv -q --python 3.12 "${VENV}" || error "uv venv failed"
-    CREATED=1
+    make_room
+    uv venv -q --python 3.12 "${VENV}" || error "uv venv failed"
     uv pip install -q --python "${VENV_PY}" -r "${PACKAGES}" || error "Installation failed"
 else
     py=()
@@ -154,8 +186,8 @@ else
     fi
     [[ ${#py[@]} -gt 0 ]] || error "Python missing: ${PY_NOTICE}"
     echo "Creating ${VENV} with ${py[*]} ..."
+    make_room
     "${py[@]}" -m venv "${VENV}" || error "venv failed (on Linux the package ${py[*]}-venv is often missing)"
-    CREATED=1
     "${VENV_PY}" -m pip install -q --upgrade pip \
         && "${VENV_PY}" -m pip install -q -r "${PACKAGES}" \
         || error "Installation failed"
@@ -168,12 +200,13 @@ if [[ "${SYSTEM}" == MINGW* ]]; then
     "${VENV_PY}" "${DIR}/tools/qwen_gguf.py" devices \
         || error "Without a Vulkan graphics card voicemill does not compute on Windows itself. The remote mode via a Mac or Linux computer keeps working (integrations/claude-code/README.md, section On Windows)."
     # From here the .venv stays even after an error: only the download is missing then
-    CREATED=0
+    take_over
     "${VENV_PY}" "${DIR}/tools/models.py" load \
         || error "Model files not downloaded. To catch up: ${VENV_PY} ${DIR}/tools/models.py load"
     "${VENV_PY}" "${DIR}/tools/qwen_gguf.py" probe || error "Probe failed, see above"
     echo "Done. Test: ${DIR}/speak.sh --file 'This is a test.'"
     exit 0
 fi
+take_over
 echo "Done. Test: echo 'This is a test.' > /tmp/test.txt && ${DIR}/narrate.sh /tmp/test.txt"
 echo "The first call downloads the speech models (about 3 GB) and therefore takes a few minutes."

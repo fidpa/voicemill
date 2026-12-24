@@ -30,6 +30,10 @@ final class SetupModel: ObservableObject {
     // Listening test
     @Published var voice = Identity.defaultVoice
     @Published var sampleRunning = false
+    @Published var sampleError = ""
+    /// Voice not saved or overridden. A field of its own, because the next step already fetches
+    /// the plan and empties message
+    @Published var voiceNotice = ""
     var voices: [String] { core.voices }
 
     // Conversation mode
@@ -94,14 +98,30 @@ final class SetupModel: ObservableObject {
 
     func sample() {
         sampleRunning = true
+        sampleError = ""
         let p = core.speak(["--wait", "-v", voice, "-t", Identity.sampleTempo,
                             "--louder", Identity.sampleLouder, Texts.sampleSentence])
-        Call.start(p) { _ in self.sampleRunning = false }
+        Call.start(p) { run in
+            self.sampleRunning = false
+            if run.rc != 0 { self.sampleError = run.message }
+        }
     }
 
     func voiceSave() {
+        let name = voice
+        voiceNotice = ""
         Call.start(core.process(core.hookScript,
-                                ["set", "SPEAK_VOICE=\(voice)", "--json"])) { _ in }
+                                ["set", "SPEAK_VOICE=\(name)", "--json"])) { run in
+            guard run.rc == 0 else {
+                self.voiceNotice = Texts.voiceNotSaved(run.message)
+                return
+            }
+            let sources = run.json["overridden"] as? [String] ?? []
+            if !MenuBar.applied(run.json, chosen: name, previous: nil).takesEffect
+                && !sources.isEmpty {
+                self.voiceNotice = Texts.overriddenText(Texts.theVoice, sources)
+            }
+        }
     }
 
     private var options: [String] {
@@ -110,9 +130,10 @@ final class SetupModel: ObservableObject {
     }
 
     /// Fetch the plan without writing; with another installation also the plan with --switch,
-    /// so that the user sees what that changes
-    func planFetch() {
-        message = ""
+    /// so that the user sees what that changes. afterError leaves the message of a failed
+    /// registration standing
+    func planFetch(afterError: Bool = false) {
+        if !afterError { message = "" }
         Call.start(core.process(core.hookScript, ["register"] + options + ["--json"])) { run in
             let json = run.json
             self.checkValue = json["check_value"] as? String ?? ""
@@ -121,7 +142,7 @@ final class SetupModel: ObservableObject {
             self.conflict = conflicts.contains { $0.contains("other installation") }
             if !self.conflict && !conflicts.isEmpty {
                 self.message = conflicts.joined(separator: "\n")
-            } else if json.isEmpty {
+            } else if conflicts.isEmpty && run.rc != 0 {
                 self.message = run.message
             }
             if self.conflict {
@@ -158,7 +179,7 @@ final class SetupModel: ObservableObject {
             } else {
                 let conflicts = json["conflicts"] as? [String] ?? []
                 self.message = conflicts.isEmpty ? run.message : conflicts.joined(separator: "\n")
-                self.planFetch()
+                self.planFetch(afterError: true)
             }
         }
     }
@@ -286,6 +307,9 @@ struct SetupView: View {
                 Button(Texts.speakSample) { model.sample() }.disabled(model.sampleRunning)
                 if model.sampleRunning { Text(Texts.sampleRunning).foregroundColor(.secondary) }
             }
+            if !model.sampleError.isEmpty {
+                line(false, model.sampleError)
+            }
         }
     }
 
@@ -309,8 +333,14 @@ struct SetupView: View {
                     }
                 }
             }
+            if !model.voiceNotice.isEmpty {
+                line(false, model.voiceNotice)
+            }
             if !model.message.isEmpty {
                 line(false, model.message)
+                if model.plan.isEmpty && !model.conflict {
+                    Button(Texts.retry) { model.planFetch() }
+                }
             }
             if model.conflict {
                 Text(Texts.otherInstallation).fixedSize(horizontal: false, vertical: true)

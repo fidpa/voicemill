@@ -105,6 +105,41 @@ def generate(target: Path) -> None:
     pdf.close()
 
 
+def generate_pages(target: Path, pages: list) -> None:
+    """
+    PDF from single pages for one test case: per page HTML, a function that draws on the
+    fitz.Page, or a list of both.
+    """
+    pdf = fitz.open()
+    for content in pages:
+        page = pdf.new_page(width=WIDTH, height=HEIGHT)
+        for part in content if isinstance(content, list) else [content]:
+            if callable(part):
+                part(page)
+            else:
+                page.insert_htmlbox(TEXT_AREA, part, css=CSS)
+    pdf.save(target, garbage=4, deflate=True)
+    pdf.close()
+
+
+def grid(page: fitz.Page, columns: list[int], rows: list[int],
+         merged: bool = False) -> None:
+    """Table lines at these x and y values; merged: first column across all rows."""
+    for x in columns:
+        page.draw_line((x, rows[0]), (x, rows[-1]))
+    for y in rows:
+        inner = merged and y not in (rows[0], rows[-1])
+        page.draw_line((columns[1] if inner else columns[0], y), (columns[-1], y))
+
+
+def scan(page: fitz.Page, html: str) -> None:
+    """Text only as an image on the page, as from a scanner, without a text layer."""
+    with fitz.open() as template:
+        sheet = template.new_page(width=WIDTH, height=HEIGHT)
+        sheet.insert_htmlbox(TEXT_AREA, html, css=CSS)
+        page.insert_image(page.rect, pixmap=sheet.get_pixmap(dpi=200, colorspace=fitz.csGRAY))
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         print(__doc__)

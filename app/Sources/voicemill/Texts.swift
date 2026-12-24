@@ -32,6 +32,31 @@ enum Texts {
         return "Audio output failing since \(format.string(from: since)), replies here stay silent"
     }
     static let outputFailingHelp = "With ⌥ \"Quit service\", the next reply starts it again"
+    /// Hanging coreaudiod (field core_audio): status line, restart on a click, notification
+    static let coreAudioStatus = "Core Audio hangs, no sound here"
+    static let coreAudioStatusHelp = "The sound service of macOS does not respond. \"Quit "
+        + "service\" does not help against that, \"\(coreAudioRestart)\" does."
+    static let coreAudioRestart = "Restart Core Audio …"
+    static let coreAudioRestartTitle = "Restart Core Audio?"
+    static let coreAudioRestartText = "Every sound on this Mac breaks off for a moment, including "
+        + "running calls and recordings. If macOS is waiting for a permission right now, for the "
+        + "microphone for instance, answer that question first. After that macOS asks for your "
+        + "password; voicemill neither sees nor stores it."
+    static let restart = "Restart"
+    /// In the password dialog; without quotation marks, the text stands in an AppleScript
+    static let coreAudioPassword = "voicemill wants to restart Core Audio."
+    static let coreAudioCancelled = "Cancelled, Core Audio was not restarted."
+    static let coreAudioMissing = "macOS names no running process of Core Audio. It starts again "
+        + "on its own; wait a moment."
+    static let coreAudioByHand = "In the terminal it works with: sudo killall coreaudiod"
+    static let coreAudioNotify = "Notify when Core Audio hangs"
+    static let coreAudioNotifyHelp = "One notification of macOS per hang, no others"
+    static let coreAudioNotifyOff = "Notify when Core Audio hangs: not allowed"
+    static let coreAudioNotifyDenied = "macOS does not allow notifications from voicemill. Allow "
+        + "them in the System Settings under Notifications > voicemill."
+    static let coreAudioHung = "Core Audio hangs"
+    static let coreAudioNotification = "Nothing plays on this Mac right now. You can restart Core "
+        + "Audio in the menu of voicemill."
     static let symbolFailing = "voicemill, audio output failing"
     static let symbolSolo = "voicemill, solo"
     static let fromTheApp = "from the app"
@@ -303,6 +328,9 @@ enum Texts {
     static let sampleText = "Choose a voice and listen to it. The first sample takes a few "
         + "seconds longer because the model loads."
     static let sampleRunning = "Speaking …"
+    static func voiceNotSaved(_ reason: String) -> String {
+        "The voice was not saved: \(reason)"
+    }
 
     static let consent = "voicemill reads Claude's answers aloud. For this it registers itself "
         + "in the settings of Claude Code. Your other entries stay."

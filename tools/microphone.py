@@ -20,6 +20,11 @@ Usage:
         Device, processes with input and the result; always asks the processes, also without a
         running device. Exit 0, also when the microphone is busy; exit 1 when the query does not
         work here (not macOS, macOS before 14.2); exit 2 on a wrong call.
+    python3 -I tools/microphone.py --probe [PID]
+        Whether Core Audio responds: asks only for the list of the devices, healthy in 0.3 to 0.4 s
+        (measured on Stimmwerk). Exit 0 with at least one device, otherwise 1; without a deadline,
+        if coreaudiod hangs, so does the call. With PID it ends with exit 1 as soon as this process
+        is no longer its parent process.
 """
 
 # Without this import the annotations with X | None fail under Python 3.9 (the system Python of
@@ -32,6 +37,7 @@ import json
 import os
 import struct
 import sys
+import threading
 import time
 from typing import NamedTuple
 
@@ -45,6 +51,7 @@ IGNORE_DEFAULT = frozenset({"com.rogueamoeba.arkaudiod", "io.github.fidpa.voicem
 _COREAUDIO = "/System/Library/Frameworks/CoreAudio.framework/CoreAudio"
 _COREFOUNDATION = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 _SYSTEM = 1  # kAudioObjectSystemObject
+PARENT_ROUND = 0.5  # seconds between two looks of the probe at its parent process
 _UTF8 = 0x08000100  # kCFStringEncodingUTF8
 
 
@@ -196,6 +203,25 @@ def devices() -> list[str] | None:
     return running
 
 
+def answers() -> bool:
+    """Does Core Audio name at least one device? Does not return while coreaudiod hangs; the speech
+    service therefore asks in a process of its own (standstill.CoreAudio)."""
+    try:
+        libs = _load()
+    except OSError:
+        return False
+    return libs is not None and bool(_numbers(_raw(libs[0], _SYSTEM, _DEVICES)))
+
+
+def _end_with_parent(pid: int) -> None:
+    """Thread of its own in the probe: ends it as soon as pid is no longer its parent process. The
+    main thread can hang in Core Audio and does not notice it itself; this way even a SIGKILL of the
+    service leaves no probe behind."""
+    while os.getppid() == pid:
+        time.sleep(PARENT_ROUND)
+    os._exit(1)
+
+
 def device_running() -> bool | None:
     """Is any device with an input stream running? None when unknown."""
     entries = devices()
@@ -271,7 +297,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="output as JSON")
     parser.add_argument("--ignore", default="",
                         help="bundle IDs or program names, separated by spaces")
+    parser.add_argument("--probe", type=int, nargs="?", const=0, metavar="PID",
+                        help="only check whether Core Audio responds; ends with the parent process "
+                             "PID")
     args = parser.parse_args(argv)
+    if args.probe is not None:
+        if args.probe:
+            threading.Thread(target=_end_with_parent, args=(args.probe,), daemon=True).start()
+        return 0 if answers() else 1
     ignore = set(args.ignore.split())
     begin = time.perf_counter()
     running = devices()

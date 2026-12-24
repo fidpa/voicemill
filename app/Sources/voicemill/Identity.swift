@@ -67,6 +67,8 @@ enum Identity {
     static let symbolCheck = "checkmark.circle"
     static let symbolRemove = "trash"
     static let symbolQuitService = "power"
+    static let symbolCoreAudio = "arrow.clockwise"
+    static let symbolCoreAudioNotify = "bell"
     static let symbolLogin = "person.crop.circle.badge.checkmark"
     static let symbolLog = "doc.text"
     static let symbolAbout = "info.circle"
@@ -138,6 +140,12 @@ enum Identity {
     /// a choice projectDurationDefault (as PROJECT_MUTE_DEFAULT in the hook script)
     static let projectDuration = "projectDuration"
     static let projectDurationDefault = 60
+    /// UserDefaults: notification about a hanging Core Audio on, and whether this hang has been
+    /// notified
+    static let coreAudioNotify = "coreAudioNotify"
+    static let coreAudioNotified = "coreAudioNotified"
+    /// Identifier of the notification; a new one replaces the old one
+    static let coreAudioNotificationID = "core-audio"
     /// Right edge of the column in the menu "Projects" (until when muted, when last spoken)
     static let projectColumn: CGFloat = 230
 }
