@@ -52,6 +52,9 @@ Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this
     python3 integrations/claude-code/claude_speak.py microphone [on|off] [--json]
         pause while another program uses the microphone, macOS only; exit 1 if that does not
         work here
+    python3 integrations/claude-code/claude_speak.py let-finish [on|off] [--json]
+        let answers finish before a question or approval of another session sounds; off: it
+        interrupts after the running sentence
     python3 integrations/claude-code/claude_speak.py stock [on|off|clear|redo-last]
         [--json]   stock of fixed announcements in the service here: switch it, delete all or
         the last recording; the service computes deleted ones anew the next time
@@ -90,7 +93,9 @@ together is in README.md next to this file; here only what is needed to read the
 - question and approval also name the transcript and the ID of their call to the service
   (--until-result): it ends the announcement as soon as the result stands there, for a question
   right after the answer, for an approval with the end of the command. An approval carries no ID,
-  the hook searches for its call (result_of_approval).
+  the hook searches for its call (result_of_approval). If it is not in the transcript yet after
+  APPROVAL_WAIT, the announcement already sounds, and the hook supplies the ID later through a
+  file (--id-from, id_supply).
 - abort (StopFailure, comes instead of Stop at an error of the API) speaks a fixed sentence
   per field error, at the subscription limit with the time from which it continues; the error
   text itself never. A limit or an account error sounds once for all sessions, another error
@@ -166,6 +171,10 @@ together is in README.md next to this file; here only what is needed to read the
   microphone (speech_service.py, _microphone_watch, through microphone.py), and it holds
   player.lock meanwhile, so that no other computer plays here. A device without its own
   service does not pause.
+- let-finish off (menu of the app) creates the file LET_FINISH_OFF next to player.lock on this
+  device only. Without it a running answer finishes before a job with --priority sounds; while it
+  lies there, the service here pauses the answer of another session after the running sentence
+  (speech_service.py, _priority_waiting). A device without its own service never interrupts.
 - duck on (menu of the app) creates the file DUCK next to player.lock on this device only,
   duck-level (slider of the app) the level next to it. The app starts duck watch
   (tools/duck.py), which watches player.lock without taking the lock. While something sounds
@@ -417,6 +426,12 @@ ABORT_WINDOW = 600  # seconds
 # Seconds question and approval wait until the tool call is in the transcript: on 2026-12-02 the
 # marker before it was not yet on disk when PreToolUse was called
 TRANSCRIPT_WAIT = 3.0
+# An approval waits for less time and supplies the ID of its call later (id_supply): Claude Code
+# writes an answer into the transcript only when it is complete, its first calls already ask by
+# then. From 2026-12-22 to 2026-12-24 the full deadline ran out 128 times, the call came in the
+# median a good 5 s after the start of the hook. Not 0: in 90 of 316 approvals the command was
+# already finished after one second (all measured on Stimmwerk)
+APPROVAL_WAIT = 1.0
 # An approval from a subagent is never in transcript_path but in its own transcript under
 # <session>/subagents/agent-*.jsonl: on 2026-12-07 156 of 163 spoken approvals were like that
 # (measured on Stimmwerk), and each waited the full TRANSCRIPT_WAIT seconds. approval therefore
@@ -727,6 +742,9 @@ DUCK_LEVEL_DEFAULT = 50  # percent, as LEVEL_DEFAULT in duck.py
 # (stock_dir)
 STOCK_OFF = "stock-off"
 STOCK_LAST = "last"  # as LAST in stock.py
+# Let answers finish (let_finish_command): switch as LET_FINISH_OFF in speech_service.py, on
+# without a file
+LET_FINISH_OFF = "let-finish-off"
 MUTE_RC = 75  # no error of the player, play reports it as muted
 LOCK_AGE = 600  # seconds; a spoken answer rarely lasts a minute
 LOCK_PY = (
@@ -1349,8 +1367,15 @@ CALL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,199}")  # tool_use_id, never l
 # in seconds. Measured on Stimmwerk on 2026-12-23 on 351 approvals: median 0.2 s, 334 of them
 # within 10 s
 CALL_AT_MOST = 10
+# A later identical call is not its own: on 204 assigned approvals the call was made at least 0.1 s
+# before the hook (measured on Stimmwerk on 2026-12-24). The second is a reserve
+CALL_AFTER_START = 1
 # Seconds an approval still waits for its call when an identical one is already there
 CALL_WAIT_ON = 0.5
+# This long the hook goes on searching after the handover (id_supply), in seconds. The last part of
+# the answer came at most 24.5 s after the start of the hook (60 approvals, measured on Stimmwerk on
+# 2026-12-24)
+CALL_LATER = 30.0
 
 
 class Stopwatch:
@@ -3458,6 +3483,38 @@ def microphone_command(arguments: list[str]) -> int:
     return 0
 
 
+def let_finish_on() -> bool:
+    # os.path.exists as in the service (_let_finish): so both read the same for a locked directory
+    return not os.path.exists(player_lock().with_name(LET_FINISH_OFF))
+
+
+def let_finish_command(arguments: list[str]) -> int:
+    """let-finish [on|off] [--json]: whether a running answer finishes before a question or
+    approval of another session sounds, for all projects on this device; without a value only read.
+    Works at once in the service here (speech_service.py reads the file LET_FINISH_OFF next to
+    player.lock). Prints the state, with --json as {"let_finish": true|false}; exit 1 if the
+    switch is not writable, 2 on a wrong call."""
+    parser = argparse.ArgumentParser(prog="claude_speak.py let-finish",
+                                     description="Let answers finish")
+    parser.add_argument("switch", nargs="?", choices=("on", "off"),
+                        help="without a value only read")
+    parser.add_argument("--json", action="store_true", help="result as JSON")
+    args = parser.parse_args(arguments)
+    file = player_lock().with_name(LET_FINISH_OFF)
+    try:
+        if args.switch == "on":
+            file.unlink(missing_ok=True)
+        elif args.switch == "off":
+            _replace(file, b"")
+    except OSError as e:
+        log.error("Switch \"Let answers finish\" not writable: %s", e)
+        return 1
+    on = let_finish_on()
+    print(json.dumps({"let_finish": on}) if args.json
+          else f"Let answers finish: {'on' if on else 'off'}")
+    return 0
+
+
 def stock_dir() -> Path:
     """STOCK_DIR of the service: in its cache, on Linux without XDG_CACHE_HOME as there."""
     if sys.platform == "darwin":
@@ -3708,17 +3765,23 @@ def fixed_part(text: str) -> str:
 
 def result_options(result) -> list[str]:
     """Options for the speak.sh of this device, so that the service ends the announcement as soon
-    as the result of the call stands in the transcript (speech_service.py --until-result); empty
-    if a value is missing or does not fit. result comes from result_of_question or
-    result_of_approval, in play as JSON."""
+    as the result of the call stands in the transcript (speech_service.py --until-result, without
+    an ID --id-from); empty if a value is missing or does not fit. result comes from
+    result_of_question, result_of_approval or result_later, in play as JSON."""
     if not isinstance(result, dict):
         return []
     ident, file = result.get("id"), result.get("file")
-    if not (isinstance(ident, str) and CALL_ID.fullmatch(ident)
-            and isinstance(file, str) and os.path.isabs(file)):
+    later = result.get("later")
+    if not (isinstance(file, str) and os.path.isabs(file)):
+        return []
+    if isinstance(ident, str) and CALL_ID.fullmatch(ident):
+        origin = ["--until-result", ident]
+    elif ident is None and isinstance(later, str) and os.path.isabs(later):
+        origin = ["--id-from", later]
+    else:
         return []
     start = result.get("from")
-    return ["--until-result", ident, "--transcript", file,
+    return [*origin, "--transcript", file,
             *(["--success-only"] if result.get("success_only") is True else []),
             *(["--result-from", str(start)] if type(start) is int and start > 0 else [])]
 
@@ -4819,10 +4882,10 @@ def call_of_a_subagent(transcript: str, payload: dict) -> bool:
     return False
 
 
-def transcript_await(payload: dict) -> str:
+def transcript_await(payload: dict, wait: float = TRANSCRIPT_WAIT) -> str:
     """For question and approval: Claude Code writes the transcript with a delay, the text with
     the marker before the call may still be missing there (measured on 2026-12-02). Waits at
-    most TRANSCRIPT_WAIT seconds; the hooks run asynchronously, the window does not wait along. An
+    most wait seconds; the hooks run asynchronously, the window does not wait along. An
     approval from a subagent waits only until its call is in that subagent's transcript.
     Returns the outcome for the measuring points of the chain: main, subagent, timeout,
     no_transcript or error."""
@@ -4832,7 +4895,7 @@ def transcript_await(payload: dict) -> str:
     # Question and plan exist only in the main thread
     subagents = payload.get("tool_name") not in QUESTION_TOOLS
     begin = time.monotonic()
-    deadline = begin + TRANSCRIPT_WAIT
+    deadline = begin + wait
     while True:
         try:
             if tool_in_turn(transcript, payload):
@@ -4848,7 +4911,7 @@ def transcript_await(payload: dict) -> str:
             return "subagent"
         if time.monotonic() >= deadline:
             log.info("Call not in the transcript after %.0f s, announcement without waiting "
-                     "(agent_id %s)", TRANSCRIPT_WAIT,
+                     "(agent_id %s)", wait,
                      "present" if payload.get("agent_id") else "missing")
             return "timeout"
         time.sleep(0.1)
@@ -4878,9 +4941,9 @@ def _entry_ms(entry: dict) -> float:
 
 def calls_of_approval(file: str, payload: dict, start_ms: int) -> list[str]:
     """IDs of the calls this approval can be about: same tool, same input, made at most
-    CALL_AT_MOST before start_ms (start of the hook) and without a result from before that. An
-    earlier identical call thus does not count: its result is already there and would silence the
-    open approval."""
+    CALL_AT_MOST before start_ms (start of the hook) and at the latest CALL_AFTER_START after it,
+    without a result from before start_ms. An earlier identical call thus does not count: its
+    result is already there and would silence the open approval."""
     with open(file, "rb") as f:
         f.seek(0, os.SEEK_END)
         f.seek(max(0, f.tell() - TURN_WINDOW))
@@ -4907,7 +4970,8 @@ def calls_of_approval(file: str, payload: dict, start_ms: int) -> list[str]:
             if b.get("type") == "tool_use" and kind == "assistant":
                 if (isinstance(b.get("id"), str) and b.get("name") == payload.get("tool_name")
                         and b.get("input") == payload.get("tool_input")
-                        and moment >= start_ms - CALL_AT_MOST * 1000):
+                        and start_ms - CALL_AT_MOST * 1000 <= moment
+                        <= start_ms + CALL_AFTER_START * 1000):
                     hits[b["id"]] = None
             elif b.get("type") == "tool_result" and kind == "user" and moment < start_ms:
                 hits.pop(b.get("tool_use_id"), None)
@@ -4921,15 +4985,21 @@ def result_of_approval(payload: dict, start_ms: int, deadline: float) -> tuple[s
     end: better that than an open approval that falls silent. Every call belongs to at most one
     approval (folder approvals): if an identical, already approved command is still running, the
     next approval would otherwise get its ID as long as its own call is missing in the transcript.
-    First the outcome for the line of the chain: found, several, none."""
+    First the outcome for the line of the chain: found, several, none. The transcript is read again
+    only if it grew."""
     file = approval_transcript(payload) if WATCH_RESULT else ""
     assigned = state_dir() / "approvals"
+    seen = -1  # size of the file at the last look
     while file:
+        idents = []
         try:
-            idents = [k for k in calls_of_approval(file, payload, start_ms)
-                      if not (assigned / _ident(k)).exists()]
+            size = os.stat(file).st_size
+            if size != seen:
+                idents = [k for k in calls_of_approval(file, payload, start_ms)
+                          if not (assigned / _ident(k)).exists()]
+                seen = size
         except (OSError, ValueError):  # ValueError: null byte in the path
-            idents = []  # The transcript of a subagent may only be about to appear
+            pass  # The transcript of a subagent may only be about to appear
         if len(idents) > 1:
             return "several", {}
         if idents:
@@ -4947,6 +5017,36 @@ def result_of_approval(payload: dict, start_ms: int, deadline: float) -> tuple[s
             break
         time.sleep(0.1)
     return "none", {}
+
+
+def result_later(payload: dict, start_ms: int) -> dict:
+    """For approval, if its call is not in the transcript yet: like result_of_approval, only with
+    the file into which id_supply writes the ID; empty without a transcript."""
+    file = approval_transcript(payload) if WATCH_RESULT else ""
+    if not file:
+        return {}
+    target = state_dir() / "approvals" / f"later-{os.getpid()}-{start_ms}"
+    return {"later": str(target), "file": file, "from": start_ms}
+
+
+def id_supply(payload: dict, start_ms: int, target: Path) -> str:
+    """After the handover to the service: go on searching for the call of the approval, at most
+    CALL_LATER seconds, and write its ID to target, where the service expects it
+    (speech_service.py --id-from). The hook searches and not the service, so that the assignment
+    stands in one place. Claude Code does not wait along, the hook runs asynchronously. Returns the
+    ID, empty without one; then the announcement sounds to its end."""
+    ident = result_of_approval(payload, start_ms,
+                               time.monotonic() + CALL_LATER)[1].get("id", "")
+    if not ident:
+        return ""
+    new = target.with_name(f"{target.name}.new")
+    try:
+        new.write_text(ident + "\n", encoding="utf-8")
+        os.replace(new, target)  # the service never reads half an ID
+    except OSError as e:
+        log.error("ID of the call not supplied: %s", e)
+        return ""
+    return ident
 
 
 def _spoken_path(session: str) -> Path:
@@ -5508,6 +5608,24 @@ def _microphone_check(target: str, status: dict | None) -> tuple[str, bool, bool
     return "Pause on, microphone free (service off)", False, False
 
 
+def _let_finish_check(target: str, status: dict | None) -> str | None:
+    """Notice Let finish in check or None. With the switch "on" only if the running service is
+    older: it goes on interrupting, and nobody would see that otherwise. With the switch "off",
+    what it does. Only a service that plays itself can pause: not on Windows, where it only
+    delivers, and not with a device choice that never picks this device."""
+    plays_here = not target and not WINDOWS and (not devices() or HERE in devices())
+    if let_finish_on():
+        running = isinstance(status, dict) and status.get("state") not in (None, "off")
+        if plays_here and running and "let_finish" not in status:
+            return ("on, but the running service is older and goes on interrupting answers; "
+                    "speak.sh --quit restarts it")
+        return None
+    if not plays_here or core_python() is None:
+        return "off, but it does not work here: no service of its own plays on this device"
+    return ("off: questions and approvals of other sessions interrupt running answers; "
+            "let-finish on stops that")
+
+
 def check(as_json: bool = False) -> int:
     """Check the setup of this device and report line by line; exit 1 if something is missing.
     Reads no stdin and belongs to no hook event. With as_json one JSON line at the end
@@ -5647,7 +5765,7 @@ def check(as_json: bool = False) -> int:
     here = _version_here()
     report("Version", f"{here} ({'this app' if in_bundle(REPO) else 'this clone'})")
     target = os.environ.get("SPEAK_REMOTE", "")
-    status_here = None  # status of the service on this device, for the line Microphone
+    status_here = None  # status of the service on this device, for Microphone and Let finish
     if target:
         rc, out, error = _run(remote_command(target, ["--status"]), STOP_TIMEOUT)
         if rc == 255 or rc == 124:
@@ -5778,6 +5896,9 @@ def check(as_json: bool = False) -> int:
     if microphone_on():
         text, problem, notice = _microphone_check(target, status_here)
         report("Microphone", text, problem, notice)
+    let_finish = _let_finish_check(target, status_here)
+    if let_finish is not None:
+        report("Let finish", let_finish, notice=True)
     if duck_on():
         report("Ducking", _duck_check(), notice=True)
     if marker_show_on():
@@ -6626,6 +6747,9 @@ def main() -> int:
     if sys.argv[1:2] == ["microphone"]:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         return microphone_command(sys.argv[2:])
+    if sys.argv[1:2] == ["let-finish"]:
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        return let_finish_command(sys.argv[2:])
     if sys.argv[1:2] == ["stock"]:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         return stock_command(sys.argv[2:])
@@ -6894,8 +7018,9 @@ def main() -> int:
         priority = bool(text)
         if text:
             announced_record(session)
-            deadline = time.monotonic() + TRANSCRIPT_WAIT
-            transcript = transcript_await(payload)
+            wait = APPROVAL_WAIT if args.event == "approval" else TRANSCRIPT_WAIT
+            deadline = time.monotonic() + wait
+            transcript = transcript_await(payload, wait)
             if _CLOCK is not None:
                 _CLOCK.mark("transcript")
             marker, requested = open_marker(payload)
@@ -6922,6 +7047,9 @@ def main() -> int:
                 elif transcript == "error":
                     deadline = time.monotonic()  # not readable, waiting does not help
                 call, result = result_of_approval(payload, _STARTED[0], deadline)
+                if call == "none" and transcript == "timeout":
+                    result = result_later(payload, _STARTED[0])
+                    call = "later" if result else call
     elif args.event == "abort":
         # StopFailure instead of Stop: a marker that stood in the turn before the error and has
         # not sounded yet comes first. No waiting for the transcript, it comes from an earlier,
@@ -6998,6 +7126,12 @@ def main() -> int:
         if _CLOCK is not None and "handover" in _CLOCK.marks:
             chain_report(_CLOCK, args.event, session, payload, transcript, call,
                          (result or {}).get("id"))
+        if result.get("later"):
+            ident = id_supply(payload, _STARTED[0], Path(result["later"]))
+            if _CLOCK is not None:
+                _CLOCK.mark("id")
+                _CLOCK.line("supplied", tool_id=ident,
+                            call="found" if ident else "none")
     return 0
 
 
@@ -7005,15 +7139,20 @@ def chain_report(clock: Stopwatch, event: str, session: str, payload: dict,
                  transcript: str, call: str = "", found: str | None = None) -> None:
     """Line of the chain for this hook. Tool and tool_use_id only with question and approval:
     name and ID of the call, nothing from tool_input. For an approval call says whether the hook
-    found its call (result_of_approval) or did not search because of a marker; found is its ID,
-    because PermissionRequest names none."""
-    tool = tool_id = None
+    found its call (result_of_approval), supplies it (later, then a line supplied follows) or did
+    not search because of a marker; found is its ID, because PermissionRequest names none.
+    permission_mode is the mode of the session: it is to show who grants the approvals whose
+    command is already finished after one second."""
+    tool = tool_id = permission = None
     if event in ("question", "approval"):
         name, ident = payload.get("tool_name"), found or payload.get("tool_use_id")
         tool = name[:100] if isinstance(name, str) else None
         tool_id = ident[:100] if isinstance(ident, str) else None
+        permission = payload.get("permission_mode")
+        permission = permission[:40] if isinstance(permission, str) else None
     clock.line("hook", event=event, session_k=_ident(session), tool=tool,
-               tool_id=tool_id, transcript=transcript, call=call)
+               tool_id=tool_id, transcript=transcript, call=call,
+               permission_mode=permission)
 
 
 if __name__ == "__main__":

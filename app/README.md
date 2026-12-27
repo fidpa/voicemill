@@ -61,6 +61,7 @@ of the setup calls a command of the core and reads its JSON:
 | Menu "Projects" | `claude_speak.py projects --json`; a click on a project `project-mute NAME 60m` (duration from the head of the menu, 5m to 360m) or `project-unmute NAME`, "Unmute all" `project-unmute --all`; with ⌥ `project-solo NAME 60m`, without a duration if solo already applies (field `solo_until`), or `project-solo-off NAME`, "End solo" `project-solo-off --all`; right column from the fields `solo` and `silent`; the project in the status line from the status of the service (field `project`) |
 | Symbol during solo | the file `solo-projects` under `~/.cache/voicemill`, watched like `mute`; only the tallest pipe stays strong while the latest deadline in it is not over |
 | Slider "Volume" | `claude_speak.py volume 0` to `volume 100`, each with `--json` |
+| Menu "Let answers finish" | `claude_speak.py let-finish on --json`, `let-finish off --json` |
 | Menu "Pause for microphone" | `claude_speak.py microphone on --json`, `microphone off --json` |
 | Menu "Lower other sounds" | `claude_speak.py duck on --json`, `duck off --json`; while on, `duck watch` runs from the bundle |
 | Slider "Other sounds" | `claude_speak.py duck-level 0` to `duck-level 100`, each with `--json` |
@@ -72,9 +73,9 @@ of the setup calls a command of the core and reads its JSON:
 | Menu "Check"; at start the choice of the core, voice and tempo | `claude_speak.py check --json` |
 
 **Which core speaks:** if the hooks point to a clone (`hooks_core` from `check --json`), the app
-calls that one for sample, mute, stop, replay, history, voice, tempo, volume, the pause for
-the microphone, the speech marker in apps and the fixed announcements, otherwise the core in the
-bundle.
+calls that one for sample, mute, stop, replay, history, voice, tempo, volume, "Let answers
+finish", the pause for the microphone, the speech marker in apps and the fixed announcements,
+otherwise the core in the bundle.
 Set up and remove always concern the entries of the app. It starts the core with a `PATH` without
 Homebrew (`/usr/bin:/bin:/usr/sbin:/sbin`) and only the variables it needs.
 
@@ -140,6 +141,14 @@ other computers that play here under the lock, as long as their hook script know
 Not affected are audio files (`--file`) and the boost `SPEAK_LOUDER`, which the slider only
 lowers. If the hooks point to a clone without the command, the app reports that and resets the
 slider.
+
+**Let answers finish:** the entry above "Pause for microphone" switches through `let-finish on` or
+`off`; the app reads the check mark when the menu opens. The default is on, the file
+`~/.cache/voicemill/let-finish-off` exists only in the state "off". With the check mark, questions
+and approvals of other sessions wait until the running answer is over, without it they interrupt
+after the running sentence. The switch applies to all projects and works at once. Where it has no
+effect is in the [README of the conversation mode](../integrations/claude-code/README.md#use).
+If the hooks point to a clone without the command, the app reports that.
 
 **Pause for microphone:** the entry in the lower part of the menu, among the switches, toggles
 the file `~/.cache/voicemill/microphone` through `microphone on` or `off`; the app reads the

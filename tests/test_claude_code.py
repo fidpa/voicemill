@@ -564,6 +564,8 @@ class ResultOfTheCall(unittest.TestCase):
                 ("only the earlier one", (old, _reply("toolu_old", -4)), "none"),
                 ("two open ones", (old, _call("toolu_new", "Bash", self.VALUES)), "several"),
                 ("too old", (_call("toolu_old", "Bash", self.VALUES, -60),), "none"),
+                # The later search also sees what came after this approval
+                ("a later one", (_call("toolu_new", "Bash", self.VALUES, 5),), "none"),
                 ("other input", (_call("toolu_x", "Bash", {"command": "pwd"}),), "none"),
                 ("other tool", (_call("toolu_x", "Read", self.VALUES),), "none"),
                 ("without timestamp", ({**old, "timestamp": None},), "none"),
@@ -600,12 +602,39 @@ class ResultOfTheCall(unittest.TestCase):
         for agent in ("a2", "../../session", 7):
             self.assertEqual(self._search(main, agent_id=agent), ("none", None), agent)
 
+    def test_supplying_only_with_an_id(self):
+        target = self.tmp / "state" / "approvals" / "later-1"
+        payload = {"tool_name": "Bash", "tool_input": self.VALUES,
+                   "transcript_path": str(self.file)}
+        two = [_call("toolu_a", "Bash", self.VALUES, -1), _call("toolu_b", "Bash", self.VALUES)]
+        with mock.patch.object(self.c, "state_dir", return_value=self.tmp / "state"), \
+                mock.patch.object(self.c, "CALL_LATER", 0):
+            # Two identical open ones: which it is stays open, the announcement sounds to its end
+            for entries, ident in (([], ""), (two, ""), (two[:1], "toolu_a")):
+                self.file.write_text("".join(json.dumps(e) + "\n" for e in entries),
+                                     encoding="utf-8")
+                self.assertEqual(self.c.id_supply(payload, self.start, target), ident)
+                self.assertEqual(target.exists(), bool(ident))
+        self.assertEqual(target.read_text(encoding="utf-8"), "toolu_a\n")
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir() if "later" in p.name),
+                         ["later-1"])
+
+    def test_later_search_reads_only_what_grew(self):
+        # Reading two megabytes every 0.1 s for up to 30 s would cost a core
+        clock = iter(range(100))
+        with mock.patch.object(self.c.time, "sleep"), \
+                mock.patch.object(self.c.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(self.c, "calls_of_approval", return_value=[]) as read:
+            self.assertEqual(self._search(START, wait=20), ("none", None))
+        read.assert_called_once()
+
     def test_constant_turns_it_off(self):
         payload = {"tool_name": "AskUserQuestion", "tool_use_id": "toolu_1",
                    "transcript_path": str(self.file)}
         self.assertTrue(self.c.result_options(self.c.result_of_question(payload)))
         with mock.patch.object(self.c, "WATCH_RESULT", False):
             self.assertEqual(self.c.result_of_question(payload), {})
+            self.assertEqual(self.c.result_later(payload, self.start), {})
             self.assertEqual(self._search(_call("toolu_new", "Bash", self.VALUES)),
                              ("none", None))
 
@@ -613,7 +642,13 @@ class ResultOfTheCall(unittest.TestCase):
         good = {"id": "toolu_1", "file": "/x/s.jsonl"}
         self.assertEqual(self.c.result_options(good),
                          ["--until-result", "toolu_1", "--transcript", "/x/s.jsonl"])
+        later = {"later": "/x/k", "file": "/x/s.jsonl", "from": 5}
+        self.assertEqual(self.c.result_options(later),
+                         ["--id-from", "/x/k", "--transcript", "/x/s.jsonl",
+                          "--result-from", "5"])
         for wrong in (None, {}, "toolu_1", {"id": "toolu_1"}, {**good, "file": "s.jsonl"},
+                      {**later, "later": "k"}, {**later, "file": None},
+                      {**later, "id": "--stop"},
                       {**good, "id": "--stop"}, {**good, "id": None}, {**good, "file": 3}):
             self.assertEqual(self.c.result_options(wrong), [], wrong)
 
@@ -1220,8 +1255,8 @@ class Hook(unittest.TestCase):
     def _wait(self, event: str, tool: str, values: dict, *entries: dict,
               call_there: bool = True, **extra) -> str:
         """question or approval; call_there: the tool call is in the transcript already,
-        otherwise the hook waits TRANSCRIPT_WAIT seconds for it. The options of the call stand in
-        self.options afterwards."""
+        otherwise question waits TRANSCRIPT_WAIT and approval APPROVAL_WAIT seconds for it. The
+        options of the call stand in self.options afterwards."""
         self.log_file.unlink(missing_ok=True)
         call = _call("toolu_1", tool, values)
         entries = (*(entries or (START,)), *((call,) if call_there else ()))
@@ -1475,11 +1510,10 @@ class Hook(unittest.TestCase):
         begin = time.monotonic()
         self.assertEqual(self._wait("approval", "Bash", values, call_there=False),
                          "Claude is waiting for your approval for a command: List the files.")
-        self.assertLess(time.monotonic() - begin, 2.5)
+        self.assertLess(time.monotonic() - begin, 0.9)  # below APPROVAL_WAIT
 
     def test_approval_with_an_old_identical_call_waits_only_briefly(self):
-        # The identical call is there but does not count. The full three seconds would mostly be
-        # in vain here and only hold up the announcement
+        # The identical call is there but does not count: CALL_WAIT_ON, no later search
         values = {"command": "ls", "description": "List the files"}
         begin = time.monotonic()
         self._wait("approval", "Bash", values, START, _call("toolu_old", "Bash", values, -60),
@@ -1507,6 +1541,44 @@ class Hook(unittest.TestCase):
                 self.assertLess(time.monotonic() - begin, 2)
                 self.assertNotIn("--until-result", self.options)
 
+    def test_approval_sounds_before_its_call_and_supplies_it_later(self):
+        # Claude Code writes an answer into the transcript only as a whole (measured on Stimmwerk,
+        # 2026-12-24): the announcement does not wait for it, the service gets the ID later
+        values = {"command": "ls", "description": "List the files"}
+        path = self._transcript(START)
+        begin = time.monotonic()
+        hook = subprocess.Popen([sys.executable, str(SCRIPT), "approval"], stdin=subprocess.PIPE,
+                                text=True, env=self._env(), stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+        self.addCleanup(hook.stdout.close)
+        self.addCleanup(hook.kill)
+        hook.stdin.write(json.dumps({
+            "session_id": "abc", "tool_name": "Bash", "tool_input": values,
+            "transcript_path": path, "permission_mode": "default"}))
+        hook.stdin.close()
+        while not (self.log_file.exists() and "List the" in self.log_file.read_text("utf-8")):
+            self.assertLess(time.monotonic() - begin, 2.5)
+            time.sleep(0.02)
+        self.assertGreaterEqual(time.monotonic() - begin, 1)
+        header = self.log_file.read_text(encoding="utf-8").split("\n", 1)[0].split(" ")
+        target = Path(header[header.index("--id-from") + 1])
+        self.assertEqual(header[header.index("--transcript") + 1], path)
+        # From the start of the hook on: a result from before belongs to an earlier equal command
+        self.assertEqual(header[header.index("--result-from") + 1],
+                         header[header.index("--supersede") + 1])
+        self.assertNotIn("--until-result", header)
+        self.assertFalse(target.exists())
+        with open(path, "a", encoding="utf-8") as file:
+            file.write(json.dumps(_call("toolu_1", "Bash", values, -1.5)) + "\n")
+        self.assertEqual(hook.wait(timeout=5), 0)
+        self.assertEqual(target.read_text(encoding="utf-8"), "toolu_1\n")
+        hook_line, after = self._chains()
+        self.assertEqual((hook_line["transcript"], hook_line["call"],
+                          hook_line["permission_mode"]), ("timeout", "later", "default"))
+        self.assertEqual((after["part"], after["call"], after["tool_id"],
+                          after["chain"]),
+                         ("supplied", "found", "toolu_1", hook_line["chain"]))
+
     def test_approval_without_the_call_at_the_subagent_waits(self):
         # Another call in the subagent does not count: in the main thread the waiting stays
         dir = self.tmp / "session" / "subagents"
@@ -1514,9 +1586,18 @@ class Hook(unittest.TestCase):
         foreign = {"type": "assistant", "message": {"role": "assistant", "content": [
             {"type": "tool_use", "id": "toolu_9", "name": "Bash", "input": {"command": "pwd"}}]}}
         (dir / "agent-a2.jsonl").write_text(json.dumps(foreign) + "\n", encoding="utf-8")
+        # Without the later search (CALL_LATER) the hook ends with the handover
+        short = self.tmp / "short.py"
+        short.write_text(f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\n"
+                         "import claude_speak as c\nc.CALL_LATER = 0\nsys.exit(c.main())\n",
+                         encoding="utf-8")
         begin = time.monotonic()
-        self._wait("approval", "Bash", {"command": "ls"}, call_there=False)
-        self.assertGreaterEqual(time.monotonic() - begin, 3)
+        with mock.patch.dict(globals(), {"SCRIPT": short}):
+            self._wait("approval", "Bash", {"command": "ls"}, call_there=False)
+        self.assertGreaterEqual(time.monotonic() - begin, 1)
+        line, after = self._chains()
+        self.assertEqual((line["transcript"], after["call"]), ("timeout", "none"))
+        self.assertNotIn("tool_id", after)
 
     def test_approval_with_description_without_command(self):
         call = self._wait("approval", "Bash", {"command": "rm -rf build/",
@@ -5666,6 +5747,108 @@ class Stock(unittest.TestCase):
                     / "Identity.swift").read_text(encoding="utf-8")
         values = dict(re.findall(r'static let (\w+) = "([^"]*)"', identity))
         self.assertEqual(values.get("stockOffFile"), self.c.STOCK_OFF)
+
+
+class LetFinishSwitch(unittest.TestCase):
+    """let-finish [on|off] [--json]: "Let answers finish", on without a file; the name of the file
+    as in the service and in the app, and the notice in check."""
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.tmp = Path(tempfile.mkdtemp(prefix="letfinish"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.file = self.tmp / "voicemill" / "let-finish-off"
+        patch = mock.patch.object(claude_speak, "player_lock",
+                                  return_value=self.tmp / "voicemill" / "player.lock")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _call(self, *arguments: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+            try:
+                rc = self.c.let_finish_command(list(arguments))
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue()
+
+    def test_on_off_and_read(self):
+        self.assertEqual(self._call("--json"), (0, '{"let_finish": true}\n'))
+        self.assertEqual(self._call("off", "--json"), (0, '{"let_finish": false}\n'))
+        self.assertTrue(self.file.exists())
+        self.assertEqual(self._call(), (0, "Let answers finish: off\n"))
+        self.assertEqual(self._call("on"), (0, "Let answers finish: on\n"))
+        self.assertFalse(self.file.exists())
+        self.assertEqual(self._call("on", "--json"), (0, '{"let_finish": true}\n'))  # twice on
+        self.assertEqual(self._call("gone"), (2, ""))
+
+    def test_not_writable_is_an_error(self):
+        # A file where the folder should be: fails as root too
+        (self.tmp / "voicemill").write_text("", encoding="utf-8")
+        with self.assertLogs("claude_speak", "ERROR"):
+            self.assertEqual(self._call("off", "--json"), (1, ""))
+
+    def test_through_main_with_its_own_home(self):
+        # If the branch in main() were missing, the call would end silently with 0
+        environment = {"PATH": "/usr/bin:/bin", "HOME": str(self.tmp)}
+
+        def run(*arguments: str):
+            p = subprocess.run([sys.executable, "-B", str(SCRIPT), "let-finish", *arguments],
+                               stdin=subprocess.DEVNULL, text=True, capture_output=True,
+                               env=environment, timeout=30)
+            return p.returncode, p.stdout
+
+        self.assertEqual(run("off", "--json"), (0, '{"let_finish": false}\n'))
+        self.assertTrue((self.tmp / ".cache" / "voicemill" / "let-finish-off").exists())
+        self.assertEqual(run("on"), (0, "Let answers finish: on\n"))
+        self.assertFalse((self.tmp / ".cache" / "voicemill" / "let-finish-off").exists())
+        self.assertEqual(run("gone")[0], 2)
+
+    def _line(self, status: dict | None, target: str = "", windows: bool = False,
+              python: Path | None = Path("/core/python3"), devices: str = "") -> str | None:
+        with mock.patch.object(self.c, "WINDOWS", windows), \
+                mock.patch.object(self.c, "core_python", return_value=python), \
+                mock.patch.dict(os.environ, {"SPEAK_DEVICES": devices}):
+            return self.c._let_finish_check(target, status)
+
+    def test_check_when_on(self):
+        old = {"ok": True, "state": "ready"}
+        self.assertIn("older", self._line(old))
+        self.assertIsNone(self._line({**old, "let_finish": True}))
+        self.assertIsNone(self._line({"ok": True, "state": "off"}))
+        self.assertIsNone(self._line(None))
+        self.assertIsNone(self._line(old, windows=True))
+        self.assertIsNone(self._line(None, target="mac"))
+        # Device choice without this device: the service computes here but never plays itself
+        self.assertIsNone(self._line(old, devices="laptop office"))
+        self.assertIn("older", self._line(old, devices="laptop here"))
+
+    def test_check_when_off(self):
+        self.file.parent.mkdir()
+        self.file.touch()
+        new = {"ok": True, "state": "ready", "let_finish": False}
+        for status in (new, {"ok": True, "state": "ready"}, {"ok": True, "state": "off"}):
+            self.assertIn("interrupt running answers", self._line(status))
+        self.assertIn("interrupt running answers", self._line(new, devices="laptop here"))
+        for case in ({"target": "mac"}, {"windows": True}, {"python": None},
+                     {"devices": "laptop office"}):
+            with self.subTest(case):
+                self.assertIn("does not work here", self._line(new, **case))
+
+    def test_service_and_app_name_the_same_file(self):
+        import re
+        self.assertEqual(self.c.LET_FINISH_OFF, self.file.name)
+        identity = (SCRIPT.parent.parent.parent / "app" / "Sources" / "voicemill"
+                    / "Identity.swift").read_text(encoding="utf-8")
+        values = dict(re.findall(r'static let (\w+) = "([^"]*)"', identity))
+        self.assertEqual(values.get("letFinishOffFile"), self.c.LET_FINISH_OFF)
+        if importlib.util.find_spec("numpy") and importlib.util.find_spec("soundfile"):
+            sys.path.insert(0, str(SCRIPT.parent.parent.parent / "tools"))
+            import speech_service
+            self.assertEqual(speech_service.LET_FINISH_OFF, self.c.LET_FINISH_OFF)
+            mock.patch.stopall()
+            self.assertEqual(speech_service.LAST_PCM.parent, self.c.player_lock().parent)
 
 
 class Microphone(unittest.TestCase):

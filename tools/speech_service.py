@@ -10,7 +10,8 @@ Usage:
     .venv/bin/python tools/speech_service.py [-v VOICE] [-t TEMPO] [--louder DB] [--keep-breath]
         [--wait | --deliver | --file] [--source ID [--announce TEXT]] [--priority]
         [--supersede MS] [--subagent] [--interim MS] [--fixed PART]
-        [--until-result ID --transcript FILE [--success-only] [--result-from MS]] [TEXT | -]
+        [(--until-result ID | --id-from FILE) --transcript FILE [--success-only]
+        [--result-from MS]] [TEXT | -]
     .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]] | --status
     .venv/bin/python tools/speech_service.py --quit | --prestart
     .venv/bin/python tools/speech_service.py --projects | --project-mute NAME DEADLINE
@@ -31,15 +32,16 @@ Design:
       caller's jobs. --announce names the caller when another one spoke last.
     - --priority (questions and approvals of the hook script) puts a job ahead of the queued
       jobs of other sources and takes the queued jobs of its own source along (JobQueue).
-      If the service is playing an answer of another source itself right now, it pauses
-      after the sentence that is sounding (_pause): what has not started in the buffer of
-      the player yet it takes out there and lines it up with the uncomputed rest as a
-      continuation behind the priority job, with the finished audio. The service computes
-      faster than it speaks (M4 Pro 0.43 of the playing time, measured on Stimmwerk),
-      therefore the whole answer often lies in the buffer already; it checks before every
-      sentence and while draining (_drain). Accesses audio_buffer, buffer_lock and
-      drain_event of the AudioPlayer of mlx-audio (checked with 0.6.1 and 0.6.12); if they are
-      missing, it pauses only before the next sentence.
+      An answer that is sounding right now finishes, the priority job follows directly after it
+      (_let_finish). If LET_FINISH_OFF lies next to LAST_PCM (let-finish off in the hook script),
+      an answer of another source that the service plays itself pauses after the sentence that is
+      sounding instead (_pause): what has not started in the buffer of the player yet it takes
+      out there and lines it up with the uncomputed rest as a continuation behind the priority
+      job, with the finished audio. The service computes faster than it speaks (M4 Pro 0.43 of
+      the playing time, measured on Stimmwerk), therefore the whole answer often lies in the
+      buffer already; it checks before every sentence and while draining (_drain). Accesses
+      audio_buffer, buffer_lock and drain_event of the AudioPlayer of mlx-audio (checked with
+      0.6.1 and 0.6.12); if they are missing, it pauses only before the next sentence.
     - --supersede MS (stop, question, approval and abort of the hook script, MS is the start of
       the hook in epoch ms) ends the priority jobs of the same source that are older: they are
       done, because the session has moved on. Hit are queued ones, the fetched one and the one
@@ -61,6 +63,10 @@ Design:
       result with an error: T3 Code ends a plan that way at once, long before the decision.
       --result-from MS skips a result from before MS: for an approval it belongs to an earlier
       equal command and only reached the transcript late.
+      --id-from FILE instead of --until-result: the caller does not know ID yet and writes it to
+      FILE as soon as it has it. Claude Code puts a call into the transcript only with the end of
+      the whole answer (measured on Stimmwerk on 2026-12-24 with 2.1.356), when the approval is
+      sounding already.
     - --fixed names a fixed part of the text, such as "Claude is waiting for your approval for
       a command:". The service computes it once, checks the recording and stores it in the
       stock under STOCK_DIR; after that it plays it without computing (stock.py,
@@ -92,6 +98,9 @@ Design:
     - In the bundle of the app, VERSION lies next to the core. If it changes because an
       update replaced the bundle, the service ends as soon as it had nothing to do for
       CORE_REST seconds; the next job starts the new state.
+    - Every end stands in the log with its reason ("Service … ends: …", _service_end_report),
+      with --quit including the calling process and its ancestors (standstill.sender). If no such
+      line follows a start, the service crashed or got SIGKILL.
     - Playback via the AudioPlayer of mlx-audio (sounddevice, buffered), on the device from
       SPEAK_OUTPUT (choose_output), else the default device. If the stream does not open, the
       service restarts PortAudio once per job and tries again; a run of such jobs it reports
@@ -179,8 +188,9 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     {"cmd": "speak", "text": "...", "voice": "narrator", "tempo": 1.2, "louder": 0,
      "source": "", "announce": "", "keep_breath": false, "wait": false, "priority": false,
      "project": "", "origin": "", "fixed": "", "supersede": 0, "interim": 0,
-     "result_file": "", "result_id": "", "success_only": false, "result_from": 0,
-     "subagent": false, "chain": "", "chain_send_ms": 0, "chain_service_started": false}
+     "result_file": "", "result_id": "", "id_file": "", "success_only": false,
+     "result_from": 0, "subagent": false, "chain": "", "chain_send_ms": 0,
+     "chain_service_started": false}
     {"cmd": "stop", "source": "", "else_current": false} | {"cmd": "status"} | {"cmd": "quit"}
     chain and the two fields after it only serve the log; a chain that does not follow the
     pattern "<8 hex> <13 digits>" the service skips without rejecting the job.
@@ -190,7 +200,8 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     plus microphone with on (switch), query ("ok", "unknown", "missing"; "unchecked" before
     the first query), busy (programs, only in the pause) and since_s (duration of the pause or
     null), plus project: the project of the job that is speaking, as the announcement names it
-    (else "").
+    (else ""), and let_finish: true if a running answer finishes before a priority job
+    (_let_finish).
     output names the own audio output: failing (from OUTPUT_FAILING_AFTER local jobs in a row
     without a stream on), failures_in_row, since_ms (epoch ms of the first of them or null),
     message (the last one), restarts (successful restarts of PortAudio since the start) and
@@ -219,7 +230,8 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     "result_file" and "result_id" only act together and not with "deliver": once the result of
     this tool call stands in the file (--until-result), the job ends with reason superseded and
     "settled": true; "success_only" does not count a result with is_error, "result_from" (epoch
-    ms, 0 off) none from before.
+    ms, 0 off) none from before. Instead of "result_id", "id_file" works too: the service reads
+    the ID there as soon as it stands there (--id-from).
     On Windows every request also carries "token" from the address file.
     Next to the socket, as long as the service runs, lies speech_service.state with one JSON
     line {"state": "loading" | "ready" | "speaking" | "error", "pid": ..., "version": ...,
@@ -326,6 +338,16 @@ IDLE = 20 * 60  # seconds without a job, after which the service ends itself
 IDLE_NAME = "SPEECH_SERVICE_IDLE"
 IDLE_MIN = 60.0
 START_WAIT = 15.0  # seconds a call waits for the freshly started service
+# Starts the service (_service_process) and ends at once. The service then belongs to launchd or
+# init and no longer to the session whose hook needed it: at the end of a session T3 Code ends all
+# its descendants with SIGKILL, also those with a process group of their own, and every process with
+# SESSION_VARIABLE (read in 0.1.17 on 2026-12-25; the day before it hit the service 18 times on
+# Stimmwerk)
+DETACHER_PY = ("import os, subprocess, sys\n"
+               "subprocess.Popen(sys.argv[1:], start_new_session=True)\n"
+               "os._exit(0)\n")
+DETACHER_WAIT = 10.0  # seconds, measured about 0.05 on Stimmwerk
+SESSION_VARIABLE = "T3CODE_CLAUDE_CLI"  # mark of the session from T3 Code
 QUIT_WAIT = 10.0  # seconds --quit waits for the end of the service
 # A hanging call to the audio output holds the lock of the player (standstill.py). So that the end
 # comes all the same: this long quit waits in the service for the stop, the cleaning up for the
@@ -366,6 +388,10 @@ LAST_PCM = Path.home() / ".cache" / "voicemill" / "last.pcm"
 # names both
 STOCK_DIR = CACHE_DIR / "stock"
 STOCK_SWITCH = LAST_PCM.with_name(stock.STOCK_OFF)
+# Switch "Let answers finish" (let-finish in the hook script), next to it: if the file is there, a
+# priority job pauses a running answer of another source; without it the answer finishes
+# (_let_finish)
+LET_FINISH_OFF = "let-finish-off"  # as in the hook script
 # If a description under this many characters follows the fixed part, the job stays a text as
 # before: alone, such a short chunk gave no sound several times under MLX (in the log up to
 # 2026-12-07 only with 1 to 19 characters, measured on Stimmwerk), with the fixed part before
@@ -524,6 +550,14 @@ def _muted() -> bool:
         return True
     deadline = (content.splitlines()[1:2] or [""])[0].strip()
     return not (deadline and not deadline.strip("0123456789") and int(deadline) <= time.time())
+
+
+def _let_finish() -> bool:
+    """Whether a running answer finishes before a priority job of another source sounds: yes,
+    unless LET_FINISH_OFF lies next to LAST_PCM. Read anew with every question, so that the switch
+    works without a restart. os.path.exists instead of Path.exists: that raises PermissionError
+    for a locked directory, and the answer would break off."""
+    return not os.path.exists(LAST_PCM.with_name(LET_FINISH_OFF))
 
 
 # Volume of this device (claude_speak.py volume, slider of the Mac app), in the same directory
@@ -776,6 +810,7 @@ INTERIM_MAX = 20
 # after the answer (measured on Stimmwerk on 2026-12-23)
 RESULT_TICK = 0.1
 RESULT_WINDOW = 2 * 1024 * 1024
+ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,199}")  # --id-from, as in the hook script
 # Level of an interim sentence (_level_match): target in dB against the loudness of the recording
 # of the voice, and the largest correction up and down. Measured on Stimmwerk on 2026-12-22 on
 # nine voices with 16 short sentences and five answers each, after 8 dB of gain: distance to the
@@ -1360,6 +1395,17 @@ def _chain_read(request: dict) -> tuple[str, int]:
     return ident, int(ms)
 
 
+def _id_read(path: str) -> str:
+    """The ID supplied later from path (--id-from); empty as long as it is missing or does not
+    fit. Then the announcement plays to the end."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as file:
+            ident = file.read(300).strip()
+    except (OSError, ValueError):  # ValueError: null byte in the path
+        return ""
+    return ident if ID_PATTERN.fullmatch(ident) else ""
+
+
 class ResultReader:
     """Searches the transcript of a session (one JSON line per entry) for the result of the tool
     call ident (--until-result). The first call of read sees the last RESULT_WINDOW bytes, every
@@ -1444,8 +1490,9 @@ class Job:
     # Waits for the lock of the player because another computer is speaking there: then this
     # job is not the one playing, and a stop with else_current does not hit it
     waiting: bool = False
-    # Announcement someone is to answer (question, approval): it pauses an answer of another
-    # source that the service plays itself after the running sentence (Service._pause)
+    # Announcement someone is to answer (question, approval): it goes ahead of the queued jobs of
+    # other sources; with LET_FINISH_OFF it also pauses an answer of another source that the
+    # service plays itself after the running sentence (Service._pause)
     priority: bool = False
     # Mark of a finished answer with its project (PROJECT_VARIABLE): if the project is muted
     # when the job is taken, the job stays silent (Service._project_silent); empty, it always
@@ -1694,6 +1741,20 @@ class Service:
         self._restarts: list[float] = []
         self.recovered: dict | None = None
         self.exit_now = os._exit
+        self.end_reason = ""  # why the service ends, set by _service_end
+
+    def _service_end(self, reason: str) -> None:
+        """Let the service end and remember why; the first reason counts. It gets into the log only
+        in run: the handler for SIGTERM runs here too, and it must not write while the same thread
+        is just writing a line."""
+        self.end_reason = self.end_reason or reason
+        self.end.set()
+
+    def _service_end_report(self, reason: str) -> None:
+        """The one line per end, with the socket as in "Service listening on", because services on
+        another socket write into this log too. If none follows a start, it was a crash or a
+        signal the service does not catch (SIGKILL)."""
+        log.info("Service %s ends: %s", self.path, reason)
 
     # Network
     def run(self, successor: bool = False) -> int:
@@ -1727,7 +1788,7 @@ class Service:
             # signal.signal works only in the main thread; embedded in a thread (say in the
             # tests) the caller ends the service via end.set() or {"cmd": "quit"}
             if threading.current_thread() is threading.main_thread():
-                signal.signal(signal.SIGTERM, lambda *_: self.end.set())
+                signal.signal(signal.SIGTERM, lambda *_: self._service_end("SIGTERM"))
             place = (f"127.0.0.1:{server.getsockname()[1]} ({address_path()})" if WINDOWS
                      else str(self.path))
             log.info("Service listening on %s, ends after %g s without a job", place, self.idle)
@@ -1741,15 +1802,18 @@ class Service:
                     conn, _ = server.accept()
                 except TimeoutError:
                     if self._idle_over():
-                        log.info("%d s without a job, service ends", self.idle)
-                        break
-                    if self._core_replaced():
-                        log.info("Core replaced from %s to %s, service ends; the next job "
-                                 "starts the new one", self.version, core_version() or "?")
-                        break
+                        self._service_end(f"idle, {self.idle:g} s without a job")
+                    elif self._core_replaced():
+                        self._service_end(f"core replaced from {self.version} to "
+                                          f"{core_version() or '?'}, the next job starts the new one")
                     continue
                 threading.Thread(target=self._connection, args=(conn,), daemon=True).start()
+        except BaseException as e:  # only for the reason, also with KeyboardInterrupt
+            self._service_end(f"error, {type(e).__name__}: {e}")
+            raise
         finally:
+            # Before the cleaning up, which can hang on the audio output
+            self._service_end_report(self.end_reason or "not stated")
             if server is not None:
                 server.close()
             if WINDOWS:
@@ -1891,6 +1955,7 @@ class Service:
                     "queue": self.jobs.qsize(), "last_job": self.last,
                     "version": self.version, "core": str(SCRIPT), "breath": self.breath,
                     "microphone": self._microphone_status(), "project": self._speaking_project(),
+                    "let_finish": _let_finish(),
                     "output": self._output_status(), "standstill": self._standstill(),
                     "core_audio": self._core_audio_status(), "recovered": self.recovered}
         if cmd == "stop":
@@ -1905,7 +1970,9 @@ class Service:
                 return {"ok": False, "error": "The service has no load error"}
             # Limited: if the audio output hangs, the player lock cannot be had
             _limited(self._stop, QUIT_STOP)
-            self.end.set()
+            who = standstill.sender(standstill.peer_pid(conn) if conn else None)
+            self._service_end(("quit after load error, from " if request.get("error_only")
+                               else "quit, from ") + who)
             return {"ok": True}
         if cmd != "speak":
             return {"ok": False, "error": f"Unknown command: {cmd}"}
@@ -1932,6 +1999,7 @@ class Service:
             interim = _field(request, "interim", int, 0)
             result_file = _field(request, "result_file", str, "")
             result_id = _field(request, "result_id", str, "")
+            id_file = _field(request, "id_file", str, "")
             success_only = _field(request, "success_only", bool, False)
             result_from = _field(request, "result_from", int, 0)
             subagent = _field(request, "subagent", bool, False)
@@ -1966,7 +2034,8 @@ class Service:
                   supersede_ms=supersede if source else 0,
                   interim_ms=interim if source and not deliver else 0,
                   level_match=bool(interim and source), subagent=subagent,
-                  watched=bool(result_file and result_id) and not deliver,
+                  watched=bool(result_file and (result_id or id_file)
+                               and not deliver),
                   request=request)
         self._accepted[id(job)] = job
         self._received_report(job, request)
@@ -1979,7 +2048,7 @@ class Service:
         if job.watched:
             threading.Thread(target=self._result_await, name="result", daemon=True,
                              args=(job, ResultReader(result_file, result_id, result_from),
-                                   success_only)).start()
+                                   success_only, id_file)).start()
         if wait:
             while not job.done.wait(1.0):
                 if self.end.is_set():
@@ -2254,15 +2323,18 @@ class Service:
             log.info("%d job(s) of the same source superseded", hit)
 
     def _result_await(self, job: Job, reader: ResultReader,
-                      success_only: bool) -> None:
+                      success_only: bool, id_file: str = "") -> None:
         """A thread of its own per job with --until-result: ends it as soon as the result of its
-        call stands in the transcript. Ends with the job; also with the service and after a load
+        call stands in the transcript. Without an ID it first waits for the one from id_file
+        (--id-from). Ends with the job; also with the service and after a load
         error, because then nobody sets done any more. Only the result found makes the job
         silent: if the file is not readable, it plays to the end, likewise with success_only
         after an error."""
         while not self.end.is_set() and self.state != "error":
+            if not reader.ident:
+                reader.ident = _id_read(id_file)
             try:
-                found = reader.read()
+                found = reader.read() if reader.ident else ""
             except (OSError, ValueError) as e:
                 log.error("Transcript not readable (%s), job %d plays to the end",
                           type(e).__name__, job.nr)
@@ -2723,6 +2795,7 @@ class Service:
                 log.warning("Successor started, %d job(s) handed over", len(open_ones))
             except OSError as e:
                 log.error("Successor cannot be started: %s", e)
+        self._service_end_report(f"standstill ({finding['call']})")
         self.exit_now(standstill.EXIT_RC)
 
     def _take_from_predecessor(self) -> None:
@@ -2830,10 +2903,10 @@ class Service:
             return False
         except RuntimeError as e:  # DecoderError from the adopted package
             self.state, self.error = "error", f"Compute path failed: {e}"
-            log.error("%s, service ends", self.error)
+            log.error("%s", self.error)
             self._state_report()
             self._stop()
-            self.end.set()
+            self._service_end(self.error)
             return True
 
     # Stock of fixed announcements (stock.py)
@@ -3006,8 +3079,11 @@ class Service:
 
     def _priority_waiting(self, job: Job) -> bool:
         """Whether a job with priority of another source is queued that still counts (not
-        stopped, not dropped); reason to pause job. A priority job that would stay silent when
-        taken (muted project, not in the solo) pauses nothing."""
+        stopped, not dropped); reason to pause job. Never as long as answers finish
+        (_let_finish). A priority job that would stay silent when taken (muted project, not in the
+        solo) pauses nothing."""
+        if _let_finish():
+            return False
         with self.jobs.mutex:
             for queued in self.jobs.queue:
                 if (queued.priority and queued.source != job.source
@@ -3024,9 +3100,9 @@ class Service:
         and those that lie in the buffer of the player but have not started yet. enqueued: per
         sentence [audio, sentence, paragraph_end, taken_back, marked for the pause]. True if a
         continuation is queued or extended.
-        reason "priority": behind a queued priority job. A started sentence is a new piece in
-        the buffer (the player cuts off what it has played) and stays; what lies there
-        unchanged goes back (identity).
+        reason "priority": behind a queued priority job, only with LET_FINISH_OFF. A started
+        sentence is a new piece in the buffer (the player cuts off what it has played) and stays;
+        what lies there unchanged goes back (identity).
         reason MICROPHONE: for the pause while the microphone is busy. The watch has emptied
         the buffer already and marked what goes back, including the sentence that was
         sounding; it comes from the beginning afterwards. Applies to jobs with priority too,
@@ -4166,6 +4242,14 @@ def quit_service(path: Path) -> int:
     if WINDOWS:
         log.error("Service not ended after %g s", QUIT_WAIT)
         return 1
+    # Into the log of the service, because after SIGKILL it writes nothing itself any more
+    try:
+        with open(DEFAULT_LOG, "a", encoding="utf-8") as file:
+            file.write(f"{time.strftime('%H:%M:%S')} Service {path} does not end on quit, "
+                       "SIGTERM and if need be SIGKILL, from "
+                       f"{standstill.sender(os.getpid())}\n")
+    except OSError as e:
+        log.warning("Hard end not logged: %s", e)
     return 0 if standstill.hard_quit(path) else 1
 
 
@@ -4342,23 +4426,34 @@ def _limited(call, deadline: float) -> bool:
 def _service_process(log_file, successor_idle: float | None = None) -> None:
     """Start the service as a process of its own, with successor_idle as the successor of a hanging
     one with its idle time; without inherited input and output of the caller (otherwise Claude Code,
-    say, waits for the end of the pipe). On Windows without a console window, in a process group of
+    say, waits for the end of the pipe) and detached from its session (DETACHER_PY). OSError if that
+    does not succeed. On Windows without a console window, in a process group of
     its own, with UTF-8 and if possible outside the job object of the caller, which would otherwise
     end the service together with the hook; if the job does not allow that, without this
     breakaway."""
     command = [sys.executable, str(SCRIPT), "--serve"]
     # Without the mark and the ID of the job that starts the service: both apply per job
-    # (fields project, origin and chain)
+    # (fields project, origin and chain). Without the mark of the session, because the service
+    # speaks for all of them
     env = {k: v for k, v in os.environ.items()
            if k not in (PROJECT_VARIABLE, ORIGIN_VARIABLE, CHAIN_VARIABLE, INTERIM_VARIABLE,
-                        WHOLE_VARIABLE)}
+                        WHOLE_VARIABLE, SESSION_VARIABLE)}
     env["HF_HUB_VERBOSITY"] = "error"
     if successor_idle is not None:
         env[standstill.SUCCESSOR] = "1"
         command += ["--idle", str(successor_idle)]
     if not WINDOWS:
-        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
-                         start_new_session=True, env=env)
+        detacher = subprocess.Popen([sys.executable, "-ISB", "-c", DETACHER_PY, *command],
+                                    stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
+                                    start_new_session=True, env=env)
+        try:
+            rc = detacher.wait(DETACHER_WAIT)
+        except subprocess.TimeoutExpired:
+            detacher.kill()
+            _limited(detacher.wait, 1.0)
+            raise OSError(f"Start not done after {DETACHER_WAIT:g} s") from None
+        if rc != 0:
+            raise OSError(f"Start failed with exit {rc}, see {DEFAULT_LOG}")
         return
     env["PYTHONUTF8"] = "1"
     flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -4464,10 +4559,10 @@ def main() -> int:
                         help="with --source: sentence put in front when another source spoke "
                              "last, such as \"From project X.\"")
     parser.add_argument("--priority", action="store_true",
-                        help="queue ahead of all waiting jobs of other sources; an answer of "
-                             "another source that the service is playing itself right now "
-                             "pauses after the running sentence and follows afterwards (for "
-                             "questions and approvals)")
+                        help="queue ahead of the waiting jobs of other sources (for questions and "
+                             "approvals); a running answer finishes before it. After "
+                             "claude_speak.py let-finish off it pauses after the running sentence "
+                             "if the service plays it itself, and the rest follows afterwards")
     parser.add_argument("--supersede", type=int, default=0, metavar="MS",
                         help="with --source: end priority jobs of this source that came into "
                              "being before MS (epoch milliseconds, such as the start of the "
@@ -4483,8 +4578,11 @@ def main() -> int:
                         help="with --transcript: end the job as soon as the result of the tool "
                              "call ID stands there, such as the answer to a question; not with "
                              "--deliver and --file")
+    parser.add_argument("--id-from", default="", metavar="FILE",
+                        help="instead of --until-result: ID stands in FILE, maybe only later, "
+                             "while the job is already sounding")
     parser.add_argument("--transcript", default="", metavar="FILE",
-                        help="transcript of the session for --until-result")
+                        help="transcript of the session for --until-result and --id-from")
     parser.add_argument("--success-only", action="store_true",
                         help="with --until-result: a result with an error does not end the "
                              "job")
@@ -4557,11 +4655,15 @@ def main() -> int:
     if args.deliver + args.wait + args.file > 1:
         log.error("--wait, --deliver and --file exclude each other")
         return 1
-    if args.until_result or args.transcript or args.success_only or args.result_from:
+    if (args.until_result or args.id_from or args.transcript or args.success_only
+            or args.result_from):
         # Otherwise the watching would be missing silently, and the caller would not notice
-        if not (args.until_result and args.transcript):
-            log.error("--until-result and --transcript only work together; --success-only and "
-                      "--result-from need both")
+        if args.until_result and args.id_from:
+            log.error("--until-result and --id-from exclude each other")
+            return 1
+        if not ((args.until_result or args.id_from) and args.transcript):
+            log.error("--until-result (or --id-from) and --transcript only work together; "
+                      "--success-only and --result-from need both")
             return 1
         if args.deliver or args.file:
             log.error("--until-result does not work with --deliver or --file")
@@ -4631,8 +4733,11 @@ def main() -> int:
         interim = int(os.environ[INTERIM_VARIABLE])
     if interim > 0 and args.source:
         request["interim"] = interim
-    if args.until_result and args.transcript:
-        request["result_id"] = args.until_result
+    if args.transcript:
+        if args.id_from:
+            request["id_file"] = os.path.abspath(args.id_from)
+        else:
+            request["result_id"] = args.until_result
         request["result_file"] = os.path.abspath(args.transcript)
         request["success_only"] = args.success_only
         request["result_from"] = max(0, args.result_from)

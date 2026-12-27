@@ -5,6 +5,69 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-27: Answers finish before a question sounds, the speech service outlives its session, checks for narrated chunks
+
+Ported from Stimmwerk v0.57.0 to v0.60.0.
+
+### Added
+
+- **Switch "Let answers finish"**, in the menu of the Mac app and as
+  `claude_speak.py let-finish [on|off] [--json]`. It applies to all projects on the device and works
+  without a restart of the service, also while an answer is sounding. Without a value the command
+  names the state. `speak.sh --status` names the switch in the field `let_finish`, and `check`
+  reports in the line `Let finish` when it is off, when it has no effect on this device and when an
+  older service is still running that goes on interrupting.
+- **`narrate.sh --check-voice SCORE`** compares every chunk from 1.5 seconds on with the reference of
+  the voice and makes it anew up to three times if it is less similar. Now and then a chunk sounds
+  like another speaker. Not available on Windows.
+- **`narrate.sh --check-command PROGRAM`** calls a program of your own per chunk with the WAV and the
+  text, such as a speech recognizer. Exit 0 means all right, 1 make anew, everything else not
+  checked. If a chunk stays flagged after all versions, the run takes the best one and names it in
+  the log; the summary counts replaced and flagged chunks.
+- **The speech service logs every end with its reason**, in `speech_service.log` as the line
+  "Service … ends: …": `--quit`, SIGTERM, idle time, replaced core of the Mac app, hanging audio
+  output or an error. With `--quit` it names the calling process and its ancestors with name and PID,
+  without their arguments; on Windows it says "unknown". Without such a line only a crash or a
+  SIGKILL from outside remains.
+- **`speak.sh --id-from FILE`** instead of `--until-result ID`: the service reads the ID of the tool
+  call from the file as soon as it is there, even while the announcement is already sounding.
+- The timing points of a question or approval name the mode of the session (`permission_mode`), and
+  `tools/chain.py` lists the gaps after an underrun separately for streamed jobs and for those in one
+  piece.
+
+### Changed
+
+- **A running answer finishes before a question or approval of another session sounds.** Before, it
+  paused after the running sentence, and the rest followed afterwards. The question still comes before
+  all waiting answers. In Stimmwerk the announcement would have waited 12 seconds longer at the
+  median and 97 in the longest of 91 cases. `let-finish off` brings the old behavior back. After the
+  update the new default applies as soon as the service restarts (`./speak.sh --quit`).
+- **Approvals sound up to two seconds earlier.** The hook waits at most one second instead of three
+  for the call in the transcript, because Claude Code writes an answer only when it is complete and
+  asks for its first commands before that. The hook goes on searching afterwards, so that the
+  announcement still falls silent with the end of the command.
+- **Narrating uses temperature 0.5 instead of 0.9 on the Mac and on Linux.** Sentence ends
+  succeed more often with it: in Stimmwerk 30 instead of 88 of 633 chunks of a cloned German voice
+  stayed without run-on, and the compute time fell by 22 %. With the English voice `narrator` it
+  makes little difference, 1 of 90 chunks stayed without run-on at either temperature. The
+  conversation mode and Windows keep the default of the model. Narrations that were started before
+  the update compute their chunks anew once.
+
+### Fixed
+
+- **The speech service no longer ends with the session that started it** (macOS and Linux). At the end
+  of a Claude session T3 Code ends all processes that came from it with SIGKILL. That also hit the
+  service all sessions share: a running announcement broke off, and the next one waited until the
+  model was loaded again. The service now detaches itself from the session at the start.
+
+### Measured
+
+- **The clean sentence end depends on the voice** (45 chunks of the README, Mac mini M4 Pro,
+  2026-12-27). When narrating with `colleague`, 89 of 90 chunks stayed without run-on, because the
+  level in the pause before the filler word drops too little. Such a chunk is computed four times,
+  and its sentence end stays harder. `narrator`, the default for audiobooks, had 1 of 90. The
+  conversation mode works without the run-on and is not affected.
+
 ## [0.17.0] - 2026-12-24: A hanging speech service restarts itself, answered questions fall silent, vocal sounds
 
 Ported from Stimmwerk v0.52.0 to v0.57.0.
@@ -1009,6 +1072,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.18.0]: https://github.com/fidpa/voicemill/releases/tag/v0.18.0
 [0.17.0]: https://github.com/fidpa/voicemill/releases/tag/v0.17.0
 [0.16.0]: https://github.com/fidpa/voicemill/releases/tag/v0.16.0
 [0.15.0]: https://github.com/fidpa/voicemill/releases/tag/v0.15.0

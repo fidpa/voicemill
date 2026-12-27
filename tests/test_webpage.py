@@ -49,7 +49,7 @@ import numpy as np
 import qwen
 PLACE = Path({place!r})
 
-def generate(model, text, ref_audio, ref_text, abort=None):
+def generate(model, text, ref_audio, ref_text, abort=None, temperature=None):
     if text.endswith(qwen.RUN_ON):
         return None
     if "BRAKE" in text:

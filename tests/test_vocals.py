@@ -202,8 +202,9 @@ class InTheService(WithVoice):
         super().setUp()
         import speech_service
 
-        from tests.test_speech_service import BufferPlayer
+        from tests.test_speech_service import BufferPlayer, let_finish_off
         self.s, self.BufferPlayer = speech_service, BufferPlayer
+        let_finish_off(self.dir)
         for name, value in (("LAST_PCM", self.dir / "last.pcm"),
                             ("STOCK_DIR", self.dir / "stock"),
                             ("STOCK_SWITCH", self.dir / "stock-off")):

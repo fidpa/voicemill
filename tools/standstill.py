@@ -28,6 +28,8 @@ import json
 import logging
 import os
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -72,6 +74,10 @@ TRACE_DEADLINE = 15.0
 SUPERVISION_WAIT = TRACE_DEADLINE + 5.0
 TERM_WAIT = 5.0  # seconds after SIGTERM until SIGKILL
 KILL_WAIT = 3.0
+# Who ends the service (sender): upper limit for the duration and for the number of processes.
+# Together with QUIT_STOP in speech_service.py it must stay below QUIT_REPLY
+SENDER_DEADLINE = 1.0
+SENDER_DEPTH = 8
 
 
 class CoreAudio:
@@ -227,6 +233,57 @@ def take_over(socket_path: Path) -> dict:
         log.info("Handover too old, dropped")
         return {}
     return content
+
+
+# --- Who ends the service ----------------------------------------------------------------
+
+def peer_pid(conn: socket.socket) -> int | None:
+    """PID of the process at the other end of a Unix socket, from the kernel and not from the
+    caller; None on Windows (TCP) and if the system does not name it."""
+    try:
+        if sys.platform == "darwin":
+            return conn.getsockopt(0, 2)  # SOL_LOCAL, LOCAL_PEERPID (sys/un.h), not in the module
+        if sys.platform.startswith("linux"):
+            return struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                       12))[0]
+    except OSError:
+        pass
+    return None
+
+
+def _process(pid: int, deadline: float) -> tuple[str, int] | None:
+    """Name and parent process, on Linux from /proc like _command, otherwise through ps; None if it
+    does not exist. Without arguments: texts and credentials can stand in them, and the result goes
+    into the log."""
+    try:
+        lines = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+        fields = dict(z.split(":", 1) for z in lines.splitlines() if ":" in z)
+        return fields["Name"].strip(), int(fields["PPid"])
+    except (OSError, KeyError, ValueError):
+        pass
+    try:
+        run = subprocess.run(["ps", "-p", str(pid), "-o", "ppid=,comm="], capture_output=True,
+                             text=True, timeout=deadline, check=False)
+        parent, name = run.stdout.split(None, 1)
+        return os.path.basename(name.strip()), int(parent)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def sender(pid: int | None) -> str:
+    """The process and its ancestors for the log, such as "Python (812) < zsh (640) < claude
+    (77)": the call of speak.sh alone does not say who is behind it. "unknown" without a PID.
+    Needs at most SENDER_DEADLINE seconds and then names what is known by then."""
+    names: list[str] = []
+    end = time.monotonic() + SENDER_DEADLINE
+    while pid is not None and pid > 1 and len(names) < SENDER_DEPTH:
+        rest = end - time.monotonic()
+        process = _process(pid, rest) if rest > 0 else None
+        if process is None:
+            break
+        names.append(f"{process[0]} ({pid})")
+        pid = process[1]
+    return " < ".join(names) or "unknown"
 
 
 # --- Hard end from outside ---------------------------------------------------------------

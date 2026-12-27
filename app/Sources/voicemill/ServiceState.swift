@@ -137,6 +137,12 @@ final class ServiceState {
         return min(Int(line) ?? 100, 100)
     }
 
+    /// Let answers finish is on: the file is not there (let_finish_on in the hook script)
+    static func letFinishOn() -> Bool {
+        !FileManager.default.fileExists(
+            atPath: Identity.muteDir.appendingPathComponent(Identity.letFinishOffFile).path)
+    }
+
     /// Pause while the microphone is busy is on: the file lies there (microphone_on in the hook
     /// script)
     static func microphoneOn() -> Bool {

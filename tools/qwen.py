@@ -7,7 +7,7 @@ Windows via qwen_gguf.py with llama.cpp and Vulkan).
 
 Usage:
     .venv/bin/python tools/qwen.py [--voice NAME] [--chunks DIR] [--timings FILE.json]
-        INPUT.txt OUTPUT.wav
+        [--check-voice SCORE] [--check-command PROGRAM] INPUT.txt OUTPUT.wav
 
 What happens:
     - Voice: clone of a reference recording voices/NAME.wav (spoken text in
@@ -35,10 +35,15 @@ What happens:
     - Breath: Qwen breathes in audibly, above all at the start of every chunk.
       breath.py detects the breaths (model Respiro-en) and attenuates them by 18 dB
       without cutting anything out. --keep-breath leaves the breath unchanged.
+    - Check of finished chunks, only on request: --check-voice compares the voice of every
+      chunk with the reference, --check-command asks a program of your own, say whether a
+      speech recognizer hears the right words. A rejected chunk is made anew up to
+      CHECK_ATTEMPTS times (best_version); if that does not help, the best version stays, and
+      the log names it. The run does not stop for it.
     - Every chunk is written to the WAV at once (no collecting in memory).
     - Resume: with --chunks DIR every finished chunk is also stored as a WAV in DIR,
       named after its number and a checksum. The checksum covers everything that
-      determines the sound: chunk text, model, voice and --keep-breath. A restart
+      determines the sound: chunk text, model, voice, --keep-breath and the check. A restart
       takes over matching chunks and produces only the missing ones; files that no
       longer match are deleted. narrate.sh deletes the directory after the finished
       MP3.
@@ -56,7 +61,10 @@ import json
 import logging
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -125,6 +133,22 @@ RUN_ON_GAP = 0.12
 RUN_ON_CUT = 0.15
 # The last 20 ms of every chunk to zero: no click, even if the fallback without run-on applies.
 FADE_OUT = 0.02
+# Temperature when narrating; without it mlx-audio takes 0.9 from the model. Measured on Stimmwerk
+# on 211 chunks of a cloned voice (German text), three times each with the same seed
+# (2026-12-26): 30 instead of 88 of 633 stayed without run-on, 1.4 instead of 1.8 attempts per
+# chunk. Below a voice similarity of 0.95 there was none instead of five; for a proof that is too
+# few. In blind listening tests with three voices 0.5 never sounded worse. The speech service
+# keeps the default of the model, and so does Windows: nothing is measured there.
+# With English text and the voice narrator (45 chunks, two seeds, 2026-12-27) 1 of 90 stayed
+# without run-on at 0.9 as at 0.5, with 1.24 and 1.14 attempts per chunk.
+TEMPERATURE = 0.5
+# This many more versions a chunk gets that a check rejects.
+CHECK_ATTEMPTS = 3
+# --check-voice does not check shorter chunks: "Amen." (0.8 s) lay between 0.917 and 0.940 with
+# the right voice, 196 chunks from 1.5 s on except for two at 0.958 and more (clone of a real
+# voice, measured on Stimmwerk 2026-12-26). One of the two (0.931) was audibly another speaker.
+VOICE_FROM_SECONDS = 1.5
+CHECK_COMMAND_TIMEOUT = 120
 CHUNK_FILE_RE = re.compile(r"^\d{5}_[0-9a-f]{16}\.wav(\.tmp)?$")
 
 log = logging.getLogger("qwen")
@@ -274,8 +298,10 @@ def model_id() -> str:
 
 
 def synthesize_chunk(model, chunk: str, ref_audio, ref_text: str,
-                     abort=None) -> np.ndarray | None:
+                     abort=None, temperature: float | None = None) -> np.ndarray | None:
     """Produce one chunk; None for an empty result or a stop at the token limit.
+
+    temperature counts only for mlx-audio; None leaves the default of the model.
 
     On Linux (CUDA) mlx-audio decodes the chunk in parts (stream=True), and the memory is
     cleared afterwards: decoded in one piece, a sentence of 145 characters needed 7.4 GB instead
@@ -299,8 +325,10 @@ def synthesize_chunk(model, chunk: str, ref_audio, ref_text: str,
         return np.clip(np.asarray(sound, dtype=np.float32), -1.0, 1.0)
     audio: list[np.ndarray] = []
     tokens = 0
+    extra = {} if temperature is None else {"temperature": temperature}
     for result in model.generate(text=chunk, lang_code="english", max_tokens=max_tokens,
-                                 ref_audio=ref_audio, ref_text=ref_text, stream=IN_PARTS):
+                                 ref_audio=ref_audio, ref_text=ref_text, stream=IN_PARTS,
+                                 **extra):
         audio.append(np.array(result.audio, dtype=np.float32))
         tokens += result.token_count
     if IN_PARTS:
@@ -406,6 +434,55 @@ def chunk_generate(generate, chunk: str, attempts: int = MAX_ATTEMPTS,
     return None, True
 
 
+def voice_vector(model, audio: np.ndarray) -> np.ndarray:
+    """Features of the speaker at length 1, from the encoder with which the model reads the
+    reference. The dot product of two vectors is their similarity."""
+    import mlx.core as mx
+    v = np.array(model.extract_speaker_embedding(mx.array(audio)), dtype=np.float64).ravel()
+    return v / np.linalg.norm(v)
+
+
+def ask_command(command: str, audio: np.ndarray, chunk: str) -> bool | None:
+    """Ask the check program of your own: command CHUNK.wav TEXT.txt. True for exit 0 (all
+    right), False for 1 (rejected), None if it could not check."""
+    with tempfile.TemporaryDirectory(prefix="voicemill-check-") as dir:
+        wav, text = Path(dir) / "chunk.wav", Path(dir) / "text.txt"
+        sf.write(wav, audio, SAMPLE_RATE, subtype="PCM_16")
+        text.write_text(chunk, encoding="utf-8")
+        try:
+            run = subprocess.run([command, str(wav), str(text)], stdin=subprocess.DEVNULL,
+                                 capture_output=True, timeout=CHECK_COMMAND_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log.warning("Check command failed: %s", e)
+            return None
+    if run.returncode in (0, 1):
+        return run.returncode == 0
+    log.warning("Check command ended with %d: %s", run.returncode,
+                run.stderr.decode("utf-8", "replace").strip()[-300:])
+    return None
+
+
+def best_version(generate, check, attempts: int = CHECK_ATTEMPTS):
+    """A version from generate() in which check finds no flaw: (version, flaws, count).
+
+    check(version) returns (flaws, rank). If flaws remain after attempts more versions, the
+    highest rank wins. The version is None if already the first brought no audio; if only a later
+    one fails, the best so far stays."""
+    best, flaws, best_rank = None, [], None
+    n = 0
+    while n <= attempts:
+        version = generate()
+        if version is None:
+            break
+        n += 1
+        new_flaws, rank = check(version)
+        if best_rank is None or rank > best_rank:
+            best, flaws, best_rank = version, new_flaws, rank
+        if not new_flaws:
+            break
+    return best, flaws, n
+
+
 def fade_out(audio: np.ndarray) -> np.ndarray:
     """The last FADE_OUT seconds linearly to zero; an end that is already quiet hardly changes."""
     n = min(len(audio), int(FADE_OUT * SAMPLE_RATE))
@@ -417,15 +494,21 @@ def fade_out(audio: np.ndarray) -> np.ndarray:
 
 
 def sound_key(ref_audio_path: Path, ref_text: str, keep_breath: bool,
-              run_on: bool = True) -> str:
+              run_on: bool = True, check: str = "") -> str:
     """Checksum over everything except the text that determines the sound of a chunk.
 
-    The run-on belongs to it: chunks without it sound different at the end. The speech service
-    computes without run-on and asks with run_on=False; its stock keeps the keys from before."""
+    Run-on and TEMPERATURE belong to it, both count only when narrating. The speech service
+    computes without them and asks with run_on=False; its stock keeps the keys from before.
+    check names the checks switched on: a run with them takes over no chunks that were made
+    without them."""
     parts = [model_id().encode(), ref_audio_path.read_bytes(), ref_text.encode(),
              b"keep-breath" if keep_breath else b"breath-attenuated"]
     if run_on:
         parts.append(f"run-on:{RUN_ON}".encode())
+        if not WINDOWS:
+            parts.append(f"temperature:{TEMPERATURE}".encode())
+    if check:
+        parts.append(f"check:{check}".encode())
     h = hashlib.sha256()
     for part in parts:
         h.update(hashlib.sha256(part).digest())
@@ -455,6 +538,12 @@ def main() -> int:
                         help="store finished chunks here and take them over on restart")
     parser.add_argument("--timings", type=Path, metavar="FILE",
                         help="write start and end of every chunk in samples as JSON")
+    parser.add_argument("--check-voice", type=float, metavar="SCORE",
+                        help="regenerate chunks whose voice is less similar to the reference "
+                             "(0 to 1, about 0.95; not on Windows)")
+    parser.add_argument("--check-command", metavar="PROGRAM",
+                        help="program called per chunk with the WAV and a text file: "
+                             "exit 0 all right, 1 make anew, else not checked")
     parser.add_argument("input", type=Path, help="text file (UTF-8)")
     parser.add_argument("output", type=Path, help="output WAV")
     args = parser.parse_args()
@@ -462,6 +551,17 @@ def main() -> int:
     # Root on WARNING: otherwise httpx reports every model request to Hugging Face
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(message)s")
     log.setLevel(logging.INFO)
+
+    if args.check_voice is not None:
+        if WINDOWS:
+            log.error("--check-voice is not available on Windows")
+            return 1
+        if not 0 < args.check_voice < 1:
+            log.error("--check-voice needs a value between 0 and 1")
+            return 1
+    if args.check_command and not shutil.which(args.check_command):
+        log.error("Check command missing or not executable: %s", args.check_command)
+        return 1
 
     ref_audio_path = voice_path(args.voice)
     ref_text_path = ref_audio_path.with_suffix(".txt")
@@ -486,7 +586,9 @@ def main() -> int:
     files: list[Path | None] = [None] * total
     if args.chunks:
         args.chunks.mkdir(parents=True, exist_ok=True)
-        key = sound_key(ref_audio_path, ref_text, args.keep_breath)
+        check = (f"{args.check_voice or ''}|{args.check_command or ''}"
+                 if args.check_voice or args.check_command else "")
+        key = sound_key(ref_audio_path, ref_text, args.keep_breath, check=check)
         files = [args.chunks / chunk_file(n, chunk, key) for n, (chunk, _) in enumerate(plan, 1)]
         wanted = {f.name for f in files if f}
         for old in args.chunks.iterdir():
@@ -504,6 +606,39 @@ def main() -> int:
 
         model = load_tts_model()
         ref_audio, ref_text = load_reference(model, args.voice)
+    ref_vector = (voice_vector(model, np.array(ref_audio))
+                  if args.check_voice and model is not None else None)
+    unchecked = 0
+
+    def version_generate(chunk: str):
+        """A finished chunk including breath and fade-out: (audio, without run-on, breaths)."""
+        audio, without = chunk_generate(
+            lambda text: synthesize_chunk(model, text, ref_audio, ref_text,
+                                          temperature=TEMPERATURE), chunk)
+        if audio is None:
+            return None
+        breaths = 0
+        if attenuate is not None:
+            audio, breaths = attenuate(audio, SAMPLE_RATE)
+        return fade_out(audio), without, breaths
+
+    def version_check(chunk: str, version) -> tuple[list[str], tuple]:
+        """Flaws and rank: first the right voice counts, then the check command."""
+        nonlocal unchecked
+        audio, flaws, similar, voice_good, command_good = version[0], [], 1.0, True, True
+        if ref_vector is not None and len(audio) >= VOICE_FROM_SECONDS * SAMPLE_RATE:
+            similar = float(voice_vector(model, audio) @ ref_vector)
+            voice_good = similar >= args.check_voice
+            if not voice_good:
+                flaws.append(f"voice {similar:.3f}")
+        if args.check_command:
+            reply = ask_command(args.check_command, audio, chunk)
+            unchecked += reply is None
+            command_good = reply is not False
+            if not command_good:
+                flaws.append("check command")
+        return flaws, (voice_good, command_good, similar)
+
     pause_chunk = np.zeros(int(SAMPLE_RATE * PAUSE_CHUNK), dtype=np.float32)
     pause_paragraph = np.zeros(int(SAMPLE_RATE * PAUSE_PARAGRAPH), dtype=np.float32)
 
@@ -512,6 +647,7 @@ def main() -> int:
     samples = 0
     breaths = 0
     without_run_on = 0
+    replaced = flagged = 0
     n = 0
     timings: list[dict] = []
     start = time.time()
@@ -522,17 +658,23 @@ def main() -> int:
                 if not todo:
                     audio, _ = sf.read(path, dtype="float32")
                 else:
-                    audio, without = chunk_generate(
-                        lambda text: synthesize_chunk(model, text, ref_audio, ref_text), chunk)
-                    without_run_on += without
-                    if audio is None:
+                    version, flaws, count = best_version(
+                        lambda c=chunk: version_generate(c),
+                        lambda v, c=chunk: version_check(c, v))
+                    if version is None:
                         log.error("Chunk %d/%d failed after %d attempts, stopping. %s",
                                   n, total, RUN_ON_ATTEMPTS + MAX_ATTEMPTS, resume_hint)
                         return 1
-                    if attenuate is not None:
-                        audio, k = attenuate(audio, SAMPLE_RATE)
-                        breaths += k
-                    audio = fade_out(audio)
+                    audio, without, k = version
+                    without_run_on += without
+                    breaths += k
+                    replaced += count > 1 and not flaws
+                    flagged += bool(flaws)
+                    if flaws:
+                        log.warning("Flagged after %d versions, the best one stays: chunk %d/%d (%s)",
+                                    count, n, total, ", ".join(flaws))
+                    elif count > 1:
+                        log.info("Version %d taken: chunk %d/%d", count, n, total)
                     if path:
                         save_chunk(path, audio)
                     log.info("Chunk %d/%d (%.0f s)", n, total, time.time() - start)
@@ -563,6 +705,10 @@ def main() -> int:
     if reused < total:
         summary.append("breath unchanged" if args.keep_breath else f"{breaths} breaths attenuated")
         summary.append(f"{without_run_on} chunks without run-on")
+        if args.check_voice or args.check_command:
+            summary.append(f"after the check {replaced} chunks replaced, {flagged} still flagged")
+        if unchecked:
+            summary.append(f"check command failed {unchecked} times")
     if reused:
         summary.append(f"{reused} chunks taken over")
     log.info(", ".join(summary))

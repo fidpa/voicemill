@@ -17,6 +17,7 @@
 #   ./speak.sh --source ID --interim MS "Text"     # interim sentence, dropped if it comes too late
 #   ./speak.sh --until-result ID --transcript FILE [--success-only] [--result-from MS] "Question"
 #                                                  # ends as soon as the answer is in the transcript
+#                                                  # --id-from FILE: ID comes only later
 #   ./speak.sh --fixed "Part." "Text Part."        # fixed part from the stock
 #   ./speak.sh --stop [--source ID [--else-current]] | --status | --quit
 #   ./speak.sh --prestart                          # start the service, return at once

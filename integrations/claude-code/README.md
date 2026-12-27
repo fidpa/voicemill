@@ -213,9 +213,13 @@ three times. Therefore `approval` leaves out question and plan, and `notificatio
 at `permission_prompt` if `question` or `approval` announced within the two minutes before
 (directory `announced` next to `mode`, a new input deletes the record). The text with the marker
 before the call Claude Code writes into the transcript with a delay; when PreToolUse was called,
-it was not there yet. `question` and `approval` therefore wait up to three seconds until the call
-is in the transcript; if it is still not there then, they speak without the marker, and
-`notification` speaks the marker alone afterwards.
+it was not there yet. `question` therefore waits up to three seconds until the call is in the
+transcript, `approval` at most one; if it is still not there then, they speak without the marker,
+and `notification` speaks the marker alone afterwards. The shorter deadline has a reason: Claude
+Code writes an answer only when it is complete, and already asks for its first commands before that
+(measured in Stimmwerk on 2026-12-24 with Claude Code 2.1.356). An approval thus often came only
+after the full three seconds. A question stands at the end of the answer and waits 0.1 seconds at
+the median.
 An approval from a subagent is never there but in the subagent's own transcript
 (`<session>/subagents/agent-*.jsonl`); `approval` also searches the five latest of them and
 stops waiting as soon as the call is there. If only an earlier identical one stands there, it still
@@ -306,6 +310,7 @@ takes over the next start.
 | Hear only one project for a while, new ones stay silent too | `/speak solo 2h` in a session of this project, `/speak solo` in another one adds its project; back with `/speak solo off`. In the Mac app ⌥ in the menu "Projects". From all other projects everything stays silent, including questions, see below |
 | Hear the last answer in full, say when you are not at the screen | `/speak full`: Claude speaks it once in detail, up to about 600 words, tables as sentences; the mode stays. In mode off, in file mode, on a muted device or project only the hook answers. Without a turn of Claude: `replay --full` (see history) or in the Mac app ⌥ in the menu "History" |
 | Ask further | just type: the running answer finishes speaking, the next one follows |
+| Questions of other sessions should interrupt a running answer | `claude_speak.py let-finish off` or switch off "Let answers finish" in the Mac app; back with `let-finish on`. The default is on, see below |
 | The voice stays silent and the reason is unclear | `/voicemill-debug` (linked as above under 3.): checks mute switch, microphone pause, output and service, restarts a hanging service and names the cause |
 | End the service | `./speak.sh --quit`; otherwise it ends 20 minutes after the last job (inputs without a spoken answer do not count; adjustable with `SPEECH_SERVICE_IDLE`) |
 
@@ -344,21 +349,53 @@ folder `notes`.
 **Questions and approvals first:** `question`, `approval` and `notification` with a fixed
 sentence pass the job with `--priority` to the service (`speak.sh`, above). It comes before the
 queued answers of other sessions and takes the queued answers of its own session along to the
-front. If the service is speaking an answer of another session right now, that answer pauses
-after the sentence that is sounding; the rest follows after the announcement, again with "From
-<Project>.". What is computed already but not yet audible the service does not compute anew. The
+front. What is sounding right now finishes first (next paragraph). The
 open marker of the session, which sounds before the fixed sentence, belongs to the job with
 priority too; a marker alone, say when `notification` speaks only it after an announcement, has
-no priority, nor do `abort` and the stop hook. Measured in Stimmwerk on 2026-12-02 with two test
-sources: on the Mac mini (M4 Pro) the question sounded 4.4 to 4.6 seconds after it arrived, also
-when the long answer was computed completely already, and on an M1 Mac after 11 seconds
-instead of about 60. Limits: the priority applies only where the service plays itself (without
-device choice, or the device choice picks `here`). In remote mode, on another device of the
-device choice and on Windows the locks at the player order the sequence, there it stays one after
-another. A whole answer (`/speak full`, `replay --full`) lasts up to about four minutes there,
-and a question waits that long behind it. "Replay" after a paused answer plays only its last part; the whole one is in the history
-(`replay --id`). A stop word in the session of the paused answer hits its rest, not the
-announcement that is sounding.
+no priority, nor do `abort` and the stop hook. Limit: the priority applies only where the service
+plays itself (without device choice, or the device choice picks `here`). In remote mode, on
+another device of the device choice and on Windows the locks at the player order the sequence,
+there it stays one after another.
+
+**Let answers finish:** an answer that is sounding right now finishes, and the question or
+approval of another session follows directly after it. The switch applies to all projects on this
+device and works without a restart of the service:
+
+```bash
+python3 <REPO>/integrations/claude-code/claude_speak.py let-finish off   # let them interrupt
+python3 <REPO>/integrations/claude-code/claude_speak.py let-finish on    # default
+```
+
+In the Mac app it is called "Let answers finish"; it lies as the file
+`~/.cache/voicemill/let-finish-off`, which exists only in the state "off". With `let-finish off`
+an answer of another session pauses after the sentence that is sounding. The rest follows after the
+announcement, again with "From <Project>."; what is computed already but not yet audible the
+service does not compute anew.
+
+Measured in Stimmwerk from 2026-12-07 to 2026-12-26 on a Mac mini (M4 Pro): in 91 cases a question
+or approval came in the middle of an answer of another session. Had that one finished, the
+announcement would have come 12 seconds later at the median, 97 in the longest case. With
+interruption it sounded there on 2026-12-02 4.4 to 4.6 seconds after it arrived, on an M1 Mac after
+11 seconds instead of about 60.
+
+Limits:
+
+- The switch applies within one answer. Between two answers of the same session other sessions go
+  on speaking; for an undisturbed conversation there is `/speak solo 2h`.
+- A whole answer (`/speak full`, `replay --full`) lasts up to about four minutes, and a question
+  waits that long behind it.
+- "Stop" in the menu of the app always ends what is sounding right now, after that the question
+  follows. "Shh" hits the own session first: if something waits for it, that is dropped, and the
+  answer of the other session goes on.
+- If you grant an approval while the answer is still sounding, it is announced afterwards all the
+  same, as long as the approved command is still running.
+- If an answer still waits for another computer to finish playing on this device, it comes before
+  the question and finishes.
+- After the pause while the microphone is busy, a waiting question sounds before the rest of the
+  answer.
+- With `let-finish off`, "Replay" after a paused answer plays only its last part; the whole one is
+  in the history (`replay --id`). A stop word in the session of the paused answer hits its rest,
+  not the announcement that is sounding.
 
 **Answered questions fall silent:** Stop, `question`, `approval` and `abort` pass the start of
 the hook to the service with `--supersede`. It then ends the questions and approvals of the same
@@ -389,7 +426,9 @@ in the terminal and in T3 Code). If the service does not find it, the announceme
   decision; there the announcement ends with the next answer.
 - **Approvals** fall silent with the end of the approved command, because Claude Code does not
   report the granting itself. The approval names no ID; the hook looks for the call with the same
-  tool and the same input from the last 10 seconds, for a subagent in its transcript. If it finds
+  tool and the same input from the last 10 seconds, for a subagent in its transcript. If the call is
+  not there yet after one second, the announcement already sounds, and the hook goes on searching
+  for up to 30 seconds and supplies the ID to the service through a file (`--id-from`). If it finds
   none or several, the announcement plays to the end, likewise if it puts a marker in front. Every
   call belongs to at most one approval (directory `approvals` next to `mode`), so that an open one
   does not fall silent with the end of an identical, earlier command.
@@ -634,9 +673,9 @@ number below 60, not a number or `inf` does not count; that is then in the log o
 Without a longer idle time the **prestart** helps: if a session is in mode on or file, the
 SessionStart and the prompt hook start the service when it is off on this Mac
 (`./speak.sh --prestart`, returns at once). The model then loads while Claude writes, instead of
-only with the answer. Without a job the service ends after the idle time as usual. In remote
-mode and on a muted device the hook prestarts nothing; `SPEAK_PRESTART=0` in the environment
-turns the prestart off entirely.
+only with the answer. Without a job the service ends after the idle time as usual, and not already
+with the session that started it: it speaks for all sessions. In remote mode and on a muted device
+the hook prestarts nothing; `SPEAK_PRESTART=0` in the environment turns the prestart off entirely.
 
 **Streaming:** At the default tempo 1.0 the service computes every sentence in blocks of about
 0.32 s and plays the first one as soon as it is ready, instead of waiting for the whole first
@@ -1229,6 +1268,7 @@ under `env`, over that those before the command of the stop hook. Per line it re
 | `Mute` | as a notice every muted device, since when and until when, and an expired deadline whose file still lies there; as a notice every muted project with its deadline (only on the device that computes), as an error an unreadable `muted-projects`; as a notice a running solo with its deadline and projects, as an error an unreadable `solo-projects`; as an error a `SPEAK_MUTE_DURATION` in the file that is not a duration, as a notice one in `settings.json`, where it does not apply |
 | `Volume` | as a notice a volume of this device below 100 %, at 0 % with "so silent" |
 | `Microphone` | only with `microphone on`: whether the service here has paused right now and because of which program, otherwise what `microphone.py` reports; as a notice where the pause does not work (no own service, no macOS 14.2 or later) or a running service does not know it yet; as an error a core without `microphone.py` |
+| `Let finish` | only as a notice: with `let-finish off`, that questions and approvals interrupt running answers, or that the switch has no effect here because no service of its own plays; with `let-finish on`, that the running service is older and still interrupts |
 | `Ducking` | only with `duck on`, as a notice: how loud other sounds stay while speaking and whether the Mac app ducks right now; without a running watch, that it works only with the app; with SoundSource running, that it rests and why; outside macOS, that it does not work there |
 | `Marker` | only with `marker on`: that the speech marker appears as a quote line in apps, as a notice if the hook MessageDisplay is missing |
 | `SoundSource` | also without `duck on`, as a notice: programs that are backed up as ducked in SoundSource, with the value before, and who restores them; after 30 minutes without success, that the sliders are to be checked by hand |
@@ -1267,7 +1307,8 @@ and writes moments in milliseconds:
 
 - **`playback.log`:** a line `Chain:` of the hook (stdin read, waiting for the transcript with
   its outcome, handover, for an approval with `call`, whether the hook found its call: `found`,
-  `none`, `several` or `marker`), with device choice one of the background process (device choice
+  `later`, `none`, `several` or `marker`; after `later` a line `supplied` follows; plus
+  `permission_mode`, the mode of the session), with device choice one of the background process (device choice
   with its kind `choice`: `immediate`, `all` or `deadline`, waiting for `playback.lock`, call of
   `speak.sh`, path), on the way over another device one more at the end. Text and values from
   `tool_input` do not go into it, only name and ID of the tool call.
@@ -1311,6 +1352,8 @@ service on another device writes its own log without the ID of this hook.
 | Nothing to hear, although `speech_service.log` reports every job with `audio_s` above 0 and `"aborted": false` | The sound output of the Mac hangs below voicemill. On 2026-12-07 (on Stimmwerk) it was SoundSource: Music and the browser sounded, Python, `afplay` and Telegram stayed silent, also over the built-in speaker | Quit SoundSource and start it again; after that the running service sounded again without a restart of its own. Cross-check: `afplay /System/Library/Sounds/Ping.aiff` |
 | The start of an announcement is missing, above all shortly after the start of the service, although `speech_service.log` reports the job with `"reason": "done"` | SoundSource mutes the sound of every program and plays it on itself. With a new process the start got lost, up to whole sounds of 3 s (measured in Stimmwerk on 2026-12-23 over BlackHole, SoundSource 6.3.1, macOS 27.3) | In SoundSource under Settings > Audio exclude the program the service starts from, say the terminal or T3 Code; after that every sound from T3 Code arrived in full. Volume and effects from SoundSource then no longer apply to this program. With a service from the terminal or the Mac app, which is called "python3.12" in SoundSource, the exclusion has not been tried |
 | No notice when Claude asks or waits for an approval | Hooks PreToolUse and PermissionRequest missing and the approval came before about six seconds were over, or the session is not in conversation mode | `check`; the reason is in the lines `Announcement … without sound` and `Notice … without sound` on stderr of the hooks. In remote mode they need the same variables as the stop hook |
+| A question or approval sounds only after a long answer of another session | Answers finish, that is the default | "Stop" in the app ends the answer; `let-finish off` lets questions interrupt from then on |
+| Questions interrupt running answers although "Let answers finish" is on | The running service started before the update | `check` (line `Let finish`); `./speak.sh --quit`, the next job starts it again |
 | Question only as "Claude has a question for you." | PreToolUse hook missing, the announcement would be longer than 400 characters, or the text looked like credentials (then a line in `playback.log`) | `check`, `register --announce-waiting` |
 | No sound when Claude stops at the usage limit or at an error of the API | StopFailure hook missing (older setup), the same abort sounded within the ten minutes before, or Claude runs with `claude -p` | `check` (notice), `register`; the lines `Abort by error …` in `playback.log` name the reason |
 | "Done, the answer is in the text." although a marker is there | The marker stands in backticks, in a code block, in a quote or in the middle of the text and counts as an example; or a code block before it is not closed | line `Speech marker only as an example` in `playback.log`; the marker belongs alone on the last line |

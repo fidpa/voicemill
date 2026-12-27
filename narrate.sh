@@ -52,7 +52,8 @@ usage() {
 narrate.sh - text to audiobook (MP3) with Qwen3-TTS
 
 Usage:
-  ./narrate.sh [-v VOICE] [-t TEMPO] [-o OUTPUT.mp3] [-z TIMINGS.json] [--keep-breath] FILE [FILE ...]
+  ./narrate.sh [-v VOICE] [-t TEMPO] [-o OUTPUT.mp3] [-z TIMINGS.json] [--keep-breath]
+               [--check-voice SCORE] [--check-command PROGRAM] FILE [FILE ...]
 
 Options:
   -v, --voice NAME    voice from voices/ or the private folder (default: narrator;
@@ -62,6 +63,12 @@ Options:
   -z, --timings FILE  start and end of every spoken chunk as JSON, in seconds
                       of the MP3 (only with exactly one input file)
       --keep-breath   do not attenuate breathing
+      --check-voice SCORE
+                      regenerate chunks whose voice is less similar to the reference
+                      (0 to 1, about 0.95; not on Windows)
+      --check-command PROGRAM
+                      program of your own, called per chunk with WAV and text file:
+                      exit 0 all right, 1 make anew, else not checked
   -l, --list          list the available voices
   -h, --help          this help
 
@@ -138,7 +145,7 @@ text_from() {
 }
 
 narrate() {
-    local src="$1" target="$2" voice="$3" tempo="$4" breath="$5" timings="$6" text
+    local src="$1" target="$2" voice="$3" tempo="$4" breath="$5" timings="$6" voice_score="$7" check_command="$8" text
     [[ -s "${src}" ]] || { error "File missing or empty: ${src}"; return 1; }
     text="$(text_from "${src}")" || return 1
 
@@ -148,6 +155,8 @@ narrate() {
     local -a opts=(--voice "${voice}" --chunks "${chunks}")
     [[ "${breath}" == "1" ]] && opts+=(--keep-breath)
     [[ -n "${timings}" ]] && opts+=(--timings "${TMP_DIR}/timings.json")
+    [[ -n "${voice_score}" ]] && opts+=(--check-voice "${voice_score}")
+    [[ -n "${check_command}" ]] && opts+=(--check-command "${check_command}")
     info "Narrating: ${src} (voice ${voice}, tempo ${tempo})"
     "${PY}" "${DIR}/tools/qwen.py" "${opts[@]}" "${text}" "${TMP_DIR}/audio.wav" || { error "Narration failed: ${src}"; return 1; }
 
@@ -171,7 +180,7 @@ narrate() {
 }
 
 main() {
-    local voice="${DEFAULT_VOICE}" tempo="${DEFAULT_TEMPO}" output="" breath=0 timings=""
+    local voice="${DEFAULT_VOICE}" tempo="${DEFAULT_TEMPO}" output="" breath=0 timings="" voice_score="" check_command=""
     local -a inputs=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -180,6 +189,8 @@ main() {
             -o|--output)   output="${2:?output path missing after $1}"; shift 2 ;;
             -z|--timings)  timings="${2:?path missing after $1}"; shift 2 ;;
             --keep-breath) breath=1; shift ;;
+            --check-voice) voice_score="${2:?score missing after $1}"; shift 2 ;;
+            --check-command) check_command="${2:?program missing after $1}"; shift 2 ;;
             -l|--list)     voice_list; exit 0 ;;
             -h|--help)     usage; exit 0 ;;
             -*)            error "Unknown option: $1"; usage; exit 1 ;;
@@ -203,7 +214,7 @@ main() {
 
     local rc=0 src
     for src in "${inputs[@]}"; do
-        narrate "${src}" "${output:-${src%.*}.mp3}" "${voice}" "${tempo}" "${breath}" "${timings}" || rc=1
+        narrate "${src}" "${output:-${src%.*}.mp3}" "${voice}" "${tempo}" "${breath}" "${timings}" "${voice_score}" "${check_command}" || rc=1
     done
     exit "${rc}"
 }

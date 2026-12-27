@@ -1285,13 +1285,22 @@ def _wait_until(condition, deadline: float = 5.0) -> bool:
     return False
 
 
+def let_finish_off(dir: Path) -> Path:
+    """Switch "Let answers finish" off for a test: the real switch file next to the moved LAST_PCM.
+    Only this way the service pauses a running answer for a priority job."""
+    file = dir / "let-finish-off"
+    file.write_text("", encoding="utf-8")
+    return file
+
+
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
 class Priority(unittest.TestCase):
-    """Questions and approvals (priority) before queued answers of other sessions; an answer
-    the service is playing itself right now pauses after the running sentence, and its rest
-    follows as a continuation. The service computes faster than it speaks (M4 Pro 0.43 of the
-    playing time, measured on Stimmwerk): what lies in the buffer already and has not started
-    goes into the continuation."""
+    """Questions and approvals (priority) before queued answers of other sessions; with
+    "let-finish off" an answer the service is playing itself right now pauses after the running
+    sentence, and its rest follows as a continuation. The service computes faster than it speaks
+    (M4 Pro 0.43 of the playing time, measured on Stimmwerk): what lies in the buffer already and
+    has not started goes into the continuation. The default, that it finishes, is checked by
+    LetFinish."""
 
     S1 = "Sentence one is long enough for a chunk of its own in the plan."
     S2 = "Sentence two is likewise long enough for a chunk of its own."
@@ -1304,6 +1313,7 @@ class Priority(unittest.TestCase):
         self.s = speech_service
         self.service = speech_service.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
         self.dir = Path(tempfile.mkdtemp(prefix="priority"))
+        self.switch = let_finish_off(self.dir)
         self.patches = [unittest.mock.patch.object(speech_service, "LAST_PCM",
                                                    self.dir / "last.pcm")]
         for patch in self.patches:
@@ -1471,8 +1481,11 @@ class Priority(unittest.TestCase):
     def _without_pause(self, a, b):
         player = BufferPlayer(starts_at_once=True)
         worker = self._output(a, player, lambda n: n == 1 and self.service.jobs.put(b))
-        self.assertTrue(_wait_until(lambda: len(player.audio_buffer) == 3))
+        finished = _wait_until(lambda: a.paused or len(player.audio_buffer) == 3)
         time.sleep(0.3)  # one round of _drain
+        # First: whoever pauses never enqueues the third chunk
+        self.assertFalse(a.paused)
+        self.assertTrue(finished)
         player.finish()
         worker.join(timeout=5)
         self.assertFalse(a.paused)
@@ -1542,6 +1555,107 @@ class Priority(unittest.TestCase):
 
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
+class LetFinish(unittest.TestCase):
+    """"Let answers finish": without the switch file a running answer finishes, the priority job
+    follows directly after it and before queued foreign answers. The file works while the service
+    runs, in both directions."""
+
+    S1, S2, S3 = Priority.S1, Priority.S2, Priority.S3
+
+    setUp = Priority.setUp
+    tearDown = Priority.tearDown
+    _job = Priority._job
+    _order = Priority._order
+    _output = Priority._output
+    _without_pause = Priority._without_pause
+
+    def test_default_does_not_pause_before_the_next_sentence(self):
+        self.switch.unlink()
+        self._without_pause(self._job("a"), self._job("b", "Question.", priority=True))
+
+    def test_default_does_not_pause_while_draining_and_the_priority_follows_first(self):
+        self.switch.unlink()
+        a, player = self._job("a"), BufferPlayer()
+        worker = self._output(a, player)
+        self.assertTrue(_wait_until(lambda: player.stream is not None))
+        player.play_some()
+        c, b = self._job("c"), self._job("b", "Claude asks.", priority=True)
+        self.service.jobs.put(c)
+        self.service.jobs.put(b)
+        time.sleep(3 * self.s.DRAIN_ROUND)
+        self.assertFalse(a.paused)
+        self.assertEqual(len(player.audio_buffer), 3)  # nothing taken back
+        player.finish()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(a.result["aborted"])
+        self.assertEqual(self._order(), [b, c])
+
+    def test_switching_off_pauses_while_the_priority_already_waits(self):
+        self.switch.unlink()
+        a, player = self._job("a"), BufferPlayer()
+        worker = self._output(a, player)
+        self.assertTrue(_wait_until(lambda: player.stream is not None))
+        player.play_some()
+        self.service.jobs.put(self._job("b", "Claude asks.", priority=True))
+        time.sleep(3 * self.s.DRAIN_ROUND)
+        self.assertFalse(a.paused)
+        let_finish_off(self.dir)
+        self.assertTrue(_wait_until(lambda: a.paused))
+        player.finish()
+        worker.join(timeout=5)
+
+    def test_switching_on_prevents_the_next_pause(self):
+        # setUp has set the switch to off; the change comes while sentence one is computed
+        a, player = self._job("a"), BufferPlayer(starts_at_once=True)
+        b = self._job("b", "Claude asks.", priority=True)
+
+        def while_computing(n):
+            if n == 1:
+                self.switch.unlink()
+                self.service.jobs.put(b)
+
+        worker = self._output(a, player, while_computing)
+        _wait_until(lambda: a.paused or len(player.audio_buffer) == 3)
+        time.sleep(2 * self.s.DRAIN_ROUND)
+        self.assertFalse(a.paused)
+        player.finish()
+        worker.join(timeout=5)
+        self.assertEqual(self._order(), [b])
+
+    def test_stop_without_own_jobs_ends_the_running_answer(self):
+        # The way out when a long answer holds up the question: stop hits what is sounding
+        self.switch.unlink()
+        a, player = self._job("a"), BufferPlayer()
+        self.service.current = a
+        worker = self._output(a, player)
+        self.assertTrue(_wait_until(lambda: player.stream is not None))
+        b = self._job("b", "Claude asks.", priority=True)
+        self.service.jobs.put(b)
+        self.assertEqual(self.service._stop("d", True), "current")
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(a.abort.is_set())
+        self.assertEqual(self._order(), [b])
+        self.assertTrue(self.service._take(self.service.jobs.get_nowait()))
+
+    def test_status_names_the_switch(self):
+        self.assertIs(self.service._handle({"cmd": "status"})["let_finish"], False)
+        self.switch.unlink()
+        self.assertIs(self.service._handle({"cmd": "status"})["let_finish"], True)
+
+    def test_locked_directory_counts_as_on_and_raises_nothing(self):
+        # As root (Docker) chmod locks nothing, therefore only counts that no exception comes
+        self.dir.chmod(0)
+        try:
+            let_finish = self.s._let_finish()
+        finally:
+            self.dir.chmod(0o700)
+        if os.geteuid():
+            self.assertTrue(let_finish)
+
+
+@unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
 class Supersede(unittest.TestCase):
     """A job with supersede (stop, question, approval, abort of a session) ends the older
     priority jobs of the same source: they are done. Ordinary answers, foreign sources,
@@ -1556,6 +1670,7 @@ class Supersede(unittest.TestCase):
         self.s = speech_service
         self.service = speech_service.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
         self.dir = Path(tempfile.mkdtemp(prefix="supersede"))
+        let_finish_off(self.dir)
         patch = unittest.mock.patch.object(speech_service, "LAST_PCM", self.dir / "last.pcm")
         patch.start()
         self.addCleanup(patch.stop)
@@ -1871,6 +1986,7 @@ class Result(unittest.TestCase):
         self.service = speech_service.Service(Path(tempfile.gettempdir()) / "unused.sock", 60)
         self.service.state = "ready"
         self.dir = Path(tempfile.mkdtemp(prefix="result"))
+        let_finish_off(self.dir)
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.addCleanup(self.service.end.set)
         self.file = self.dir / "session.jsonl"
@@ -2053,6 +2169,37 @@ class Result(unittest.TestCase):
         for x in (done, end, error):
             self.assertFalse(x.settled)
 
+    def test_id_supplied_later(self):
+        # --id-from: the announcement already sounds, the ID comes later. An unusable one does not
+        # count, and neither does a result without it
+        ident = self.dir / "ident"
+        question = self._job()
+        self._write(self._result())
+        worker = threading.Thread(target=self.service._result_await, daemon=True,
+                                  args=(question, self.s.ResultReader(str(self.file), ""), False,
+                                        str(ident)))
+        worker.start()
+        self._sounds_on(question, worker)
+        for wrong in ("", "--stop\n", f"{self.ID} {self.ID}", "x" * 250):
+            ident.write_text(wrong, encoding="utf-8")
+            self._sounds_on(question, worker)
+        ident.write_text(self.ID + "\n", encoding="utf-8")
+        self.assertTrue(_wait_until(question.abort.is_set))
+        self.assertTrue(question.settled)
+
+    def test_request_with_an_id_supplied_later(self):
+        ident = self.dir / "ident"
+        with self.assertLogs("speech_service", "INFO") as log:
+            self.assertTrue(self.service._handle({
+                "cmd": "speak", "text": "Claude is waiting.", "source": "a",
+                "voice": self.s.qwen.DEFAULT_VOICE, "result_file": str(self.file),
+                "id_file": str(ident)})["ok"])
+        self.assertIn('"watched": true', "\n".join(log.output))
+        job = self.service.jobs.get_nowait()
+        self._write(self._result())
+        ident.write_text(self.ID, encoding="utf-8")
+        self.assertTrue(_wait_until(job.abort.is_set))
+
     def test_request_starts_the_watching(self):
         request = {"cmd": "speak", "text": "Claude asks.", "source": "a",
                    "voice": self.s.qwen.DEFAULT_VOICE, "result_file": str(self.file),
@@ -2069,7 +2216,7 @@ class Result(unittest.TestCase):
         self.assertTrue(_wait_until(with_id.abort.is_set))
         self.assertFalse(without.over(self.service.round))
         for field, value in (("result_id", 1), ("result_file", True), ("success_only", "no"),
-                             ("result_from", "1"), ("result_from", -1)):
+                             ("result_from", "1"), ("result_from", -1), ("id_file", 1)):
             self.assertFalse(self.service._handle({**request, field: value})["ok"], field)
 
     def test_call_sends_the_fields_only_together(self):
@@ -2090,9 +2237,15 @@ class Result(unittest.TestCase):
         self.assertEqual(request(*pair, "--result-from", "1700000000000")["result_from"],
                          1700000000000)
         self.assertNotIn("result_id", request())
+        out = ("--id-from", str(self.dir / "ident"))
+        later = request(*out, *pair[2:])
+        self.assertEqual((later["id_file"], later["result_file"]),
+                         (out[1], str(self.file)))
+        self.assertNotIn("result_id", later)
         # Incomplete or without effect: an error instead of an announcement that silently sounds on
         for wrong in (pair[:2], pair[2:], ("--success-only",), ("--result-from", "5"),
-                      (*pair, "--deliver"), (*pair, "--file")):
+                      (*pair, "--deliver"), (*pair, "--file"), out, (*pair, *out),
+                      (*out, *pair[2:], "--deliver")):
             with self.subTest(args=wrong), \
                     unittest.mock.patch.object(self.s, "service_start") as start, \
                     unittest.mock.patch.object(sys, "argv", ["speech_service.py", *wrong, "Q."]), \
@@ -2158,6 +2311,7 @@ class MicrophonePause(unittest.TestCase):
         self.s = speech_service
         self.memos = Process(27998, "com.apple.VoiceMemos", "VoiceMemos")
         self.dir = Path(tempfile.mkdtemp(prefix="microphone"))
+        let_finish_off(self.dir)
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         values = {"LAST_PCM": self.dir / "last.pcm", "MICROPHONE_ROUND": 0.02,
                   "MICROPHONE_PROCESSES": 0.05, "MICROPHONE_DEBOUNCE": 0.05,
@@ -2639,6 +2793,15 @@ class PriorityWithRealPlayer(unittest.TestCase):
     sentence by a slice (a new object) and removes one played entirely. If an update of
     mlx-audio breaks these assumptions, the test fails."""
 
+    def setUp(self):
+        import speech_service
+        dir = Path(tempfile.mkdtemp(prefix="realplayer"))
+        self.addCleanup(shutil.rmtree, dir, ignore_errors=True)
+        let_finish_off(dir)
+        patch = unittest.mock.patch.object(speech_service, "LAST_PCM", dir / "last.pcm")
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def _case(self, played: int) -> tuple:
         import numpy as np
         import speech_service
@@ -2910,6 +3073,7 @@ class ProjectMuted(ForeignHistory):
     def test_service_starts_without_mark(self):
         with unittest.mock.patch.dict(os.environ, {self.s.PROJECT_VARIABLE: "notes"}), \
                 unittest.mock.patch.object(self.s.subprocess, "Popen") as popen:
+            popen.return_value.wait.return_value = 0
             self.s._service_process(None)
         self.assertNotIn(self.s.PROJECT_VARIABLE, popen.call_args.kwargs["env"])
 
@@ -2950,6 +3114,7 @@ class Solo(ForeignHistory):
         super().setUp()
         self.file = self.tmp / ".cache" / "voicemill" / self.s.SOLO_PROJECTS
         self.file.parent.mkdir(parents=True, exist_ok=True)
+        let_finish_off(self.file.parent)
         self.file.write_text(f"{int(time.time()) + 600}\tDta agent\n", encoding="utf-8")
         patch = unittest.mock.patch.object(self.s, "LAST_PCM", self.file.with_name("last.pcm"))
         patch.start()
@@ -3067,6 +3232,7 @@ class Solo(ForeignHistory):
     def test_service_starts_without_origin(self):
         with unittest.mock.patch.dict(os.environ, {self.s.ORIGIN_VARIABLE: "b"}), \
                 unittest.mock.patch.object(self.s.subprocess, "Popen") as popen:
+            popen.return_value.wait.return_value = 0
             self.s._service_process(None)
         self.assertNotIn(self.s.ORIGIN_VARIABLE, popen.call_args.kwargs["env"])
 
@@ -4069,6 +4235,7 @@ class ChainInTheService(unittest.TestCase):
     def test_service_does_not_inherit_the_id(self):
         with unittest.mock.patch.dict(os.environ, {self.s.CHAIN_VARIABLE: "0a1b2c3d 1"}), \
                 unittest.mock.patch.object(self.s.subprocess, "Popen") as popen:
+            popen.return_value.wait.return_value = 0
             self.s._service_process(None)
         self.assertNotIn(self.s.CHAIN_VARIABLE, popen.call_args.kwargs["env"])
 
@@ -4366,6 +4533,8 @@ class StreamWithRealPlayer(unittest.TestCase):
     view (base), one played entirely is missing. Priority takes back only chunks whose parts
     all lie unchanged in the buffer; the pause while the microphone is busy recognizes a chunk
     by each of its parts, also by the view."""
+
+    setUp = PriorityWithRealPlayer.setUp
 
     def _case(self, played: int):
         import numpy as np

@@ -220,7 +220,7 @@ def evaluate(hooks: list[dict], received: list[dict], ends: list[dict],
         # For the first sound the first part counts, not the continuation
         if not line.get("continuation"):
             jobs[key]["end"] = line
-    gaps = []
+    gaps: dict = {}  # streamed and whole apart: there the start follows other rules
     for job in jobs.values():
         if "end" not in job:
             count("service_without_end")
@@ -232,7 +232,8 @@ def evaluate(hooks: list[dict], received: list[dict], ends: list[dict],
             path = "streamed" if end.get("first_streamed") else "whole"
             count("underrun", f"{path}/{'yes' if starts > 1 else 'no'}")
             if _number(end, "gaps_ms"):
-                gaps.append(end["gaps_ms"])
+                for group in ("per job with a gap", path):
+                    gaps.setdefault(group, []).append(end["gaps_ms"])
 
     # Who held the speaker when a job came in: for the queue per cause
     busy = []
@@ -307,8 +308,8 @@ def evaluate(hooks: list[dict], received: list[dict], ends: list[dict],
                 links["transcript"])
         if links.get("total") is not None:
             totals.append(links)
-    if gaps:
-        series[("gaps", "per job with a gap")] = gaps
+    for group, values in gaps.items():
+        series[("gaps", group)] = values
     without_hook = len(set(received_by_chain) - set(by_part["hook"]))
     if without_hook:
         counters["service_without_hook"] = without_hook

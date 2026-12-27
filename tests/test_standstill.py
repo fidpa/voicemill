@@ -802,8 +802,13 @@ class Quit(WithService):
             with self.subTest(kind=kind), self.assertLogs("speech_service", "WARNING"), \
                     unittest.mock.patch.object(self.st, "TERM_WAIT", 0.5):
                 process = self._hung_process(kind)
+                self.s.DEFAULT_LOG.unlink(missing_ok=True)
                 self.assertEqual(self.s.quit_service(self.path), 0)
                 self.assertEqual(process.wait(5), -expected)
+                # The service itself writes nothing any more after SIGKILL
+                line = self.s.DEFAULT_LOG.read_text(encoding="utf-8")
+                self.assertIn(f"Service {self.path} does not end on quit", line)
+                self.assertIn(f"({os.getpid()})", line)
 
     def test_foreign_process_stays_alive(self):
         import file_lock
@@ -820,6 +825,194 @@ class Quit(WithService):
 
     def test_without_service_nothing_to_do(self):
         self.assertEqual(self.s.quit_service(self.path), 0)
+
+
+# Stands for speech_service.py --serve: as soon as the file "go" is there, it writes down whom it
+# belongs to
+DETAILS = """
+import json, os, sys, time
+from pathlib import Path
+dir = Path(sys.argv[0]).parent
+end = time.monotonic() + 20
+while not (dir / "go").exists() and time.monotonic() < end:
+    time.sleep(0.02)
+(dir / "new").write_text(json.dumps({
+    "arguments": sys.argv[1:], "parent": os.getppid(),
+    "own_session": os.getsid(0) == os.getpid(),
+    "environment": sorted(os.environ), "successor": os.environ.get("SPEECH_SERVICE_SUCCESSOR")}))
+(dir / "new").rename(dir / "details")
+"""
+
+
+@unittest.skipUnless(DEPENDENT and sys.platform != "win32", "numpy and soundfile missing")
+class Detached(unittest.TestCase):
+    """The service does not belong to the session that started it: on Stimmwerk, T3 Code ended it 18
+    times with SIGKILL on 2026-12-24 when the session ended."""
+
+    def setUp(self):
+        import speech_service
+        self.s = speech_service
+        self.dir = Path(tempfile.mkdtemp(prefix="detached"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / "service.py").write_text(DETAILS, encoding="utf-8")
+        patch = unittest.mock.patch.object(self.s, "SCRIPT", self.dir / "service.py")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _start(self, *arguments) -> dict:
+        with open(self.dir / "log", "a", encoding="utf-8") as log_file:
+            self.s._service_process(log_file, *arguments)
+        (self.dir / "go").touch()
+        self.assertTrue(_wait_until((self.dir / "details").exists, 20),
+                        (self.dir / "log").read_text(encoding="utf-8"))
+        return json.loads((self.dir / "details").read_text(encoding="utf-8"))
+
+    def test_does_not_belong_to_the_caller(self):
+        with unittest.mock.patch.dict(os.environ, {"T3CODE_CLAUDE_CLI": "session-1"}):
+            details = self._start()
+        # Both count: T3 Code finds descendants through the parents and through the variable
+        self.assertNotEqual(details["parent"], os.getpid())
+        self.assertNotIn("T3CODE_CLAUDE_CLI", details["environment"])
+        self.assertTrue(details["own_session"])
+        self.assertEqual(details["arguments"], ["--serve"])
+
+    def test_successor_gets_idle_time_and_mark(self):
+        details = self._start(90.0)
+        self.assertEqual(details["arguments"], ["--serve", "--idle", "90.0"])
+        self.assertEqual(details["successor"], "1")
+
+    def test_failed_start_is_reported(self):
+        for code, text in (("raise SystemExit(3)", "exit 3"),
+                           ("import time; time.sleep(30)", "not done after 0.3 s")):
+            with self.subTest(text), unittest.mock.patch.object(self.s, "DETACHER_PY", code), \
+                    unittest.mock.patch.object(self.s, "DETACHER_WAIT",
+                                               0.3 if "sleep" in code else 10.0), \
+                    self.assertRaisesRegex(OSError, text):
+                self.s._service_process(subprocess.DEVNULL)
+
+
+# A service without a model in the main thread, because only there it catches SIGTERM
+SERVICE_WITHOUT_MODEL = """
+import logging, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import speech_service
+logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+service = speech_service.Service(Path(sys.argv[2]), 60)
+service._speaker = lambda: None
+sys.exit(service.run())
+"""
+
+
+@unittest.skipUnless(DEPENDENT and sys.platform != "win32", "numpy and soundfile missing")
+class ServiceEnd(WithService):
+    """Every end stands once in the log with its reason. In the night to 2026-12-24 the service
+    started anew 16 times on Stimmwerk, and no line said why the one before had ended."""
+
+    def _run(self, trigger=lambda: None) -> list[str]:
+        """Let the service run, call trigger as soon as it listens, and return the reasons behind
+        "Service … ends: "."""
+        with unittest.mock.patch.object(self.service, "_speaker", lambda: None), \
+                self.assertLogs("speech_service", "INFO") as log_lines:
+            thread = threading.Thread(target=self.service.run, daemon=True)
+            thread.start()
+            self.assertTrue(_wait_until(lambda: self.s._reachable(self.path)))
+            trigger()
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+        mark = f"Service {self.path} ends: "
+        return [z.split(mark, 1)[1] for z in log_lines.output if mark in z]
+
+    def test_quit_names_the_caller_and_its_ancestors(self):
+        # A process of its own like speak.sh --quit; hidden stands only in its arguments
+        script = ("import socket, sys\n"
+                  "s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])\n"
+                  "s.sendall(b'{\"cmd\": \"quit\"}\\n'); print(s.recv(100).decode())")
+        child = []
+
+        def call():
+            child.append(subprocess.Popen([sys.executable, "-c", script, str(self.path), "hidden"],
+                                          stdout=subprocess.PIPE, text=True))
+            self.assertIn('"ok": true', child[0].communicate(timeout=10)[0])
+
+        reasons = self._run(call)
+        self.assertEqual(len(reasons), 1, reasons)
+        self.assertRegex(reasons[0], rf"^quit, from [^<]+ \({child[0].pid}\) < "
+                                     rf"[^<]+ \({os.getpid()}\)")
+        self.assertNotIn("hidden", reasons[0])
+
+    def test_quit_after_load_error(self):
+        self.service.state = "error"
+        reasons = self._run(
+            lambda: self.service._handle({"cmd": "quit", "error_only": True}))
+        self.assertEqual(reasons, ["quit after load error, from unknown"])
+
+    def test_idle(self):
+        self.service.idle = 0.1
+        self.assertEqual(self._run(), ["idle, 0.1 s without a job"])
+
+    def test_replaced_core(self):
+        self.service.version = "v1.0.0"
+        self.service.active = time.monotonic() - self.s.CORE_REST - 1
+        with unittest.mock.patch.object(self.s, "core_version", return_value="v1.1.0"):
+            reasons = self._run()
+        self.assertEqual(len(reasons), 1, reasons)
+        self.assertTrue(reasons[0].startswith("core replaced from v1.0.0 to v1.1.0"), reasons)
+
+    def test_sigterm(self):
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", SERVICE_WITHOUT_MODEL, str(REPO / "tools"),
+             str(self.path)], stderr=subprocess.PIPE, text=True)
+        self.addCleanup(process.kill)
+        self.assertTrue(_wait_until(lambda: self.s._reachable(self.path), 20))
+        process.terminate()
+        log_lines = process.communicate(timeout=10)[1]
+        self.assertEqual(process.returncode, 0, log_lines)
+        self.assertEqual(log_lines.count(f"Service {self.path} ends: SIGTERM\n"), 1, log_lines)
+
+    def test_error_while_setting_up(self):
+        with unittest.mock.patch.object(self.service, "_server_open",
+                                        side_effect=OSError("Path too long")), \
+                self.assertLogs("speech_service", "INFO") as log_lines, \
+                self.assertRaises(OSError):
+            self.service.run()
+        self.assertIn(f"Service {self.path} ends: error, OSError: Path too long",
+                      log_lines.output[-1])
+
+    def test_standstill(self):
+        self.service._standstill = lambda *_: {"call": "abort", "since_s": 10}
+        with unittest.mock.patch.object(self.s, "_service_process"), \
+                self.assertLogs("speech_service", "INFO") as log_lines:
+            self.service._recover(self.service._standstill())
+        self.assertEqual(self.exits, [self.st.EXIT_RC])
+        self.assertIn(f"Service {self.path} ends: standstill (abort)", log_lines.output[-1])
+
+    def test_the_first_reason_counts(self):
+        self.service._service_end("SIGTERM")
+        self.service._service_end("idle")
+        self.assertEqual(self.service.end_reason, "SIGTERM")
+
+    def test_sender_ends_after_its_deadline(self):
+        # If ps does not answer, --quit must not wait for it; Linux reads /proc without ps
+        def hangs(_, deadline):
+            time.sleep(deadline)
+
+        with unittest.mock.patch.object(self.st, "SENDER_DEADLINE", 0.2), \
+                unittest.mock.patch.object(self.st, "_process", hangs):
+            begin = time.monotonic()
+            self.assertEqual(self.st.sender(os.getpid()), "unknown")
+        self.assertLess(time.monotonic() - begin, 1.0)
+
+
+@unittest.skipUnless(DEPENDENT, "numpy and soundfile missing")
+class Deadlines(unittest.TestCase):
+    """Without WithService, which shortens QUIT_STOP."""
+
+    def test_the_service_answers_before_the_deadline_of_the_caller(self):
+        import speech_service
+        import standstill
+        self.assertLess(speech_service.QUIT_STOP + standstill.SENDER_DEADLINE,
+                        speech_service.QUIT_REPLY)
 
 
 class Trace(unittest.TestCase):

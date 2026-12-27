@@ -50,6 +50,7 @@ enum Identity {
     static let symbolMute = "speaker.slash"
     static let symbolMuteFor = "timer"
     static let symbolProjects = "folder.badge.minus"
+    static let symbolLetFinish = "ellipsis.bubble"
     static let symbolMicrophone = "mic.slash"
     static let symbolMarker = "quote.bubble"
     static let symbolDuck = "music.note"
@@ -87,6 +88,9 @@ enum Identity {
     static let soloFile = "solo-projects"
     /// Volume of this device in percent, in the same directory (VOLUME in claude_speak.py)
     static let volumeFile = "volume"
+    /// Switch "Let answers finish", in the same directory; if the file is there, it is off
+    /// (LET_FINISH_OFF in claude_speak.py and speech_service.py)
+    static let letFinishOffFile = "let-finish-off"
     /// Switch of the pause while the microphone is busy, in the same directory (MICROPHONE in
     /// claude_speak.py and speech_service.py)
     static let microphoneFile = "microphone"

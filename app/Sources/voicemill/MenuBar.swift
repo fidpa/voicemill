@@ -2,7 +2,8 @@
 //
 // Every entry calls a command of the core (plan, section 10). Which core, the hooks decide: if
 // they point to a clone, sample, mute, stop, replay, history, voice, tempo and the switches
-// (microphone, speech marker) go there, otherwise into the bundle. Set up and remove always concern the entries of the app.
+// (let answers finish, microphone, speech marker) go there, otherwise into the bundle. Set up and
+// remove always concern the entries of the app.
 import AppKit
 import ServiceManagement
 
@@ -35,6 +36,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private lazy var muteEntry = entry(Texts.mute, #selector(muteToggle), Identity.symbolMute)
     /// Fixed list, built once: menuWillOpen never changes it
     private let muteForMenu = NSMenu()
+    private lazy var letFinishEntry = entry(Texts.letFinish, #selector(letFinishToggle),
+                                            Identity.symbolLetFinish)
     private lazy var microphoneEntry = entry(Texts.microphone, #selector(microphoneToggle),
                                              Identity.symbolMicrophone)
     private lazy var markerEntry = entry(Texts.marker, #selector(markerToggle),
@@ -175,6 +178,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(submenu(tempoEntry, tempoMenu, Identity.symbolTempo))
         menu.addItem(entry(Texts.speakSample, #selector(sample), Identity.symbolSample, "p"))
         menu.addItem(.separator())
+        letFinishEntry.toolTip = Texts.letFinishHelp
+        menu.addItem(letFinishEntry)
         menu.addItem(microphoneEntry)
         menu.addItem(duckEntry)
         let row = duckLevelEntry()
@@ -335,6 +340,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
         muteEntry.state = state.mute ? .on : .off
         muteEntry.title = state.muteUntil.map(Texts.muteUntil) ?? Texts.mute
+        letFinishEntry.state = ServiceState.letFinishOn() ? .on : .off
         microphoneEntry.state = ServiceState.microphoneOn() ? .on : .off
         markerEntry.state = ServiceState.markerOn() ? .on : .off
         stockEntry.state = ServiceState.stockOn() ? .on : .off
@@ -889,6 +895,15 @@ final class MenuBar: NSObject, NSMenuDelegate {
             } else if run.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 self.report(Texts.errorTitle, Texts.muteCoreTooOld)
             }
+        }
+    }
+
+    /// Let answers finish on or off; menuWillOpen reads the check mark from the file
+    @objc private func letFinishToggle() {
+        hook(["let-finish", ServiceState.letFinishOn() ? "off" : "on", "--json"]) { run in
+            if run.json["let_finish"] is Bool { return }
+            self.report(Texts.errorTitle,
+                        run.rc != 0 ? run.message : Texts.letFinishCoreTooOld)
         }
     }
 

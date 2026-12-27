@@ -107,6 +107,19 @@ class RunOn(unittest.TestCase):
         with unittest.mock.patch.object(self.qwen, "RUN_ON", "Other."):
             self.assertNotEqual(self.qwen.sound_key(wav, "Text", False), with_run_on)
 
+    def test_key_knows_the_temperature_only_when_narrating(self):
+        wav = REPO / "voices" / "narrator.wav"
+
+        def key(temperature, windows=False, **extra):
+            with unittest.mock.patch.multiple(self.qwen, TEMPERATURE=temperature, WINDOWS=windows), \
+                    unittest.mock.patch.object(self.qwen, "model_id", return_value="m"):
+                return self.qwen.sound_key(wav, "Text", False, **extra)
+
+        self.assertNotEqual(key(0.5), key(0.7))
+        # Speech service and Windows compute without it, their keys stay
+        self.assertEqual(key(0.5, run_on=False), key(0.7, run_on=False))
+        self.assertEqual(key(0.5, windows=True), key(0.7, windows=True))
+
     def test_fade_out_fades_only_the_end(self):
         sound = _sound(SENTENCE)
         out = self.qwen.fade_out(sound)

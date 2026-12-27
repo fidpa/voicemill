@@ -102,16 +102,23 @@ class Evaluation(unittest.TestCase):
         second = {**RECEIVED, "nr": 5, "chain": "eeee0005", "received_ms": 1_004_000}
         whole = {**END, "nr": 5, "chain": "eeee0005", "received_ms": 1_004_000,
                  "first_streamed": False, "starts": 1}
+        # Without the field first_streamed: the service computed too slowly last to stream
+        third = {**RECEIVED, "nr": 6, "chain": "eeee0007", "received_ms": 1_008_000}
+        slow = {**END, "nr": 6, "chain": "eeee0007", "received_ms": 1_008_000, "starts": 2,
+                "gaps_ms": 3000}
         self._write([HOOK, PLAY, {**HOOK, "chain": "eeee0005"}],
                     [("Received", RECEIVED), ("Job", streamed),
-                     ("Received", second), ("Job", whole)])
+                     ("Received", second), ("Job", whole),
+                     ("Received", third), ("Job", slow)])
         result = self._evaluate()
         links, counters = result["links"], result["counters"]
         self.assertEqual((links["first_chunk|streamed"]["n"],
                           links["first_chunk|whole"]["n"]), (1, 1))
         self.assertEqual((counters["underrun:streamed/yes"], counters["underrun:whole/no"]),
                          (1, 1))
-        self.assertEqual(links["gaps|per job with a gap"]["median"], 420)
+        self.assertEqual([links[f"gaps|{g}"]["values"]
+                          for g in ("per job with a gap", "streamed", "whole")],
+                         [[420, 3000], [420], [3000]])
 
     def test_device_choice_by_kind(self):
         immediate = {**PLAY, "chain": "eeee0006", "choice": "immediate", "devices_ms": 90}

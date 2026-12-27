@@ -76,6 +76,17 @@ class Narrate(unittest.TestCase):
         self.assertEqual(self._mp3s(), {"book.mp3": "new"})
         self.assertFalse((self.texts / "book.chunks").exists())
 
+    def test_checks_reach_qwen(self):
+        python = self.script.parent / ".venv" / "bin" / "python"
+        python.write_text(PYTHON.replace('echo "$1"', 'echo "$*"'), encoding="utf-8")
+        text = self._text("book.txt")
+        self.assertEqual(self._run(text).returncode, 0)
+        self.assertNotIn("check", self.calls.read_text(encoding="utf-8"))
+        run = self._run("--check-voice", "0.95", "--check-command", "/a/program", text)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("--check-voice 0.95 --check-command /a/program",
+                      self.calls.read_text(encoding="utf-8"))
+
     def test_old_mp3_stays_when_ffmpeg_aborts(self):
         text = self._text("book.txt")
         self._text("book.mp3", "old")
