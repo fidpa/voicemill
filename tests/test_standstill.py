@@ -235,6 +235,8 @@ class WithoutSound(WithService):
         self.service.platform = "darwin"
         self._probe("")  # answers at once; never the real one, which asks Core Audio
         self.service.microphone_query = types.SimpleNamespace(device_running=lambda: False)
+        self.service.headphones_query = types.SimpleNamespace(output=lambda *_: None,
+                                                              confirmed_devices=lambda _: ())
         self.free = threading.Event()
         self.addCleanup(self.free.set)
         self.imports, self.import_errors, self.spoken = [], [], []

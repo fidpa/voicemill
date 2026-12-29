@@ -442,6 +442,13 @@ def voice_vector(model, audio: np.ndarray) -> np.ndarray:
     return v / np.linalg.norm(v)
 
 
+def voices_mean(model) -> np.ndarray:
+    """Mean of the vectors of all voices shipped along: what they have in common. Without this
+    share different speakers lie further apart than in the dot product of voice_vector."""
+    return np.mean([voice_vector(model, np.array(load_reference(model, wav.stem)[0]))
+                    for wav in sorted(VOICES_DIR.glob("*.wav"))], axis=0)
+
+
 def ask_command(command: str, audio: np.ndarray, chunk: str) -> bool | None:
     """Ask the check program of your own: command CHUNK.wav TEXT.txt. True for exit 0 (all
     right), False for 1 (rejected), None if it could not check."""

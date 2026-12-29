@@ -52,6 +52,8 @@ From top to bottom, the first line that fits applies. Name further findings in t
 | `Mute` names this device | Muted globally | Do not lift it, name `/speak unmute` |
 | `Mute` names the project or a solo without this project | This project is silent | Do not lift it, name `/speak unmute project` or `/speak solo off` |
 | `Microphone` with `paused` | A program is recording, the service waits | Name the program; the answer comes afterwards |
+| `Compute` with `paused by hand`, `"pause"` is not `null` | Someone switched on the pause | Do not lift it, name "Resume" in the menu of the app or `key-pause`; it ends after 30 minutes at the latest |
+| `Headphones` with `everything here stays silent`, last line `Job` with `"reason": "silent"` | "Speak only with headphones" is on, and the output is not a pair of headphones | Do not lift it. Name the device, along with `headphones off`; if it is a pair of headphones after all, `headphones device-on` |
 | `Volume` with 0 % | The slider of voicemill is at zero | Name `volume 100` |
 | `Hooks` with `ERROR` | The answer does not reach the service | Name the missing entries, suggest `register` |
 | `Device` names an idle time for this device with which it would not speak, or another device is more active | The answer went to another device | Name the device |

@@ -70,6 +70,7 @@ when you need it and end it afterwards.
 | Traces of a hanging speech service: stacks of all threads with paths and loaded libraries, without the spoken texts | `hang-<time>-<PID>.txt` next to the logs | system default | the last three |
 | Handover to the successor of a hanging speech service: the texts of the waiting jobs verbatim | `speech_service.handover` next to the socket | file 600 | until the next start of the service, usually a few seconds; older than two minutes it expires there unspoken |
 | State of conversation mode: mode per session, muted and solo projects with their names, the log `playback.log` without the spoken texts | `~/.cache/voicemill/`, on Linux partly `$XDG_RUNTIME_DIR/voicemill/` | system default | `playback.log` at most four files of 2 MB |
+| Headphones you confirmed with `headphones device-on`: their identifier, with Bluetooth including the address of the device; it does not go into the log | `~/.cache/voicemill/headphones-devices` | file 600 | until `headphones device-off` |
 | your own voices: recording and spoken text | `~/.config/voicemill/voices/` | as you created them | until you delete them |
 
 "System default" usually means that other accounts may read the file if they can get into your home

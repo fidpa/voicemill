@@ -21,6 +21,15 @@ enum Texts {
         programs.isEmpty ? "Paused, microphone in use"
             : "Paused, microphone in use by \(programs.joined(separator: ", "))"
     }
+    /// Status line in the pause by hand: "Paused, 4 waiting, 1 question"
+    static func servicePausedByHand(waiting: Int, questions: Int) -> String {
+        var parts = ["Paused"]
+        if waiting > 0 { parts.append("\(waiting) waiting") }
+        if questions > 0 {
+            parts.append(questions == 1 ? "1 question" : "\(questions) questions")
+        }
+        return parts.joined(separator: ", ")
+    }
     static let serviceError = "Service reports an error"
     /// Status line while the service reports the audio output as failing (field output in the
     /// status): "Audio output failing since 09:38, replies here stay silent"
@@ -59,6 +68,7 @@ enum Texts {
         + "Audio in the menu of voicemill."
     static let symbolFailing = "voicemill, audio output failing"
     static let symbolSolo = "voicemill, solo"
+    static let symbolNoHeadphones = "voicemill, silent without headphones"
     static let fromTheApp = "from the app"
     static let fromTheClone = "from the clone"
     static let mute = "Mute"
@@ -128,8 +138,29 @@ enum Texts {
     static func projectsMore(_ n: Int) -> String { "and \(n) more" }
     static let projectsCoreTooOld = "The registered installation does not know muted projects "
         + "yet. Update it or switch the conversation mode to the app."
+    static let pause = "Pause"
+    static let resume = "Resume"
+    static let pauseHelp = "Holds what speaks and waits on this Mac. \"Resume\" starts the "
+        + "interrupted sentence from the beginning. After 30 minutes the pause ends, and waiting "
+        + "answers then count as missed."
+    static let pauseCoreTooOld = "The registered installation does not know the pause yet. "
+        + "Update it or switch the conversation mode to the app."
     static let stop = "Stop"
     static let replay = "Replay"
+    /// With the count, nil as long as it has not been read
+    static func missed(_ count: Int?) -> String {
+        guard let count else { return "Play missed answers" }
+        return count == 0 ? "Nothing missed" : "Play missed answers (\(count))"
+    }
+    static let missedRunning = "Playing missed answers"
+    static func missedHelp(skipped: Int) -> String {
+        "Plays the last answer of every session from the past twelve hours if it stayed silent "
+            + "because nobody was there, the device was muted or no headphones were connected. "
+            + "Stop ends it."
+            + (skipped == 0 ? "" : " Left out from silent projects: \(skipped).")
+    }
+    static let missedCoreTooOld = "The registered installation cannot play missed answers yet. "
+        + "Update it or switch the conversation mode to the app."
     static let history = "History"
     static let historyLoading = "Loading …"
     static let historyEmpty = "Nothing spoken yet"
@@ -221,6 +252,17 @@ enum Texts {
     static let microphone = "Pause for microphone"
     static let microphoneCoreTooOld = "The registered installation does not know the pause while "
         + "the microphone is busy yet. Update it or switch the conversation mode to the app."
+    static let headphones = "Speak only with headphones"
+    static let headphonesHelp = "Without headphones everything on this Mac stays silent, "
+        + "questions too. \"Play missed answers\" plays what you missed. Applies from the next "
+        + "answer on."
+    static let headphonesMissing = "No headphones, answers here stay silent"
+    /// Confirms the current output device: "EDIFIER is a pair of headphones"
+    static func headphonesDevice(_ name: String) -> String { "\(name) is a pair of headphones" }
+    static let headphonesDeviceHelp = "The device does not report itself as headphones. With the "
+        + "check mark voicemill speaks on it anyway."
+    static let headphonesCoreTooOld = "The registered installation does not know \"Speak only "
+        + "with headphones\" yet. Update it or switch the conversation mode to the app."
     static let marker = "Show the speech marker in apps"
     static let markerHelp = "Shows in apps such as T3 Code what voicemill reads aloud, as a line "
         + "with a speaker under the answer. In the terminal the marker stays as it is."

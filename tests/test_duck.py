@@ -149,6 +149,13 @@ class SoundSourceFake:
 
 
 class Watch(unittest.TestCase):
+    def test_silent_in_every_pause_of_the_service(self):
+        self.holder = (True, f"{duck.LOCK_HOLDER} 1999999 500 {duck.PLAYING}")
+        self.assertTrue(self.watch.sounding()[0])
+        for field in ("pause", "microphone_busy"):
+            self.state = {"pid": 500, field: {}}
+            self.assertFalse(self.watch.sounding()[0], field)
+
     def setUp(self):
         path_on(self)
         self.tmp = Path(tempfile.mkdtemp(prefix="duck"))

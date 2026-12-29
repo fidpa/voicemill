@@ -10,6 +10,7 @@ Usage:
     .venv/bin/python -m unittest discover -s tests -v
 """
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -1129,6 +1130,233 @@ class Output(unittest.TestCase):
                 self.assertLogs("speech_service", "ERROR"):
             self.assertTrue(self._job().result["aborted"])
         self.assertEqual(self.device["restarts"], 0)
+
+
+class Devices:
+    """Stand-in for headphones.py in the service: now is the output device, None: none. With
+    free cleared the query no longer answers, as with a hanging coreaudiod."""
+
+    def __init__(self):
+        from headphones import Device
+        self.speaker = Device(184, "usb", "Speaker", 4, False)
+        self.airpods = Device(226, "airpods", "AirPods", 5, True)
+        self.now = self.speaker
+        self.free = threading.Event()
+        self.free.set()
+
+    def output(self, wish="", confirmed=()):
+        self.free.wait(20)
+        return self.now
+
+    def confirmed_devices(self, folder):
+        return frozenset()
+
+
+@unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
+class OutputFollow(Output):
+    """The service follows the default device, and with HEADPHONES_ONLY it speaks only on
+    headphones. Like Output, plus the real watch with Devices instead of Core Audio."""
+
+    def setUp(self):
+        super().setUp()
+        self.g = Devices()
+        self.addCleanup(self.g.free.set)
+        for name, value in (("LAST_PCM", self.dir / "last.pcm"), ("OUTPUT_ROUND", 0.02),
+                            ("OUTPUT_REST", 0.04), ("OUTPUT_FRESH", 0.5),
+                            ("OUTPUT_WAIT", 1.0)):
+            patch = unittest.mock.patch.object(self.s, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.service.platform = "darwin"
+        self.service.headphones_query = self.g
+        self.service.microphone_query = unittest.mock.Mock(device_running=lambda: False)
+        self.service.core_audio.command = [sys.executable, "-c", ""]  # never the real probe
+        self.switch = self.dir / self.s.HEADPHONES_ONLY
+        self.noted = []
+        patch = unittest.mock.patch.object(self.s, "_silent_note",
+                                           lambda a, reason: self.noted.append((a.text, reason)))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _ready(self):
+        self._speaker_start()
+        self.assertTrue(_wait_until(lambda: self.service._output_state is not None))
+
+    def _change(self, device):
+        self.g.now = device
+        self.assertTrue(_wait_until(lambda: self.service._output_state.device == device))
+
+    def test_after_the_reported_end_no_sound_comes_any_more(self):
+        # If the device disappears, macOS may go on calling the callback for the speaker
+        import numpy as np
+        calls = []
+
+        class Base(self.base):
+            def callback(self, outdata, frames, time_info, status):
+                calls.append(frames)
+                outdata.fill(0.5)
+
+            def _on_stream_finished(self):
+                self.playing = False
+        player = self.s.with_volume(Base)()
+        player.start_stream()
+        out = np.zeros((8, 1), np.float32)
+        player.callback(out, 8, None, None)
+        self.assertEqual((calls, float(out.max())), ([8], 0.5))
+        player._on_stream_finished()
+        player.callback(out, 8, None, None)
+        self.assertEqual((calls, float(out.max()), player.after_end), ([8], 0.0, 1))
+        # A new stream sounds again
+        player.start_stream()
+        player.callback(out, 8, None, None)
+        self.assertEqual(float(out.max()), 0.5)
+
+    def test_without_a_change_no_restart(self):
+        self._ready()
+        self._job()
+        self._job()
+        self.assertEqual((self.device["restarts"], self.device["opened"]), (0, 2))
+
+    def test_follows_the_new_device_without_a_job(self):
+        self._ready()
+        self._change(self.g.airpods)
+        self.assertTrue(_wait_until(lambda: self.device["restarts"] == 1))
+        self._job()
+        self.assertEqual(self.device["restarts"], 1)
+        # The same device comes back with a new ID: PortAudio knows only the old one
+        self._change(self.g.airpods._replace(id=300))
+        self.assertTrue(_wait_until(lambda: self.device["restarts"] == 2))
+
+    def test_short_flicker_and_open_stream_trigger_nothing(self):
+        self._ready()
+        self.service.end.set()  # only _output_follow, by hand
+        now = time.monotonic()
+        state = self.s.OutputState
+        self.service._output_state = state(self.g.airpods, now, now)
+        self.service._output_follow()
+        self.assertEqual(self.device["restarts"], 0)
+        self.service._output_state = state(self.g.airpods, now - 1, now)
+        self.service.player.stream = object()
+        self.service._output_follow()
+        self.service.player.stream = None
+        with unittest.mock.patch.object(self.service.core_audio, "open", lambda: True):
+            self.service._output_follow()
+        self.assertEqual(self.device["restarts"], 0)
+        self.service._output_follow()
+        self.assertEqual(self.device["restarts"], 1)
+
+    def test_without_the_switch_it_speaks_even_if_core_audio_is_silent(self):
+        self._ready()
+        self.g.free.clear()
+        time.sleep(0.6)
+        self.assertFalse(self._job().result["aborted"])
+        self.assertIsNone(self._headphones()["present"])
+
+    def _headphones(self) -> dict:
+        return self.service._handle({"cmd": "status"})["headphones"]
+
+    def _stays_silent(self, text="One sentence.", **fields):
+        job = self._job(text, **fields)
+        self.assertEqual(job.result, {"aborted": True, "silent": "headphones"})
+        self.assertEqual(self.noted[-1], (text, "headphones"))
+
+    def test_only_with_headphones(self):
+        self.switch.touch()
+        self._ready()
+        self._stays_silent()
+        self.assertEqual((self.device["opened"], self.service.output_failures), (0, 0))
+        self.assertEqual(self._headphones(), {"on": True, "present": False, "device": "Speaker"})
+        file = self.service.state_file()
+
+        def missing():
+            return json.loads(file.read_text(encoding="utf-8")).get("headphones_missing")
+        self.assertTrue(_wait_until(missing))
+        # They are only just coming: the job waits for the rest and then sounds on them
+        self.g.now = self.g.airpods
+        self.assertTrue(_wait_until(lambda: self.service._output_state.device.headphones))
+        self.assertFalse(self._job().result["aborted"])
+        self.assertEqual((self.device["restarts"], self.device["opened"]), (1, 1))
+        self.assertTrue(_wait_until(lambda: not missing()))
+        self.assertEqual(self._headphones(), {"on": True, "present": True, "device": "AirPods"})
+        # And gone again; a delivery sounds elsewhere and runs on
+        self._change(self.g.speaker)
+        self._stays_silent("Gone.")
+        self.assertFalse(self._job(delivered=True).result["aborted"])
+        self.switch.unlink()
+        self.assertFalse(self._job().result["aborted"])
+        self.assertEqual(len(self.noted), 2)
+
+    def test_without_a_fresh_answer_silent(self):
+        self.switch.touch()
+        self.g.now = self.g.airpods
+        self._ready()
+        self.g.free.clear()
+        self.assertTrue(_wait_until(lambda: self.service._output_fresh() is None))
+        self._stays_silent()
+        self.g.free.set()
+        self.g.now = None
+        self.assertTrue(_wait_until(lambda: self.service._output_state.device is None))
+        self._stays_silent()
+
+    def test_change_between_check_and_opening(self):
+        self.switch.touch()
+        self.g.now = self.g.airpods
+        self._ready()
+        self.service.headphones_query = self.g
+        real = self.service._player_measurement_reset
+
+        def then_gone():
+            real()
+            self.g.now = self.g.speaker
+            self.assertTrue(_wait_until(
+                lambda: not self.service._output_state.device.headphones))
+        with unittest.mock.patch.object(self.service, "_player_measurement_reset", then_gone):
+            self._stays_silent()
+        self.assertEqual((self.device["opened"], self.service.output_failures), (0, 0))
+
+    def test_if_they_disappear_before_the_next_sentence_it_closes_first(self):
+        # The old stream is still there: emptying the buffer first would hang in Core Audio
+        self._ready()
+        player = self.service.player
+        player.buffer_lock, player.audio_buffer = threading.Lock(), [[0.0] * 10]
+        at_stop = []
+        real = player.stop_stream
+
+        def speak(*_):
+            player.stream = object()
+            raise self.s.NoHeadphones("gone")
+
+        def stop(**kw):
+            at_stop.append(len(player.audio_buffer))
+            real(**kw)
+        with unittest.mock.patch.object(self.service, "_speak", speak), \
+                unittest.mock.patch.object(player, "stop_stream", stop):
+            self._stays_silent()
+            self.assertTrue(_wait_until(lambda: at_stop))
+        self.assertGreater(at_stop[0], 1)
+
+    def test_restart_while_opening_checks_once_more(self):
+        # The headphones disappeared: the opening fails, and the new PortAudio would take the
+        # speaker
+        self.switch.touch()
+        self.g.now = self.g.airpods
+        self._ready()
+        self.device.update(broken=True, heals=True)
+        with unittest.mock.patch.object(self.service, "_output_read", lambda: (184, "usb")):
+            self._stays_silent()
+        self.assertEqual((self.device["restarts"], self.device["opened"]), (1, 0))
+        self.assertIsNone(self.service.player.open_error)
+
+    def test_stopped_job_does_not_wait_for_core_audio(self):
+        self.switch.touch()
+        self._ready()
+        self.g.free.clear()
+        self.assertTrue(_wait_until(lambda: self.service._output_fresh() is None))
+        job = self.s.Job(text="x", voice="narrator", tempo=1.0, keep_breath=True,
+                         round=self.service.round, source="a")
+        job.abort.set()
+        self.assertFalse(self.service._headphones_silent(job))
+        self.assertEqual(self.noted, [])
 
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
@@ -2395,6 +2623,49 @@ class MicrophonePause(unittest.TestCase):
             except BlockingIOError:
                 return True
 
+    def _stream_breaks_off(self) -> tuple:
+        """The stream ends while audio still lies in the buffer, as when pulling the cable."""
+        player = BufferPlayer(starts_at_once=True)
+        job = self._job()
+        result = []
+
+        def run():
+            try:
+                result.append(self.service._output(None, job, None, "", None))
+            except self.s.NoHeadphones as e:
+                result.append(e)
+        self.service.player = player
+        self.at_stop = []
+        real = player.stop_stream
+
+        def stop(**kw):
+            self.at_stop.append(player.buffered_samples())
+            real(**kw)
+        player.stop_stream = stop
+        with unittest.mock.patch.object(self.s.qwen, "synthesize_chunk",
+                                        return_value=self.np.ones(2400, self.np.float32)):
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            self.assertTrue(_wait_until(lambda: len(player.audio_buffer) == 3))
+            player.playing = False
+            player.drain_event.set()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        return job, player, result[0]
+
+    def test_broken_off_stream_does_not_count_as_spoken(self):
+        job, player, _ = self._stream_breaks_off()
+        self.assertTrue(job.result["aborted"])
+        # The rest would otherwise sound with the next job
+        self.assertEqual(player.buffered_samples(), 0)
+        # It closes before emptying, otherwise callback and abort hang in Core Audio
+        self.assertGreater(self.at_stop[0], 24000)
+
+    def test_broken_off_stream_with_headphones_only_ends_silently(self):
+        (self.dir / self.s.HEADPHONES_ONLY).touch()
+        self.assertIsInstance(self._stream_breaks_off()[2], self.s.NoHeadphones)
+        self.assertGreater(self.at_stop[0], 24000)
+
     def _holder(self, content: str | None = None) -> subprocess.Popen:
         """A player of another computer holds the lock; content else with its PID."""
         code = ("import fcntl, os, sys, time\n"
@@ -2787,6 +3058,328 @@ class MicrophonePause(unittest.TestCase):
         self.assertAlmostEqual(float(block[-1, 0]), 0.25)
 
 
+class HandPause(unittest.TestCase):
+    """Pause by hand (command pause). Setup and helpers like MicrophonePause; the history lies in
+    the test directory."""
+
+    S1, S2, S3 = Priority.S1, Priority.S2, Priority.S3
+    _clean_up, _watch = MicrophonePause._clean_up, MicrophonePause._watch
+    _occupy, _free = MicrophonePause._occupy, MicrophonePause._free
+    _job, _order = MicrophonePause._job, MicrophonePause._order
+    _output, _holder = MicrophonePause._output, MicrophonePause._holder
+    _busy_for_others = MicrophonePause._busy_for_others
+
+    def setUp(self):
+        MicrophonePause.setUp(self)
+        environment = unittest.mock.patch.dict(os.environ, {"HOME": str(self.dir)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.history = self.dir / ".cache" / "voicemill" / "history"
+        self.history.mkdir(parents=True)
+
+    def _switch(self, action: str = "toggle") -> tuple:
+        reply = self.service._handle({"cmd": "pause", "action": action})
+        self.assertTrue(reply["ok"], reply)
+        return reply["pause"], reply["reason"]
+
+    def _waits(self, source: str = "a", text: str = "Hello.", entry_id: str = "", **extra):
+        """An accepted job in the queue, with entry_id including an entry in the history."""
+        if entry_id:
+            (self.history / f"{entry_id}.json").write_text(json.dumps(
+                {"time": time.time(), "text": text, "source": source, "silent": ""}),
+                encoding="utf-8")
+        a = self._job(source, text, request={"text": text, "history_id": entry_id},
+                      **extra)
+        self.service._accepted[id(a)] = a
+        self.service.jobs.put(a)
+        return a
+
+    def _silent(self, entry_id: str) -> str:
+        return json.loads((self.history / f"{entry_id}.json").read_text(encoding="utf-8"))["silent"]
+
+    def _state(self) -> dict:
+        return json.loads(self.service.state_file().read_text(encoding="utf-8"))
+
+    def test_without_anything_to_do_no_pause(self):
+        self.assertEqual(self._switch(), (False, "empty"))
+        self.assertEqual(self._switch("off"), (False, "already"))
+        self.assertFalse(self.service.pause)
+        self.assertFalse(self._busy_for_others())
+        self.assertFalse(self.service._handle({"cmd": "pause", "action": "x"})["ok"])
+        self.assertFalse(self.service._handle({"cmd": "pause"})["ok"])
+
+    def test_pauses_and_begins_the_sentence_from_the_beginning(self):
+        # Also without the microphone switch and without a watch
+        self.switch.unlink()
+        a, player = self._job(), BufferPlayer()
+        self.service._accepted[id(a)] = a
+        worker = self._output(a, player)
+        self.assertTrue(_wait_until(lambda: player.stream is not None))
+        player.play_some()
+        self.assertEqual(self._switch(), (True, ""))
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(player.audio_buffer), 0)
+        (rest,) = self._order()
+        self.assertEqual([e[:2] for e in rest.plan],
+                         [(self.S1, True), (self.S2, False), (self.S3, True)])
+        self.assertTrue(self.service._microphone_holds())
+        self.assertTrue(self._busy_for_others())
+        self.assertIn("pause", self._state())
+        self.assertNotIn("microphone_busy", self._state())
+        self.assertEqual(self._switch("on"), (True, "already"))
+        self.assertEqual(self._switch(), (False, ""))
+        self.assertFalse(self.service._microphone_holds())
+        self.assertFalse(self._busy_for_others())
+        self.assertEqual(player.fade, 1.0)
+        self.assertNotIn("pause", self._state())
+
+    def test_status_counts_waiting_ones_and_questions(self):
+        self.assertIsNone(self.service._handle({"cmd": "status"})["pause"])
+        self._waits("a")
+        self._waits("b")
+        self._waits("c", priority=True)
+        self._switch()
+        status = self.service._handle({"cmd": "status"})
+        self.assertEqual((status["pause"]["waiting"], status["pause"]["questions"]), (2, 1))
+        self.assertEqual(status["pause"]["until_ms"] - status["pause"]["since_ms"],
+                         self.s.HAND_MAX * 1000)
+        self.assertEqual((status["microphone"]["busy"], status["microphone"]["since_s"]),
+                         ([], None))
+        self.assertEqual(self._order()[0].source, "c")  # after Resume the question comes first
+
+    def test_a_job_already_fetched_waits_too(self):
+        self.switch.unlink()
+        self._waits()
+        a = self.service.jobs.get_nowait()
+        self._switch()
+        self.assertTrue(self.service._put_back(a))
+        self.assertEqual(self._order(), [a])
+
+    def test_another_computer_is_playing(self):
+        holder = self._holder()
+        self._waits()
+        self.assertEqual(self._switch(), (False, "foreign"))
+        self.assertFalse(self.service.pause)
+        self.assertIsNone(holder.poll())  # and gets no signal
+
+    def test_stop_drops_the_answer_the_pause_stays(self):
+        a = self._waits("a")
+        self.service.jobs.get_nowait()
+        b = self._waits("b")
+        self._switch()
+        self.assertTrue(self.service._pause(a, [(self.S2, False)], [], self.s.MICROPHONE))
+        reply = self.service._handle({"cmd": "stop", "source": "key",
+                                      "else_current": True})
+        self.assertEqual(reply["hit"], "current")
+        self.assertTrue(self.service._microphone_holds())
+        self.assertTrue(self.service.pause)
+        self.assertEqual(self._order(), [b])
+
+    def test_mute_drops_everything_ends_it_and_notes(self):
+        self._waits("a", entry_id="1-1")
+        self._switch()
+        (self.dir / self.s.MUTE).write_text("0\n", encoding="utf-8")
+        self.service._handle({"cmd": "stop"})
+        self.assertEqual((self._order(), self.service.pause), ([], False))
+        self.assertFalse(self._busy_for_others())
+        self.assertEqual(self._silent("1-1"), "muted")
+        # A stop for all without the mute switch was wanted: no note
+        (self.dir / self.s.MUTE).unlink()
+        self._waits("a", entry_id="2-1")
+        self.service._handle({"cmd": "stop"})
+        self.assertEqual(self._silent("2-1"), "")
+
+    def test_deadlines_of_the_microphone_do_not_apply(self):
+        self._waits("a")
+        old = time.monotonic() - self.s.MICROPHONE_MAX_PRIORITY - 1
+        b = self._waits("b", waiting_since=old)
+        self._switch()
+        self.assertTrue(self.service._microphone_holds())
+        self.assertIn(b, self._order())
+        # After the pause the deadline at the microphone counts anew, otherwise b would expire at
+        # the next call
+        self._switch()
+        self.service.pause = True
+        self.service._pause_clean_up()
+        self.assertIn(b, self._order())
+
+    def test_expiry_after_the_longest_duration(self):
+        self._waits("a", entry_id="1-1")
+        self._switch()
+        self._waits("b", "From minute 29.", entry_id="2-1")
+        self._waits("c", "First question.", entry_id="3-1", priority=True)
+        new = self._waits("c", "Second question.", priority=True)
+        subagent = self._waits("c", "Approval of the subagent.", priority=True, subagent=True)
+        other = self._waits("d", "Question.", priority=True)
+        self._waits("d", "Answer after it.", entry_id="4-1")
+        self.service.hand_since -= self.s.HAND_MAX - 5
+        self.assertTrue(self.service._microphone_holds())
+        self.assertEqual(len(self._order()), 7)
+        self.service.hand_since -= 5
+        at_release = []
+        release = self.service.device_lock.release
+        with unittest.mock.patch.object(
+                self.service.device_lock, "release",
+                lambda holder: at_release.append(len(self._order())) or release(holder)):
+            self.assertFalse(self.service._microphone_holds())
+        self.assertEqual(at_release, [3])  # emptied before anyone can play
+        self.assertEqual(self._order(), [new, subagent, other])
+        self.assertFalse(self.service.pause)
+        self.assertEqual([self._silent(k) for k in ("1-1", "2-1", "3-1", "4-1")], ["pause"] * 4)
+
+    def test_a_stopped_one_does_not_count_as_missed_at_the_expiry(self):
+        self._waits("a", entry_id="1-1")
+        self._switch()
+        self.service._stop("a")
+        self.service.hand_since -= self.s.HAND_MAX
+        self.service._microphone_holds()
+        self.assertEqual((self._order(), self._silent("1-1")), ([], ""))
+
+    def test_call_during_the_pause(self):
+        self._waits()
+        self._watch()
+        self._switch()
+        self._occupy()
+        self.assertTrue(_wait_until(lambda: "microphone_busy" in self._state()))
+        self.assertIn("pause", self._state())
+        # Resume during the call: it stays silent until the microphone is free
+        self._switch()
+        self.assertTrue(self.service.pause)
+        self.assertNotIn("pause", self._state())
+        self.assertTrue(self._busy_for_others())
+        self._free()
+        self.assertTrue(_wait_until(lambda: not self.service.pause))
+        # The other way round: the call ends, the pause by hand stays
+        self._occupy()
+        self.assertTrue(_wait_until(lambda: self.service.pause))
+        self._switch("on")
+        self._free()
+        self.assertTrue(_wait_until(lambda: "microphone_busy" not in self._state()))
+        self.assertTrue(self.service.pause)
+        self.assertTrue(self._busy_for_others())
+
+    def test_dead_watch_does_not_end_it(self):
+        self._waits()
+        self._switch()
+        self.service._pause_begin(["zoom.us"])
+        self.service.microphone_confirmed = time.monotonic() - self.s.MICROPHONE_STALE - 1
+        with self.assertLogs("speech_service", "WARNING"):
+            self.assertTrue(self.service._microphone_holds())
+        self.assertEqual(self.service.pause_reasons, {self.s.HAND})
+
+    def test_without_a_watch_no_warning(self):
+        # Say without microphone.py: the watch never ran, and the pause by hand does not need it
+        self._waits()
+        self._switch()
+        with self.assertNoLogs("speech_service", "WARNING"):
+            self.assertTrue(self.service._microphone_holds())
+
+    def test_short_hit_during_the_pause_is_forgotten(self):
+        # If it stayed, the next single hit would already pause after Resume
+        self._waits()
+        self._switch()
+        self._occupy()
+        self.query.once = True
+        self._watch()
+        self.assertTrue(_wait_until(lambda: self.query.process_asks >= 3))
+        self.assertTrue(_wait_until(lambda: not self.service._microphone_hit))
+        self.assertEqual(self.service.pause_reasons, {self.s.HAND})
+
+    def test_no_idle_end_and_no_change_of_the_core(self):
+        self._waits()
+        self._switch()
+        self.service.jobs.get_nowait()
+        self.service.active = time.monotonic() - 10_000
+        self.service.version = "old"
+        self.assertFalse(self.service._idle_over())
+        self.assertFalse(self.service._core_replaced())
+        self._switch()
+        self.assertTrue(self.service._idle_over())
+        self.assertTrue(self.service._core_replaced())
+
+    def test_delivery_expires_before_the_deadline_of_the_caller(self):
+        sys.path.insert(0, str(REPO / "integrations" / "claude-code"))
+        import claude_speak as hook
+        self.assertEqual((self.s.DELIVERY_BASE, self.s.DELIVERY_PER_CHAR, self.s.PAUSE_RC,
+                          self.s.SILENT_PAUSE, self.s.SILENT_MUTE, self.s.SILENT_HEADPHONES,
+                          self.s.HEADPHONES_ONLY),
+                         (hook.LIMIT_BASE, hook.LIMIT_PER_CHAR, hook.PAUSE_RC,
+                          hook.SILENT_PAUSE, hook.SILENT_MUTE, hook.SILENT_HEADPHONES,
+                          hook.HEADPHONES_ONLY))
+        self.assertLess(self.s._delivery_deadline("x" * 100), hook.LIMIT_BASE + 25)
+        self._waits()
+        self._switch()
+        a = self._waits("b", target=unittest.mock.Mock(),
+                        waiting_since=time.monotonic() - self.s._delivery_deadline("Hello.") + 5)
+        self.service._pause_clean_up()
+        self.assertIn(a, self._order())
+        a.waiting_since -= 5
+        self.service._pause_clean_up()
+        self.assertNotIn(a, self._order())
+        self.assertTrue(a.done.is_set())
+
+    def test_caller_reports_the_expired_delivery(self):
+        # Without audio after the deadline means pause, without audio before it someone stopped
+        argv = ["speech_service.py", "--deliver", "--source", "a", "Hello."]
+        for deadline, rc in ((0.0, self.s.PAUSE_RC), (60.0, 0)):
+            with self.subTest(deadline=deadline), unittest.mock.patch.object(sys, "argv", argv), \
+                    unittest.mock.patch.object(self.s, "service_start", return_value=True), \
+                    unittest.mock.patch.object(self.s, "_delivery_deadline",
+                                               return_value=deadline), \
+                    unittest.mock.patch.object(self.s, "receive", return_value=0):
+                self.assertEqual(self.s.main(), rc)
+
+    def test_successor_takes_over_the_pause(self):
+        self._waits()
+        self._switch()
+        self.service.hand_since -= 600
+        handover = {}
+        with unittest.mock.patch.object(self.s.standstill, "trace", return_value=None), \
+                unittest.mock.patch.object(self.service, "_standstill", return_value={}), \
+                unittest.mock.patch.object(self.s, "_service_process"), \
+                unittest.mock.patch.object(self.service, "exit_now"), \
+                unittest.mock.patch.object(self.s, "DEFAULT_LOG", self.dir / "log"), \
+                unittest.mock.patch.object(self.s.standstill, "hand_over",
+                                           lambda path, content: handover.update(content)):
+            self.service._recover({"since_s": 1, "call": "job"})
+        self.service.device_lock.release("pause")
+        self.assertAlmostEqual(handover["hand_rest_s"], 1200, delta=5)
+        new = self.s.Service(self.dir / "new.sock", 60)
+        with unittest.mock.patch.object(self.s.standstill, "take_over",
+                                        return_value={**handover, "jobs": []}):
+            new._take_from_predecessor()
+        self.addCleanup(new.device_lock.release, "pause")
+        self.assertEqual(new.pause_reasons, {self.s.HAND})
+        self.assertAlmostEqual(time.monotonic() - new.hand_since, 600, delta=5)
+
+    def test_an_id_that_is_none(self):
+        for value in ("../x", "1-1/..", "", None, 5, "1-1\n"):
+            with self.subTest(value=value):
+                a = self._job(request={"history_id": value})
+                self.assertEqual(a.history_id, "")
+
+    def test_command_says_what_happened(self):
+        cases = (({"ok": True, "pause": True, "reason": ""}, 0, "Paused"),
+                 ({"ok": True, "pause": False, "reason": ""}, 0, "Speaking on"),
+                 ({"ok": True, "pause": False, "reason": "empty"}, 1, "Nothing is sounding"),
+                 ({"ok": True, "pause": False, "reason": "foreign"}, 1, "Another computer"),
+                 ({"ok": False, "error": "Unknown command: pause"}, 1, "--quit"))
+        for reply, rc, part in cases:
+            out = io.StringIO()
+            with self.subTest(reply=reply), \
+                    unittest.mock.patch.object(self.s, "_reachable", return_value=True), \
+                    unittest.mock.patch.object(self.s, "send", return_value=reply), \
+                    contextlib.redirect_stdout(out), \
+                    unittest.mock.patch.object(self.s.log, "error") as error:
+                self.assertEqual(self.s.pause_command("toggle"), rc)
+                self.assertIn(part, out.getvalue() + str(error.call_args))
+        with unittest.mock.patch.object(self.s, "_reachable", return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                unittest.mock.patch.object(self.s.log, "error"):
+            self.assertEqual((self.s.pause_command("toggle"), self.s.pause_command("off")), (1, 0))
+
+
 @unittest.skipUnless(MLX_AUDIO, "mlx-audio missing (only in the .venv on the Mac)")
 class PriorityWithRealPlayer(unittest.TestCase):
     """_pause against the AudioPlayer of mlx-audio itself: the callback replaces a started
@@ -2924,13 +3517,14 @@ class ForeignHistory(unittest.TestCase):
         hook = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = hook
         spec.loader.exec_module(hook)
-        argv = ["speech_service.py", "--deliver", "--source", hook.HISTORY_SOURCE, "Hello."]
-        with unittest.mock.patch.object(sys, "argv", argv), \
-                unittest.mock.patch.object(self.s, "service_start", return_value=True), \
-                unittest.mock.patch.object(self.s, "receive", return_value=0) as receive:
-            self.assertEqual(self.s.main(), 0)
-        receive.assert_called_once()
-        self.assertEqual(self._entries(), [])
+        for source in (hook.HISTORY_SOURCE, hook.MISSED_SOURCE):
+            argv = ["speech_service.py", "--deliver", "--source", source, "Hello."]
+            with self.subTest(source=source), unittest.mock.patch.object(sys, "argv", argv), \
+                    unittest.mock.patch.object(self.s, "service_start", return_value=True), \
+                    unittest.mock.patch.object(self.s, "receive", return_value=0) as receive:
+                self.assertEqual(self.s.main(), 0)
+                receive.assert_called_once()
+                self.assertEqual(self._entries(), [])
 
     def test_missing_hook_script_costs_only_the_entry(self):
         with unittest.mock.patch.object(self.s, "HISTORY_SCRIPT", self.tmp / "missing.py"), \
@@ -3995,6 +4589,7 @@ class ChainInTheService(unittest.TestCase):
             def wait_for_drain(self):
                 if not self.playing and self.buffer:
                     self.start_stream()
+                self.buffer.clear()
 
             def stop_stream(self, *, abort=False):
                 self.playing = False
@@ -4512,6 +5107,125 @@ class Streaming(unittest.TestCase):
             self.service._stream_start()
         self.assertEqual(player.starts, 2)
         self.assertAlmostEqual(player.gaps, 0.25, delta=0.05)
+
+    def _with_comparison(self, vector=None):
+        """Comparison with the voice on: level 0.5 is the own one, everything else foreign."""
+        np = self.np
+        self.service.check_voice = True
+
+        def by_level(model, audio):
+            loud = float(np.abs(audio).max()) if audio.ndim else 0.5
+            return np.array([1.0, 0.0] if abs(loud - 0.5) < 0.01 else [0.9, 0.436])
+
+        for name, fake in (("voice_vector", vector or by_level),
+                           ("voices_mean", lambda model: np.zeros(2))):
+            patch = unittest.mock.patch.object(self.s.qwen, name, side_effect=fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _versions(self, *levels):
+        """Feed that yields the next version per call; closed counts the ends."""
+        self.computed, self.closed = 0, 0
+
+        def feed(sentence):
+            value = levels[self.computed]
+            self.computed += 1
+            try:
+                yield from self._blocks(self._sound(value=value))
+            finally:
+                self.closed += 1
+
+        return feed
+
+    def test_foreign_beginning_never_sounds(self):
+        self._with_comparison()
+        enqueued, line = self._speak(self._job(), self._versions(0.2, 0.5))
+        sound = self.np.concatenate(enqueued)
+        self.assertFalse((abs(sound - 0.2) < 0.01).any())
+        self.assertEqual(int((abs(sound - 0.5) < 0.01).sum()), 48000)  # whole and only once
+        self.assertEqual((self.computed, self.closed), (2, 2))
+        self.assertEqual((len(line["voice_foreign"]), len(line["voice"])), (1, 1))
+        self.assertEqual(line["reason"], "done")
+
+    def test_own_voice_without_a_second_version(self):
+        self._with_comparison()
+        _, line = self._speak(self._job(), self._versions(0.5))
+        self.assertEqual(self.computed, 1)
+        self.assertNotIn("voice_foreign", line)
+
+    def test_nothing_but_foreign_versions_the_last_sounds_and_the_voice_is_exempt(self):
+        self._with_comparison()
+        enqueued, line = self._speak(self._job(), self._versions(0.2, 0.3, 0.4))
+        self.assertAlmostEqual(float(self.np.concatenate(enqueued).max()), 0.4, places=5)
+        self.assertEqual((len(line["voice_foreign"]), line["reason"]), (3, "done"))
+        self._speak(self._job(), self._versions(0.2))
+        self.assertEqual(self.computed, 1)
+
+    def test_failed_comparison_lets_the_sentence_sound(self):
+        def broken(model, audio):
+            raise RuntimeError("encoder missing")
+
+        self._with_comparison(broken)
+        enqueued, line = self._speak(self._job(), self._versions(0.2))
+        self.assertGreater(len(enqueued), 2)
+        self.assertEqual(line["reason"], "done")
+        self.assertFalse(self.service.check_voice)
+
+    def test_abort_during_the_comparison(self):
+        self._with_comparison()
+        job = self._job()
+
+        def feed(sentence):
+            self.computed = getattr(self, "computed", 0) + 1
+            for number, block in enumerate(self._blocks(self._sound(value=0.2))):
+                self.block = number
+                if number == 2:
+                    job.abort.set()
+                yield block
+
+        enqueued, line = self._speak(job, feed)
+        self.assertEqual((enqueued, line["reason"], self.computed), ([], "aborted", 1))
+        self.assertEqual(self.block, 2)  # the stop does not wait for enough audio
+
+    def test_foreign_voice_in_one_piece(self):
+        self._with_comparison()
+        versions = [self._sound(value=0.2), None, self._sound(value=0.5)]
+        with unittest.mock.patch.object(self.s.qwen, "synthesize_chunk",
+                                        side_effect=versions) as chunk:
+            sound = self.service._in_one_piece(None, self._job(), "One sentence.", None, "")
+        self.assertEqual((float(sound.max()), chunk.call_count), (0.5, 3))
+        # If a later attempt brings no audio, the foreign version stays instead of silence
+        with unittest.mock.patch.object(self.s.qwen, "synthesize_chunk",
+                                        side_effect=[self._sound(value=0.2), None, None]):
+            sound = self.service._in_one_piece(None, self._job(), "One sentence.", None, "")
+        self.assertAlmostEqual(float(sound.max()), 0.2, places=5)
+
+    def test_limits_of_the_comparison(self):
+        """Raw and without the common share: under 0.945 foreign, under 0.965 only with own under
+        0.4."""
+        np = self.np
+
+        def foreign(raw, own, seconds=1.5):
+            # Mean m on the first axis. ref and actual at length 1, so that their dot product is
+            # raw and the cosine of their distances to m is own
+            self.service.check_voice = True
+            self.service._voice_vectors.clear()
+            c = (raw - own) / (1 - own)  # m = (sqrt(c), 0, 0), both distances equally long
+            m, r = np.sqrt(c), np.sqrt(1 - c)
+            ref = np.array([m, r, 0.0])
+            actual = np.array([m, r * own, r * np.sqrt(1 - own ** 2)])
+            self.service._voices_mean = np.array([m, 0.0, 0.0])
+            sound = np.ones(int(seconds * 24000), np.float32)
+            with unittest.mock.patch.object(self.s.qwen, "voice_vector",
+                                            side_effect=lambda model, a: ref if len(a) == 7
+                                            else actual):
+                return self.service._voice_foreign(None, self._job(), sound, np.zeros(7))
+
+        for raw, own, expected in ((0.944, 0.8, True), (0.946, 0.8, False), (0.964, 0.39, True),
+                                   (0.964, 0.41, False), (0.966, 0.1, False)):
+            with self.subTest(raw=raw, own=own):
+                self.assertIs(foreign(raw, own), expected)
+        self.assertFalse(foreign(0.8, 0.1, seconds=1.4))
 
     def test_stream_possible_by_version(self):
         meta = self.s.importlib.metadata

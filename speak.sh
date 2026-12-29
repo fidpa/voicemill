@@ -20,6 +20,7 @@
 #                                                  # --id-from FILE: ID comes only later
 #   ./speak.sh --fixed "Part." "Text Part."        # fixed part from the stock
 #   ./speak.sh --stop [--source ID [--else-current]] | --status | --quit
+#   ./speak.sh --pause | --resume | --pause-toggle # pause what plays and waits here
 #   ./speak.sh --prestart                          # start the service, return at once
 #
 # The first call starts a service that keeps the model loaded; after 20 minutes

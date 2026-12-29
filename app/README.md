@@ -57,12 +57,15 @@ of the setup calls a command of the core and reads its JSON:
 | Menu "Voice" | `claude_speak.py set SPEAK_VOICE=… --json` |
 | Menu "Tempo" | `claude_speak.py set SPEAK_TEMPO=… --json` |
 | Menu "Mute", "Stop", "Replay" | `claude_speak.py key-mute`, `key-stop`, `replay` |
+| Menu "Pause" and "Resume" | `claude_speak.py key-pause`; the title from the state file of the service (field `pause`), what is waiting from its status |
+| Menu "Play missed answers" | `claude_speak.py missed --json` for the count, a click `missed` |
 | Menu "Mute for" | `claude_speak.py key-mute 5m` to `key-mute 360m` |
 | Menu "Projects" | `claude_speak.py projects --json`; a click on a project `project-mute NAME 60m` (duration from the head of the menu, 5m to 360m) or `project-unmute NAME`, "Unmute all" `project-unmute --all`; with ⌥ `project-solo NAME 60m`, without a duration if solo already applies (field `solo_until`), or `project-solo-off NAME`, "End solo" `project-solo-off --all`; right column from the fields `solo` and `silent`; the project in the status line from the status of the service (field `project`) |
 | Symbol during solo | the file `solo-projects` under `~/.cache/voicemill`, watched like `mute`; only the tallest pipe stays strong while the latest deadline in it is not over |
 | Slider "Volume" | `claude_speak.py volume 0` to `volume 100`, each with `--json` |
 | Menu "Let answers finish" | `claude_speak.py let-finish on --json`, `let-finish off --json` |
 | Menu "Pause for microphone" | `claude_speak.py microphone on --json`, `microphone off --json` |
+| Menu "Speak only with headphones" | `claude_speak.py headphones on --json`, `headphones off --json`; "… is a pair of headphones" `headphones device-on --json`, `device-off --json`, visible only while the switch is on and the device does not report itself as headphones |
 | Menu "Lower other sounds" | `claude_speak.py duck on --json`, `duck off --json`; while on, `duck watch` runs from the bundle |
 | Slider "Other sounds" | `claude_speak.py duck-level 0` to `duck-level 100`, each with `--json` |
 | Menu "Conversation mode" > "Show the speech marker in apps" | `claude_speak.py marker on --json`, `marker off --json`; the hook for it is registered in the setup ("Allow showing the speech marker in apps", `register --display`) |
@@ -73,9 +76,9 @@ of the setup calls a command of the core and reads its JSON:
 | Menu "Check"; at start the choice of the core, voice and tempo | `claude_speak.py check --json` |
 
 **Which core speaks:** if the hooks point to a clone (`hooks_core` from `check --json`), the app
-calls that one for sample, mute, stop, replay, history, voice, tempo, volume, "Let answers
-finish", the pause for the microphone, the speech marker in apps and the fixed announcements,
-otherwise the core in the bundle.
+calls that one for sample, mute, pause, stop, replay, missed answers, history, voice, tempo, volume,
+"Let answers finish", the pause for the microphone, "Speak only with headphones", the speech marker
+in apps and the fixed announcements, otherwise the core in the bundle.
 Set up and remove always concern the entries of the app. It starts the core with a `PATH` without
 Homebrew (`/usr/bin:/bin:/usr/sbin:/sbin`) and only the variables it needs.
 
@@ -150,6 +153,13 @@ after the running sentence. The switch applies to all projects and works at once
 effect is in the [README of the conversation mode](../integrations/claude-code/README.md#use).
 If the hooks point to a clone without the command, the app reports that.
 
+**Pause and missed answers:** "Pause" holds what the service speaks on this Mac and what is waiting.
+The entry then reads "Resume", and the status line counts what is waiting ("Paused, 4 waiting, 1
+question"). "Play missed answers (3)" plays the last answer of every session that stayed silent. The
+rules are in the README of the conversation mode under
+[Pause by hand](../integrations/claude-code/README.md#pause-by-hand) and
+[History](../integrations/claude-code/README.md#history-earlier-answers-once-more).
+
 **Pause for microphone:** the entry in the lower part of the menu, among the switches, toggles
 the file `~/.cache/voicemill/microphone` through `microphone on` or `off`; the app reads the
 check mark from it when the menu opens.
@@ -159,6 +169,13 @@ afterwards speaks on, starting the interrupted sentence from the beginning. The 
 reads, say, "Paused, microphone in use by zoom.us". How the pause works and where it does not
 apply is in the [README of the conversation mode](../integrations/claude-code/README.md#pause-while-the-microphone-is-busy).
 If the hooks point to a clone without the command, the app reports that.
+
+**Speak only with headphones:** the entry below "Pause for microphone" switches the file
+`~/.cache/voicemill/headphones-only` through `headphones on` or `off`, off by default. If the output
+is not a pair of headphones, the symbol gets the same slash as for mute, and the status line reads
+"No headphones, answers here stay silent". Both come from the service and are missing while it does
+not run. What counts as headphones and where the switch does not apply is in the
+[README of the conversation mode](../integrations/claude-code/README.md#only-with-headphones).
 
 **Show the speech marker in apps:** the entry in the submenu "Conversation mode" switches the
 file `~/.cache/voicemill/marker` through `marker on` or `off`, off by default; the app reads the

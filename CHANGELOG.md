@@ -5,6 +5,65 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-29: Play missed answers, pause by hand, speak only with headphones, a check for foreign voices
+
+Ported from Stimmwerk v0.60.0 to v0.62.0.
+
+### Added
+
+- **Play missed answers.** `/speak missed`, `claude_speak.py missed` or "Play missed answers" in the
+  Mac app plays the last answer of every session if it stayed silent because no device was in use or
+  the device was muted. The oldest comes first, each with its project. Sessions you have answered and
+  everything older than twelve hours stay out, muted projects too. Stop ends it entirely.
+- **Pause by hand.** `claude_speak.py key-pause`, "Pause" in the Mac app or `speak.sh --pause` pauses
+  what the speech service plays and what is waiting. "Resume" begins with the sentence that had
+  started. After 30 minutes the pause ends. Waiting answers then count as missed, only the latest
+  question of each session still sounds.
+- **Speak only with headphones** (macOS only, off by default). `claude_speak.py headphones on` or the
+  switch in the Mac app: if the sound does not land on headphones, everything stays silent on this
+  Mac, questions too, and counts as missed. If you disconnect the headphones in the middle of an
+  answer, it does not move to the speaker. `headphones device-on` confirms a device that does not
+  report itself as headphones. So far the switch was checked only in Stimmwerk, on a desktop Mac, not
+  yet in voicemill itself and not on a laptop.
+- **The speech service compares every sentence with the recording of the voice before it sounds.**
+  Rarely the model speaks a sentence with another speaker. The service checks the first 1.5 seconds
+  and computes a foreign sentence anew up to twice, which then costs one to two seconds (measured in
+  Stimmwerk). If all three
+  versions sound foreign, it plays the last one and no longer checks this voice until the restart.
+  Its log names the similarity per job (`voice`, `voice_foreign`). A very similar voice, a change in
+  the middle of a sentence and sentences under 1.5 seconds go unnoticed. Not available on Windows.
+
+### Changed
+
+- **The speech service follows the output device of macOS.** If you connect AirPods or choose another
+  output, it speaks the next answer there. Before, it stayed with the device that applied when it
+  started until that one no longer opened.
+- **If the audio output breaks off in the middle of an answer,** the service reports it as aborted
+  instead of done, and the rest no longer sounds with the next answer.
+- **Stop also ends a player that hangs.** Before, it could block the output on the device afterwards.
+- **What expires in a pause counts as missed** and can be played later, also with a busy microphone.
+  The same goes for answers that were still waiting when you muted.
+- **"Replay" declines during a pause** instead of silently waiting for its end.
+- **A stop word does not begin a new turn.** Before, "Shh" counted internally as a reply to the
+  session.
+- **The README begins with the installation of the Mac app.** "Quick start" follows the video and
+  leads from Homebrew or the DMG to the first spoken answer. The clone for audiobooks comes after it,
+  and the description of the app menu is under "Usage".
+
+### Fixed
+
+- **`register` silenced hooks with `python3` without a path.** The guard in front of them looked for
+  Python in the folder of the project instead of the search path, the hook ended silently, and no
+  answer sounded any more. The guide for remote mode writes the call this way. If you are affected,
+  run `register --apply` once more with the same options, that repairs the entries.
+- **`register` did not recognize two forms of entries.** If a hook called the script without Python in
+  front of it, every further run put a new hook next to it. A wrong subcommand, such as `Stop` instead
+  of `stop`, counted as "Nothing to do" although the hook never spoke. Now it is corrected. If the
+  entry calls something else as well or is written with `args`, `register` reports a conflict.
+- **Half an emoji silenced the answer.** If the answer contained only one half of the character
+  (`\ud83d`), the hook broke off. It now leaves the half out, also in questions, approvals and interim
+  sentences.
+
 ## [0.18.0] - 2026-12-27: Answers finish before a question sounds, the speech service outlives its session, checks for narrated chunks
 
 Ported from Stimmwerk v0.57.0 to v0.60.0.
@@ -1072,6 +1131,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.19.0]: https://github.com/fidpa/voicemill/releases/tag/v0.19.0
 [0.18.0]: https://github.com/fidpa/voicemill/releases/tag/v0.18.0
 [0.17.0]: https://github.com/fidpa/voicemill/releases/tag/v0.17.0
 [0.16.0]: https://github.com/fidpa/voicemill/releases/tag/v0.16.0

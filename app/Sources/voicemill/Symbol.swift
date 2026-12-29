@@ -3,10 +3,10 @@
 // Four pipes stand for the voices. Drawn as a template image (black and transparency only),
 // so that macOS tints it itself in light and dark mode. 18 × 18 points, coordinates from top to
 // bottom. States without colour: outline (service off or error), filled (ready), dot at the top
-// left (loading or speaking), slash (muted), exclamation mark at the top right above the
-// shortest pipe (audio output failing). While solo applies, only the tallest pipe stays strong,
-// the others are pale: one voice speaks alone. Like the solo lamp on a mixing desk, a forgotten
-// solo should not look like a defect.
+// left (loading or speaking), slash (muted, or only with headphones and none are there: both mean
+// nothing plays here), exclamation mark at the top right above the shortest pipe (audio output
+// failing). While solo applies, only the tallest pipe stays strong, the others are pale: one voice
+// speaks alone. Like the solo lamp on a mixing desk, a forgotten solo should not look like a defect.
 import AppKit
 
 enum Symbol {
@@ -24,13 +24,15 @@ enum Symbol {
     private static let soloPale: CGFloat = 0.3
 
     static func organPipes(_ phase: Phase = .ready, mute: Bool = false,
-                           failing: Bool = false, solo: Bool = false) -> NSImage {
+                           noHeadphones: Bool = false, failing: Bool = false,
+                           solo: Bool = false) -> NSImage {
+        let silent = mute || noHeadphones
         let filled = phase == .ready || phase == .speaking
         let dot = phase == .loading || phase == .speaking
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { frame in
             NSColor.black.set()
             NSGraphicsContext.saveGraphicsState()
-            if mute {
+            if silent {
                 // The pipes leave out a band around the stroke; so it stays visible on filled
                 // pipes as well
                 let mask = NSBezierPath(rect: frame)
@@ -69,7 +71,7 @@ enum Symbol {
                 NSBezierPath(ovalIn: NSRect(x: 1.2, y: 1.2, width: 3.2, height: 3.2)).fill()
             }
             NSGraphicsContext.restoreGraphicsState()
-            if mute {
+            if silent {
                 let slash = NSBezierPath()
                 slash.move(to: NSPoint(x: 1.5, y: 16.5))
                 slash.line(to: NSPoint(x: 16.5, y: 1.5))
@@ -88,6 +90,7 @@ enum Symbol {
         }
         image.isTemplate = true
         image.accessibilityDescription = failing ? Texts.symbolFailing
+            : noHeadphones && !mute ? Texts.symbolNoHeadphones
             : solo ? Texts.symbolSolo : Texts.symbolDescription
         return image
     }

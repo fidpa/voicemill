@@ -1,6 +1,6 @@
 ---
 description: "Conversation mode on or off: Claude adds a spoken version to every answer, which the stop hook reads aloud via the speech service (Qwen3-TTS), or with file as an embedded audio file; with full the last answer once in detail."
-argument-hint: "[off | file | full | mute [project] [DURATION] | unmute [project] | solo [DURATION | off]]"
+argument-hint: "[off | file | full | missed | mute [project] [DURATION] | unmute [project] | solo [DURATION | off]]"
 disable-model-invocation: true
 ---
 
@@ -53,14 +53,14 @@ Confirm with exactly this answer, without a file:
 Conversation mode is on, the spoken version comes as a file.
 ```
 
-## With `mute`, `unmute` or `solo`
+## With `mute`, `unmute`, `solo` or `missed`
 
 The prompt hook flips the mute switch for all sessions, with `project` the one for the project of
 this session, and with `solo` the list of the projects that speak alone, before this instruction
-arrives.
+arrives. With `missed` it plays the missed answers.
 If it arrives anyway, the hook did not catch the input. Do not change the mode of this session and
-only answer: "The prompt hook flips the mute switch. It did not catch this input, `check` in
-the terminal shows what is missing."
+only answer: "The prompt hook takes care of that. It did not catch this input, `check` in the
+terminal shows what is missing."
 
 ## With `full`
 

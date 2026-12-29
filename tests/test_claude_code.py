@@ -15,10 +15,12 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -151,6 +153,12 @@ QUOTE_EXTRA = (
     ("text-in-the-line", "<!-- speak: First. --> and on", "> 🔊 First.\n\nand on"),
     ("over-code-block", f"<!-- speak: a\n{FENCE3}\nx\n{FENCE3}\n-->", None),
 )
+
+
+def without_id(call: str) -> str:
+    """Call of speak.sh without --history-id: its value is the time of the run. That it arrives is
+    checked by Pause.test_answer_carries_its_id."""
+    return re.sub(r" --history-id \d+-\d+", "", call, count=1)
 
 
 class Marker(unittest.TestCase):
@@ -717,7 +725,7 @@ class Hook(unittest.TestCase):
             self.supersede = int(head[i + 1])
             del head[i:i + 2]
             call = "\n".join([" ".join(head), *parts[1:]])
-        return run.returncode, call
+        return run.returncode, without_id(call)
 
     def test_stop_speaks_the_marked_text(self):
         rc, call = self._run("stop", {"last_assistant_message": "Text\n<!-- speak: Hello. -->"})
@@ -908,8 +916,9 @@ class Hook(unittest.TestCase):
 
     def _transcript(self, *entries: dict) -> str:
         file = self.tmp / "session.jsonl"
+        # Half an emoji stands there as an escape, as with Claude Code
         file.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries),
-                        encoding="utf-8")
+                        encoding="utf-8", errors="backslashreplace")
         return str(file)
 
     @staticmethod
@@ -1342,6 +1351,42 @@ class Hook(unittest.TestCase):
         self.assertTrue(self._wait("question", "AskUserQuestion", COLOR, START, payload, marker)
                         .startswith("Two ways. Claude asks:"))
         self.assertLess(time.monotonic() - begin, 2.5)
+
+    def test_half_an_emoji_silences_nothing(self):
+        # A single surrogate cannot be written as UTF-8: the hook ended with a traceback. A whole
+        # emoji consists of two in the JSON and stays
+        half, whole = "\U0000d83d", "\U0001f600"
+        rc, call = self._run("stop", {"last_assistant_message":
+            f"Text {half}\n<!-- speak: The test {half} is done {whole}. -->"})
+        self.assertEqual((rc, call.split("\n", 1)[1]), (0, f"The test is done {whole}."))
+        rc, _ = self._run("prompt", {"session_id": "abc", "prompt": f"Shh {half}"})
+        self.assertEqual(rc, 0)
+        # From the transcript, and in the question itself
+        marker = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": f"<!-- speak: Two {half} ways. -->"}]}}
+        values = json.loads(json.dumps(COLOR))
+        values["questions"][0]["question"] = f"Which {half}color?"
+        payload = {"type": "user", "message": {"role": "user", "content": "Go on"}}
+        self.assertEqual(self._wait("question", "AskUserQuestion", values, START, payload, marker),
+                         "Two ways. Claude asks: Which color? First: Red, recommended. "
+                         "Second: Blue.")
+
+    def test_half_an_emoji_in_the_call_is_found_in_the_transcript(self):
+        # Hook input and transcript both lose it, otherwise they would no longer match
+        import claude_speak
+        command = {"command": "echo \U0000d83d", "list": ["\U0000de00"]}
+        moment = datetime.datetime.now(datetime.timezone.utc)
+        path = self.tmp / "t.jsonl"
+        path.write_text(json.dumps({
+            "type": "assistant", "timestamp": moment.isoformat(),
+            "message": {"content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                                     "input": command}]}}) + "\n", encoding="utf-8")
+        payload = claude_speak.json_read(
+            json.dumps({"tool_name": "Bash", "tool_input": command}))
+        self.assertEqual(payload["tool_input"], {"command": "echo ", "list": [""]})
+        self.assertTrue(claude_speak.tool_in_turn(str(path), payload))
+        self.assertEqual(list(claude_speak.calls_of_approval(
+            path, payload, int(moment.timestamp() * 1000))), ["toolu_1"])
 
     def test_question_with_numbered_options(self):
         self.assertEqual(self._wait("question", "AskUserQuestion", COLOR),
@@ -2888,7 +2933,7 @@ class SettingsFile(unittest.TestCase):
                              "SPEAK_LOUDER = 12  # next to music\n", encoding="utf-8")
         run = self._stop()
         self.assertEqual(run.returncode, 0)
-        self.assertEqual(self.log_file.read_text(encoding="utf-8"),
+        self.assertEqual(without_id(self.log_file.read_text(encoding="utf-8")),
                          "-v lecturer -t 1.0 --louder 12 -\nYes.")
         self._stop({"SPEAK_VOICE": "narrator"})
         self.assertTrue(self.log_file.read_text(encoding="utf-8").startswith("-v narrator "))
@@ -2919,7 +2964,7 @@ class SettingsFile(unittest.TestCase):
         run = self._stop()
         self.assertEqual(run.returncode, 0)
         # SPEAK_OFF from the file does not mute, the rest counts
-        self.assertEqual(self.log_file.read_text(encoding="utf-8"),
+        self.assertEqual(without_id(self.log_file.read_text(encoding="utf-8")),
                          "-v colleague -t 1.3 --louder 8 -\nYes.")
         self.assertIn("Settings: Line 1", run.stderr)
 
@@ -2927,7 +2972,7 @@ class SettingsFile(unittest.TestCase):
         self.file.unlink(missing_ok=True)
         run = self._stop()
         self.assertEqual((run.returncode, run.stderr), (0, ""))
-        self.assertEqual(self.log_file.read_text(encoding="utf-8"),
+        self.assertEqual(without_id(self.log_file.read_text(encoding="utf-8")),
                          "-v colleague -t 1.0 --louder 8 -\nYes.")
 
     def test_unreadable_file(self):
@@ -2959,7 +3004,7 @@ class SettingsFile(unittest.TestCase):
         run = self._stop()
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("null character", run.stderr)
-        self.assertEqual(self.log_file.read_text(encoding="utf-8"),
+        self.assertEqual(without_id(self.log_file.read_text(encoding="utf-8")),
                          "-v colleague -t 1.3 --louder 8 -\nYes.")
 
     def test_stop_word_takes_the_stop_hook_prefix_before_the_file(self):
@@ -3431,6 +3476,423 @@ class History(unittest.TestCase):
         entries = {e["text"] + e["source"]: e.get("reply") for e in self._entries()}
         self.assertEqual(entries, {"Question?abc": "Whole answer.", "Question?others": None,
                                    "Old?abc": None})
+
+
+class Pause(unittest.TestCase):
+    """key-pause and what is different in the pause of the service. HOME in the test directory, a
+    fake speak.sh; the state file of the service is written by the test."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pause"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.log_file = self.tmp / "call.txt"
+        self.state = self.tmp / "service.state"
+        self._service('echo "Paused."')
+        (self.tmp / "bin").mkdir()
+        # This device is in use right now, in the CI too
+        self._program("ioreg", "echo '\"HIDIdleTime\" = 1000000000'")
+        self.env = {"VOICEMILL_DIR": str(self.tmp), "PATH": f"{self.tmp / 'bin'}:/usr/bin:/bin",
+                    "HOME": str(self.tmp),
+                    "XDG_RUNTIME_DIR": str(self.tmp / "run"),
+                    "SPEECH_SERVICE_SOCKET": str(self.tmp / "service.sock")}
+
+    def _service(self, body: str) -> None:
+        (self.tmp / "speak.sh").write_text(
+            f'printf "%s\\n" "$*" >> "{self.log_file}"\n{body}\n', encoding="utf-8")
+
+    def _program(self, name: str, body: str) -> None:
+        file = self.tmp / "bin" / name
+        file.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        file.chmod(0o755)
+
+    def _python(self) -> None:
+        (self.tmp / ".venv" / "bin").mkdir(parents=True)
+        (self.tmp / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+
+    def _paused(self, field: str = "pause", pid: int | None = None) -> None:
+        self.state.write_text(json.dumps({"pid": pid or os.getpid(), field: {}}),
+                              encoding="utf-8")
+
+    def _run(self, *arguments: str, payload: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPT), *arguments],
+                              input=json.dumps(payload or {}), text=True, capture_output=True,
+                              env=self.env, timeout=30)
+
+    def test_key_pause_passes_on_sentence_and_refusal(self):
+        # Without .venv no service runs here, say on a device that only plays
+        run = self._run("key-pause")
+        self.assertEqual((run.returncode, run.stdout, self.log_file.exists()), (1, "", False))
+        self.assertIn("only on a device", run.stderr)
+        self._python()
+        run = self._run("key-pause")
+        self.assertEqual((run.returncode, run.stdout), (0, "Paused.\n"))
+        self.assertEqual(self.log_file.read_text(encoding="utf-8"), "--pause-toggle\n")
+        self._service('echo "12:00:00 Before" >&2; echo "12:00:01 Nothing there" >&2; exit 1')
+        run = self._run("key-pause")
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (1, "", "Nothing there\n"))
+
+    def test_answer_carries_its_id(self):
+        for devices in (None, "here"):
+            with self.subTest(devices=devices):
+                self.log_file.unlink(missing_ok=True)
+                shutil.rmtree(self.tmp / ".cache", ignore_errors=True)
+                if devices:
+                    self.env["SPEAK_DEVICES"] = devices
+                self._run("stop", payload={"session_id": "a", "last_assistant_message":
+                                           "<!-- speak: Hello. -->"})
+                deadline = time.monotonic() + 15
+                while not self.log_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                [entry] = (self.tmp / ".cache" / "voicemill" / "history").glob("*.json")
+                self.assertIn(f"--history-id {entry.stem} ",
+                              self.log_file.read_text(encoding="utf-8"))
+
+    def test_replay_and_missed_wait_for_the_end(self):
+        dir = self.tmp / ".cache" / "voicemill"
+        (dir / "history").mkdir(parents=True)
+        (dir / "last.pcm").write_bytes(b"PCM")
+        (dir / "history" / "1-1.json").write_text(json.dumps(
+            {"time": time.time(), "project": "a", "voice": "colleague", "source": "a",
+             "text": "One.", "silent": ""}), encoding="utf-8")
+        self.env["SPEAK_PLAYER"] = "cat"
+        for field in ("pause", "microphone_busy"):
+            self._paused(field)
+            for command in (("replay",), ("replay", "1"), ("missed",)):
+                with self.subTest(field=field, command=command):
+                    run = self._run(*command)
+                    self.assertEqual(run.returncode, 1)
+                    self.assertIn("paused", run.stderr)
+        self.assertFalse(self.log_file.exists())
+        # A crashed service leaves the file behind, its PID no longer exists
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait()
+        self._paused(pid=ended.pid)
+        self.assertEqual(self._run("replay", "1").returncode, 0)
+
+    def test_pause_does_not_count_towards_the_limit(self):
+        import claude_speak as c
+        self._python()
+        self._service('cat >/dev/null; sleep 1.2; echo \'{"aborted": false, "audio_s": 2}\'')
+        job = {"args": [], "text": "Long.", "source": c.MISSED_SOURCE}
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(c, "LIMIT_BASE", 0.3), \
+                mock.patch.object(c, "LIMIT_PER_CHAR", 0), \
+                mock.patch.object(c, "WAIT_TICK", 0.1):
+            self._paused()
+            self.assertEqual(c._here_await(job), "played")
+            self.state.unlink()
+            self.assertEqual(c._here_await(job), "aborted")
+        self.assertIn("--stop --source missed", self.log_file.read_text(encoding="utf-8"))
+
+    def test_expired_delivery_counts_as_missed(self):
+        self._delivery("cat", "cat >/dev/null\nexit 79", "pause")
+
+    def test_player_without_headphones_counts_as_missed(self):
+        self._program("silent", "cat >/dev/null\nexit 78")
+        self._delivery("silent", "cat >/dev/null\nprintf PCM", "headphones")
+
+    def test_service_without_headphones_is_no_abort(self):
+        import claude_speak as c
+        job = {"args": [], "text": "Hello.", "source": "missed"}
+        for silent, expected in (("headphones", "silent"), ("", "aborted")):
+            (self.tmp / "speak.sh").write_text(
+                "cat >/dev/null\n"
+                f'echo \'{{"aborted": true, "silent": "{silent}"}}\'\n', encoding="utf-8")
+            with mock.patch.dict(os.environ, self.env):
+                self.assertEqual(c._here_await(job), expected)
+
+    def _delivery(self, player: str, ssh: str, expected: str) -> None:
+        """An answer that another computer delivers and player plays here; afterwards expected
+        stands in the history as the reason."""
+        self.env.update(SPEAK_DEVICES="here", SPEAK_REMOTE="computer", SPEAK_PLAYER=player)
+        self._program("ssh", ssh)
+        self._run("stop", payload={"session_id": "a", "last_assistant_message":
+                                   "<!-- speak: Hello. -->"})
+        [entry] = (self.tmp / ".cache" / "voicemill" / "history").glob("*.json")
+        deadline = time.monotonic() + 15
+        silent = ""
+        while not silent and time.monotonic() < deadline:
+            time.sleep(0.05)
+            silent = json.loads(entry.read_text(encoding="utf-8"))["silent"]
+        self.assertEqual(silent, expected)
+        listing = json.loads(self._run("missed", "--json").stdout)
+        self.assertEqual([e["silent"] for e in listing["entries"]], [expected])
+
+
+class Missed(unittest.TestCase):
+    """missed: missed answers. HOME in the test directory; a fake speak.sh records every call and
+    with --wait reports the result from the file result."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="missed"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.cache = self.tmp / ".cache" / "voicemill"
+        self.cache.mkdir(parents=True)
+        self.log_file = self.tmp / "call.txt"
+        self.result = self.tmp / "result"
+        self.result.write_text('{"aborted": false, "audio_s": 2.5}\n', encoding="utf-8")
+        self.wait = self.tmp / "wait"  # as long as it lies there, the service "plays"
+        (self.tmp / "speak.sh").write_text(
+            f'text=$(cat)\nprintf "%s|%s\\n" "$*" "$text" >> "{self.log_file}"\n'
+            f'case "$*" in *--wait*) while [ -e "{self.wait}" ]; do sleep 0.05; done\n'
+            f'cat "{self.result}";; esac\nexit $(cat "{self.tmp}/rc" 2>/dev/null || echo 0)\n',
+            encoding="utf-8")
+        self.env = {"VOICEMILL_DIR": str(self.tmp), "PATH": "/usr/bin:/bin", "HOME": str(self.tmp),
+                    "XDG_RUNTIME_DIR": str(self.tmp / "run")}
+
+    def _run(self, *arguments: str, payload: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPT), *arguments],
+                              input=json.dumps(payload or {}), text=True, capture_output=True,
+                              env=self.env, timeout=30)
+
+    def _missed(self, session: str, text: str, ago: float = 60, silent: str = "muted",
+                noted: bool = True, **fields) -> str:
+        """Entry in the history with the note the stop hook writes; returns the ID."""
+        import claude_speak as c
+        moment = time.time() - ago
+        entry_id = f"{int(moment * 1e9)}-1"
+        with mock.patch.dict(os.environ, self.env):
+            dir = c.history_dir()
+            dir.mkdir(parents=True, exist_ok=True)
+            (dir / f"{entry_id}.json").write_text(json.dumps(
+                {"time": moment, "project": session, "voice": "colleague", "source": session,
+                 "text": text, "silent": silent, **fields}), encoding="utf-8")
+            if noted:
+                c.spoken_record(session, text, c.SPOKEN_STOP)
+        return entry_id
+
+    def _silent(self, entry_id: str) -> str:
+        return json.loads((self.cache / "history" / f"{entry_id}.json").read_text(
+            encoding="utf-8"))["silent"]
+
+    def _list(self) -> tuple[list[str], int]:
+        run = self._run("missed", "--json")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        data = json.loads(run.stdout)
+        return [e["preview"] for e in data["entries"]], data["skipped"]
+
+    def _spoken(self) -> list[str]:
+        if not self.log_file.exists():
+            return []
+        return [z.split("|", 1)[1] for z in self.log_file.read_text(encoding="utf-8").splitlines()
+                if "--wait" in z]
+
+    def _until(self, condition, message: str) -> None:
+        deadline = time.monotonic() + 15
+        while not condition():
+            if time.monotonic() > deadline:
+                log = self.cache / "playback.log"
+                self.fail(f"{message}; {log.read_text() if log.exists() else 'no log'}")
+            time.sleep(0.05)
+
+    def _to_the_end(self) -> None:
+        self._until(lambda: not json.loads(self._run("missed", "--json").stdout)["running"],
+                    "playing missed answers did not end")
+
+    def test_list_takes_per_session_only_the_missed_last_answer(self):
+        self._missed("old", "Too old.", ago=12 * 3600 + 60)
+        self._missed("close", "Just in time.", ago=12 * 3600 - 60)
+        self._missed("two", "Earlier.", ago=500)
+        self._missed("two", "Last.", ago=400, silent="no-device")
+        self._missed("heard", "Missed.", ago=300)
+        self._missed("heard", "Played afterwards.", ago=200, silent="")
+        self._missed("answered", "Answered already.", noted=False)
+        # The same wording twice: the played second answer counts, not the silent first one
+        self._missed("same", "Done.", ago=80)
+        self._missed("same", "Done.", ago=70, silent="")
+        # An interim sentence after the answer does not hide it
+        self._missed("interim", "Answer.", ago=100)
+        self._missed("interim", "I am taking a look.", ago=90, noted=False, interim=True,
+                     silent="")
+        self.assertEqual(self._list(), (["Just in time.", "Last.", "Answer."], 0))
+
+    def test_silent_projects_stay_out_and_count(self):
+        self._missed("a", "Project was muted.", silent="project")
+        self._missed("b", "Not in the solo.", silent="solo")
+        self._missed("c", "Project is muted now.")
+        self._missed("d", "Audible.")
+        (self.cache / "muted-projects").write_text(f"{int(time.time()) + 600}\tc\n",
+                                                   encoding="utf-8")
+        self.assertEqual(self._list(), (["Audible."], 3))
+        (self.cache / "muted-projects").unlink()
+        (self.cache / "solo-projects").write_text(f"{int(time.time()) + 600}\tc\n",
+                                                  encoding="utf-8")
+        self.assertEqual(self._list(), (["Project is muted now."], 3))
+
+    @unittest.skipIf(getattr(os, "geteuid", lambda: 1)() == 0, "root reads every directory")
+    def test_empty_is_not_unreadable(self):
+        run = self._run("missed")
+        self.assertEqual((run.returncode, run.stdout), (0, "Nothing missed.\n"))
+        self._missed("a", "One.")
+        dir = self.cache / "history"
+        dir.chmod(0)
+        self.addCleanup(dir.chmod, 0o700)
+        run = self._run("missed", "--json")
+        self.assertEqual((run.returncode, json.loads(run.stdout)["ok"]), (1, False))
+        run = self._run("missed")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("not readable", run.stderr)
+        self.assertEqual(self._run("missed", "--does-not-exist").returncode, 2)
+
+    def test_plays_in_order_and_empties_the_note(self):
+        second = self._missed("dta-agent", "Second.", ago=60)
+        first = self._missed("notes", "First.", ago=120)
+        run = self._run("missed")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("2 missed answers", run.stdout)
+        self._until(lambda: self._silent(second) == "", "the second answer does not count as heard")
+        self._to_the_end()
+        self.assertEqual(self._spoken(), ["Two missed answers. From project Notes. First.",
+                                          "From project Dta agent. Second."])
+        self.assertIn("--source missed", self.log_file.read_text(encoding="utf-8"))
+        self.assertEqual(self._silent(first), "")
+        self.assertEqual(self._list(), ([], 0))
+
+    def test_without_sound_or_aborted_it_stays_missed(self):
+        entry_id = self._missed("a", "One.", ago=120)
+        self._missed("b", "Two.")
+        for result in ('{"aborted": true, "audio_s": 1.0}',
+                       '{"aborted": false, "audio_s": 0.0}', "", '{"aborted": true}'):
+            with self.subTest(result=result):
+                self.log_file.unlink(missing_ok=True)
+                self.result.write_text(result, encoding="utf-8")
+                self._run("missed")
+                self._until(self._spoken, "nothing played")
+                self._to_the_end()
+                self.assertEqual(len(self._spoken()), 1)  # the run ends entirely
+                self.assertEqual(self._silent(entry_id), "muted")
+
+    def test_stop_ends_the_whole_run(self):
+        # Each of the three ways while the first answer sounds; the fake service reports nothing
+        # afterwards, as after a stop that hit another answer
+        for way in (("key-stop",), ("prompt", "shh"), ("prompt", "/speak mute")):
+            with self.subTest(way=way):
+                self.log_file.unlink(missing_ok=True)
+                (self.cache / "mute").unlink(missing_ok=True)
+                entry_id = self._missed("a", "One.", ago=120)
+                self._missed("b", "Two.")
+                self.wait.touch()
+                self._run("missed")
+                self._until(self._spoken, "nothing played")
+                self._run(way[0], payload={"session_id": "x", "prompt": way[-1]})
+                self._to_the_end()
+                self.wait.unlink()
+                self.assertEqual(len(self._spoken()), 1)
+                self.assertEqual(self._silent(entry_id), "muted")
+                self.assertIn("--stop --source missed",
+                              self.log_file.read_text(encoding="utf-8"))
+
+    def test_stop_between_two_entries(self):
+        import claude_speak as c
+        self._missed("a", "One.", ago=120)
+        self._missed("b", "Two.")
+        played = []
+
+        def play(entry, preamble, begin):
+            played.append(entry["text"])
+            c.missed_end()  # the stop comes when nothing sounds any more
+            return "played"
+
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(c, "_missed_play", play):
+            (self.cache / c.MISSED_LOCK).touch()
+            self.assertEqual(c._missed_run(time.time_ns()), 0)
+        self.assertEqual(played, ["One."])
+
+    def test_if_the_note_fails_nothing_repeats(self):
+        import claude_speak as c
+        self._missed("a", "One.")
+        played = []
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(c, "history_silent"), \
+                mock.patch.object(c, "_missed_play",
+                                  lambda e, v, b: played.append(e["text"]) or "played"):
+            c._missed_run(time.time_ns())
+        self.assertEqual(played, ["One."])
+
+    def test_muted_project_at_the_computer_does_not_hold_up_the_run(self):
+        # In remote mode only the computer that computes knows the list; it reports exit 76
+        import claude_speak as c
+        self._missed("a", "One.", ago=120)
+        self._missed("b", "Two.")
+        outcomes = {"One.": "project", "Two.": "played"}
+        played = []
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(c, "_missed_play",
+                                  lambda e, v, b: played.append(v) or outcomes[e["text"]]):
+            c._missed_run(time.time_ns())
+        self.assertEqual(played, ["Two missed answers. From project A.",
+                                  "One missed answer. From project B."])
+
+    def test_longer_than_the_deadline_of_a_hook(self):
+        # invoke gives up after TIMEOUT; playing missed answers waits up to the upper limit
+        import claude_speak as c
+        job = {"args": [], "text": "Long.", "source": c.MISSED_SOURCE}
+        self.wait.touch()
+        free = threading.Timer(1.0, self.wait.unlink)
+        free.start()
+        self.addCleanup(free.join)
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(c, "TIMEOUT", 0.2), \
+                mock.patch.object(c, "WAIT_TICK", 0.1):
+            self.assertEqual(c._here_await(job), "played")
+        self.assertGreater(c.LIMIT_BASE, c.TIMEOUT)
+
+    def test_input_starts_and_keeps_the_own_missed_one(self):
+        entry_id = self._missed("own", "Missed here.")
+        run = self._run("prompt", payload={"session_id": "own", "prompt": "shh"})
+        self.assertEqual(self._list()[0], ["Missed here."])
+        run = self._run("prompt", payload={"session_id": "own", "prompt": "/speak missed"})
+        reply = json.loads(run.stdout)
+        self.assertEqual(reply["decision"], "block")
+        self.assertIn("1 missed answer", reply["reason"])
+        self._until(lambda: self._silent(entry_id) == "", "not played")
+        self._to_the_end()
+        # The mode of the session stays as it was, and a real input clears up
+        self.assertFalse((self.tmp / "run" / "voicemill" / "mode").exists())
+        self._missed("own", "One more.")
+        self._run("prompt", payload={"session_id": "own", "prompt": "Keep going"})
+        self.assertEqual(self._list()[0], [])
+
+    def test_muted_or_already_running_starts_nothing(self):
+        self._missed("a", "One.")
+        (self.cache / "mute").touch()
+        run = self._run("missed")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("muted", run.stderr)
+        (self.cache / "mute").unlink()
+        self.wait.touch()
+        self._run("missed")
+        self._until(self._spoken, "nothing played")
+        run = self._run("missed")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("playing already", run.stderr)
+        self.wait.unlink()
+        self._to_the_end()
+        self.assertEqual(len(self._spoken()), 1)
+
+    def test_over_a_player_on_another_device(self):
+        # No device in use: the entry stays missed, with its old reason
+        entry_id = self._missed("a", "One.")
+        self.env["SPEAK_DEVICES"] = "does-not-exist.invalid"
+        self.env["PATH"] = str(self.tmp / "bin") + ":/usr/bin:/bin"
+        (self.tmp / "bin").mkdir()
+        ssh = self.tmp / "bin" / "ssh"
+        ssh.write_text("#!/bin/sh\nexit 255\n", encoding="utf-8")
+        ssh.chmod(0o755)
+        self._run("missed")
+        self._until(lambda: "silent" in self._log(), "the run did not end with silent")
+        self._to_the_end()
+        self.assertEqual((self._silent(entry_id), self._spoken()), ("muted", []))
+        # In use and played: ssh accepts the query and reads the sound
+        ssh.write_text("#!/bin/sh\ncase \"$*\" in *ioreg*) echo 1;; *) cat >/dev/null;; esac\n",
+                       encoding="utf-8")
+        self._run("missed")
+        self._until(lambda: self._silent(entry_id) == "", "not noted as heard")
+        self._to_the_end()
+
+    def _log(self) -> str:
+        paths = list(self.tmp.rglob("playback.log"))
+        return paths[0].read_text(encoding="utf-8") if paths else ""
 
 
 class MuteSwitch(unittest.TestCase):
@@ -4532,6 +4994,10 @@ class CoreInBundle(unittest.TestCase):
         status["breath"] = "on"
         self.assertFalse(claude_speak._service(0, json.dumps(status), "")[1])
         # A service before Stimmwerk v0.20.0 does not know the fields
+        text, problem = claude_speak._service(
+            0, '{"ok": true, "state": "ready", "pause": {"waiting": 1}}', "")
+        self.assertIn("paused", text)
+        self.assertFalse(problem)
         self.assertEqual(claude_speak._service(0, '{"ok": true, "state": "ready"}', ""),
                          ("Service ready", False))
 
@@ -4970,6 +5436,12 @@ class InterimSentence(unittest.TestCase):
     def test_limit_as_in_the_service(self):
         service = (SCRIPT.parents[2] / "tools" / "speech_service.py").read_text(encoding="utf-8")
         self.assertIn(f"\nINTERIM_MAX = {self.c.INTERIM_MAX}\n", service)
+
+    def test_half_an_emoji_in_the_interim_sentence(self):
+        run = self._run("interim", self._payload(
+            delta="Go \U0000d83d\n<!-- interim: I am taking \U0000d83d a look. -->"))
+        self.assertEqual((run.returncode, "Traceback" in run.stderr), (0, False), run.stderr)
+        self.assertTrue(self._call().endswith("I am taking a look."))
 
 
 class Setup(unittest.TestCase):
@@ -5432,7 +5904,10 @@ class Setup(unittest.TestCase):
                 (f'export SPEAK_DEVICES="here mb"; /old/.venv/bin/python {old} stop',
                  'export SPEAK_DEVICES="here mb"; '),
                 (f"cd /tmp && nice -n 5 /old/.venv/bin/python {old} stop", "cd /tmp && nice -n 5 "),
-                (f"(cd /tmp; /old/.venv/bin/python {old} stop)", "(cd /tmp; ")):
+                (f"(cd /tmp; /old/.venv/bin/python {old} stop)", "(cd /tmp; "),
+                # If the user checks a file themselves, that is not the guard
+                (f"[ -f /tmp/on ] || exit 0; /old/.venv/bin/python {old} stop",
+                 "[ -f /tmp/on ] || exit 0; ")):
             e = claude_speak.entry_parse("Stop", 0, 0, command)
             new = claude_speak.switched(e)
             self.assertIn(stays, new)
@@ -5485,6 +5960,57 @@ class Setup(unittest.TestCase):
         self.assertEqual([s["action"] for s in second["steps"] if s["event"] == "Stop"],
                          ["present"])
 
+    def test_wrong_subcommand_is_corrected(self):
+        # argparse passes over "Stop" quietly: the hook would run at every answer and never speak
+        for old, new, action in (
+                (f"SPEAK_LOUDER=6 {sys.executable} {SCRIPT} Stop",
+                 f"SPEAK_LOUDER=6 {sys.executable} {SCRIPT} stop", "corrected"),
+                (f"{sys.executable} {SCRIPT}", f"{sys.executable} {SCRIPT} stop", "corrected"),
+                (f"{sys.executable} {SCRIPT} stop", f"{sys.executable} {SCRIPT} stop",
+                 "guarded")):
+            with self.subTest(old=old):
+                self._write({"hooks": {"Stop": [{"hooks": [
+                    {"type": "command", "async": True, "command": old}]}]}})
+                for expected in (action, "present"):
+                    rc, result = self._json("register", "--apply")
+                    self.assertEqual(rc, 0, result)
+                    self.assertEqual([s["action"] for s in result["steps"]
+                                      if s["event"] == "Stop"], [expected])
+                hooks = json.loads(self.settings.read_text(encoding="utf-8"))["hooks"]
+                hook, = hooks["Stop"][0]["hooks"]
+                self.assertTrue(hook["command"].endswith(f"exit 0; {new}"), hook["command"])
+                self.assertTrue(hook["async"])
+                # StopFailure speaks like Stop and takes over its variables
+                self.assertEqual("SPEAK_LOUDER=6 " in hooks["StopFailure"][0]["hooks"][0][
+                    "command"], "SPEAK_LOUDER=6 " in old)
+
+    def test_wrong_subcommand_next_to_the_right_one(self):
+        # The right one stays with its prefix, no matter at which place it stands
+        wrong, right = (f"{v}{sys.executable} {SCRIPT} {u}"
+                        for v, u in (("", "Stop"), ("SPEAK_LOUDER=6 ", "stop")))
+        self._write({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": b} for b in (wrong, right)]}]}})
+        self.assertEqual(self._json("register", "--apply")[0], 0)
+        hook, = json.loads(self.settings.read_text(encoding="utf-8"))["hooks"]["Stop"][0]["hooks"]
+        self.assertTrue(hook["command"].endswith(right), hook["command"])
+
+    def test_wrong_subcommand_in_a_foreign_command_is_a_conflict(self):
+        for hook in ({"command": f"{sys.executable} {SCRIPT} Stop; echo ok"},
+                     {"command": sys.executable, "args": [str(SCRIPT), "Stop"]}):
+            with self.subTest(hook=hook):
+                text = self._write({"hooks": {"Stop": [{"hooks": [
+                    {"type": "command", **hook}]}]}})
+                rc, result = self._json("register", "--apply")
+                self.assertEqual((rc, len(result["conflicts"])), (1, 1), result)
+                self.assertEqual(self.settings.read_text(encoding="utf-8"), text)
+
+    def test_switch_corrects_the_subcommand(self):
+        self._write({"hooks": {"Stop": [{"hooks": [{"type": "command", "command":
+            "python3 /old/integrations/claude-code/claude_speak.py Stop"}]}]}})
+        self.assertEqual(self._json("register", "--switch", "--apply")[0], 0)
+        hook, = json.loads(self.settings.read_text(encoding="utf-8"))["hooks"]["Stop"][0]["hooks"]
+        self.assertTrue(hook["command"].endswith(f"{SCRIPT} stop"), hook["command"])
+
     def test_guard_takes_paths_as_written(self):
         # ~ and $HOME stay unquoted, otherwise the guard would check a path that never exists
         import claude_speak
@@ -5500,6 +6026,63 @@ class Setup(unittest.TestCase):
                          f"[ -x /p/python ] && [ -f {script} ] || exit 0; /p/python {script} stop")
         self.assertIsNone(claude_speak.with_guard(
             claude_speak.entry_parse("Stop", 0, 0, claude_speak.with_guard(old))))
+
+    def test_guard_finds_python_without_a_path_in_the_search_path(self):
+        # [ -x python3 ] checked a file in the directory of the project: the hook ended quietly,
+        # and the speech output stayed silent
+        import claude_speak
+        with tempfile.TemporaryDirectory() as t:
+            dir = Path(t).resolve()
+            script = dir / "integrations" / "claude-code" / "claude_speak.py"
+            python = dir / "bin" / "python3"
+            for file in (script, python):
+                file.parent.mkdir(parents=True)
+            script.touch()
+            python.write_text("#!/bin/sh\necho ran\n", encoding="utf-8")
+            python.chmod(0o755)
+            (dir / "empty").mkdir()
+            (dir / "environment").write_text(f"PATH={python.parent}\n", encoding="utf-8")
+            with_it, without = str(python.parent), str(dir / "empty")
+            for command, search_path, expected in (
+                    (f"python3 {script} stop", with_it, "ran\n"),
+                    (f"python3 {script} stop", without, ""),
+                    (f"SPEAK_REMOTE=mac 'python3' {script} stop", with_it, "ran\n"),
+                    # The guard of earlier versions is repaired
+                    (f"[ -x python3 ] && [ -f {script} ] || exit 0; python3 {script} stop",
+                     with_it, "ran\n"),
+                    # Only the command itself sets the search path, the guard does not see it
+                    (f"PATH={with_it} python3 {script} stop", without, "ran\n"),
+                    (f"export PATH={with_it}; python3 {script} stop", without, "ran\n"),
+                    (f". {dir}/environment; python3 {script} stop", without, "ran\n")):
+                with self.subTest(command=command, search_path=search_path):
+                    new = claude_speak.with_guard(
+                        claude_speak.entry_parse("Stop", 0, 0, command))
+                    run = subprocess.run(["/bin/sh", "-c", new], capture_output=True, text=True,
+                                         cwd=without, env={"PATH": search_path}, timeout=10)
+                    self.assertEqual((run.returncode, run.stdout, run.stderr),
+                                     (0, expected, ""), new)
+                    # The next run recognizes it and changes nothing any more
+                    e = claude_speak.entry_parse("Stop", 0, 0, new)
+                    self.assertEqual((e.script, e.subcommand), (str(script), "stop"))
+                    self.assertIsNone(claude_speak.with_guard(e))
+
+    def test_registering_twice_gives_one_entry(self):
+        # If the second run does not recognize the guard of the first, every answer would speak
+        # twice
+        for old in (f"python3 {SCRIPT} stop", f"PATH=/x:$PATH python3 {SCRIPT} stop",
+                    f"{SCRIPT} stop"):
+            with self.subTest(old=old):
+                self._write({"hooks": {"Stop": [{"hooks": [
+                    {"type": "command", "command": old}]}]}})
+                for action in ("guarded", "present"):
+                    rc, result = self._json("register", "--apply")
+                    self.assertEqual(rc, 0, result)
+                    self.assertEqual([s["action"] for s in result["steps"]
+                                      if s["event"] == "Stop"], [action])
+                groups = json.loads(self.settings.read_text(encoding="utf-8"))["hooks"]["Stop"]
+                commands = [h["command"] for g in groups for h in g["hooks"]]
+                self.assertEqual(len(commands), 1)
+                self.assertTrue(commands[0].endswith(f"exit 0; {old}"), commands[0])
 
     def test_entry_from_windows_is_recognized(self):
         # This is how register writes on Windows: python.exe and paths with /
@@ -5849,6 +6432,259 @@ class LetFinishSwitch(unittest.TestCase):
             self.assertEqual(speech_service.LET_FINISH_OFF, self.c.LET_FINISH_OFF)
             mock.patch.stopall()
             self.assertEqual(speech_service.LAST_PCM.parent, self.c.player_lock().parent)
+
+
+class HolderWithHeadphones(unittest.TestCase):
+    """The holder of the lock (LOCK_PY) with HEADPHONES_ONLY. Replaced are the query of Core Audio
+    (headphones.py, here two files) and ffmpeg: a program of the same name that ignores SIGTERM
+    like the real one when its device is gone."""
+
+    CHECKER = ("import os, sys, time\n"
+               "if sys.argv[1] == '--watch':\n"
+               "    while os.path.exists({there!r}):\n"
+               "        os.write(1, b'.'); time.sleep(0.05)\n"
+               "    sys.exit(1)\n"
+               "if {hangs}: time.sleep(30)\n"
+               "sys.stdout.write(open({device!r}).read())\n")
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.tmp = Path(tempfile.mkdtemp(prefix="headphones"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.dir = self.tmp / "dir"
+        self.dir.mkdir()
+        self.switch = self.dir / claude_speak.HEADPHONES_ONLY
+        self.switch.touch()
+        self.device, self.there = self.tmp / "device.json", self.tmp / "there"
+        self.there.touch()
+        self._device(True)
+        self.played, self.call = self.tmp / "played", self.tmp / "call"
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self._program("ffmpeg", f'cat > "{self.played}"')
+
+    def _program(self, name: str, content: str) -> None:
+        (self.bin / name).write_text(f'#!/bin/sh\necho "$*" > "{self.call}"\n{content}\n',
+                                     encoding="utf-8")
+        (self.bin / name).chmod(0o755)
+
+    def _device(self, headphones) -> None:
+        self.device.write_text(json.dumps({"name": "AirPods", "uid": "u-1", "index": 5,
+                                           "headphones": headphones}), encoding="utf-8")
+
+    def _holder(self, sound: bytes = b"PCM!", hangs: bool = False) -> subprocess.Popen:
+        checker = self.CHECKER.format(there=str(self.there), device=str(self.device), hangs=hangs)
+        code = self.c.LOCK_PY
+        for old, new in ((ascii(self.c.HEADPHONES_PY), repr(checker)),
+                         ("sys.platform == 'darwin'", "True"),
+                         (self.c.APP_PYTHON, "/does/not/exist"),
+                         (f"timeout={self.c.HEADPHONES_DEADLINE}", "timeout=1")):
+            self.assertIn(old, code)
+            code = code.replace(old, new)
+        holder = subprocess.Popen(
+            [sys.executable, "-c", code, str(self.dir / "player.lock"), "sh", "-c",
+             f'cat > /dev/null; touch "{self.tmp}/unbound"'], stdin=subprocess.PIPE,
+            env={**os.environ, "PATH": f"{self.bin}:/usr/bin:/bin"})
+
+        def end():
+            holder.kill()
+            holder.wait()
+            holder.stdin.close()
+        self.addCleanup(end)
+        holder.stdin.write(sound)
+        holder.stdin.flush()
+        return holder
+
+    def _rc(self, holder: subprocess.Popen) -> int:
+        holder.stdin.close()
+        return holder.wait(timeout=15)
+
+    def test_plays_bound_to_the_checked_device(self):
+        self.assertEqual(self._rc(self._holder()), 0)
+        self.assertEqual(self.played.read_bytes(), b"PCM!")
+        self.assertIn("-audio_device_index 5 ", self.call.read_text(encoding="utf-8"))
+        self.assertFalse((self.tmp / "unbound").exists())
+
+    def test_without_the_switch_the_usual_player(self):
+        self.switch.unlink()
+        self._device(False)
+        self.assertEqual(self._rc(self._holder()), 0)
+        self.assertTrue((self.tmp / "unbound").exists())
+
+    def _silent(self, **more) -> None:
+        self.assertEqual(self._rc(self._holder(**more)), self.c.HEADPHONES_RC)
+        self.assertFalse(self.call.exists() or (self.tmp / "unbound").exists())
+        self.assertFalse((self.dir / "last.pcm").exists())
+
+    def test_silent_when_in_doubt(self):
+        self._device(False)
+        self._silent()
+        for content in ("", "[]", "{}",
+                        '{"headphones": "yes", "uid": "u", "index": 1, "name": "x"}'):
+            with self.subTest(content=content):
+                self.device.write_text(content, encoding="utf-8")
+                self._silent()
+        self._device(True)
+        self._silent(hangs=True)
+        # If the device disappeared between the check and the start
+        self.there.unlink()
+        self._silent()
+
+    def test_without_a_bound_player_silent(self):
+        # ffplay or paplay cannot be bound to a device
+        (self.bin / "ffmpeg").unlink()
+        self._program("ffplay", "cat > /dev/null")
+        self._silent()
+
+    def test_checked_once_more_after_the_waiting(self):
+        # Another one holds the lock for minutes, meanwhile the AirPods are in their case
+        import fcntl
+        with open(self.dir / "player.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            holder = self._holder()
+            time.sleep(0.6)
+            self.assertIsNone(holder.poll())
+            self._device(False)
+        self.assertEqual(self._rc(holder), self.c.HEADPHONES_RC)
+        self.assertFalse(self.call.exists())
+
+    def test_without_headphones_it_does_not_wait_for_the_lock(self):
+        import fcntl
+        self._device(False)
+        with open(self.dir / "player.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._silent()
+
+    def _plays_and_hangs(self) -> subprocess.Popen:
+        self._program("ffmpeg", "trap '' TERM\nwhile :; do sleep 0.1; done")
+        holder = self._holder()
+        deadline = time.monotonic() + 10
+        while not self.call.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(self.call.exists())
+        return holder
+
+    def test_device_disappears_in_the_middle_of_the_sentence(self):
+        holder = self._plays_and_hangs()
+        self.there.unlink()
+        self.assertEqual(self._rc(holder), self.c.HEADPHONES_RC)
+
+    def test_stop_also_ends_a_hanging_player(self):
+        # Without that the holder would keep the lock, and nothing would sound on the device any more
+        holder = self._plays_and_hangs()
+        holder.terminate()
+        self.assertEqual(holder.wait(timeout=8), 143)
+
+
+class HeadphonesOnly(unittest.TestCase):
+    """headphones [on|off|device-on|device-off] [--json] and who else heeds the switch. The output
+    device is replaced by the test, the real query is checked by tests.test_headphones."""
+
+    def setUp(self):
+        import claude_speak
+        self.c = claude_speak
+        self.tmp = Path(tempfile.mkdtemp(prefix="headphones"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.dir = self.tmp / "voicemill"
+        self.device = {"name": "Box", "uid": "00-00-00-00-00-01:output", "headphones": False}
+        for target, name, value in ((claude_speak, "player_lock", lambda: self.dir
+                                     / "player.lock"),
+                                    (claude_speak, "headphones_read", self._read),
+                                    (claude_speak.sys, "platform", "darwin")):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _read(self):
+        if self.device is None:
+            return None
+        return {**self.device, "headphones": self.device["headphones"]
+                or self.c._headphones_confirmed(self.device["uid"])}
+
+    def _call(self, *arguments: str) -> tuple[int, dict]:
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+            try:
+                rc = self.c.headphones_command([*arguments, "--json"])
+            except SystemExit as e:
+                rc = e.code
+        return rc, json.loads(out.getvalue() or "{}")
+
+    def test_on_off_and_read(self):
+        off = {"headphones": False, "device": "Box", "present": False, "confirmed": False}
+        self.assertEqual(self._call(), (0, off))
+        self.assertEqual(self._call("on"), (0, {**off, "headphones": True}))
+        self.assertTrue((self.dir / "headphones-only").exists())
+        self.device = None
+        self.assertEqual(self._call("off"), (0, {**off, "device": "", "present": None}))
+        self.assertFalse((self.dir / "headphones-only").exists())
+        self.assertEqual(self._call("loud"), (2, {}))
+
+    def test_confirm_a_device_and_forget_it(self):
+        file = self.dir / self.c.HEADPHONES_DEVICES
+        self.dir.mkdir()
+        self.c._replace(file, b"others\n")
+        for _ in range(2):  # confirmed twice it stands there only once
+            rc, state = self._call("device-on")
+            self.assertEqual((rc, state["present"], state["confirmed"]), (0, True, True))
+        self.assertEqual(file.read_text(encoding="utf-8"),
+                         "others\n00-00-00-00-00-01:output\n")
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self._call("device-off")[1]["present"], False)
+        self.assertEqual(file.read_text(encoding="utf-8"), "others\n")
+        self.device = None
+        with self.assertLogs("claude_speak", "ERROR"):
+            self.assertEqual(self._call("device-on"), (1, {}))
+
+    def test_only_on_macos(self):
+        with mock.patch.object(self.c.sys, "platform", "linux"), \
+                self.assertLogs("claude_speak", "ERROR"):
+            self.assertEqual(self._call("on")[0], 1)
+        self.assertFalse((self.dir / "headphones-only").exists())
+
+    def test_same_names_as_headphones_py(self):
+        sys.path.insert(0, str(SCRIPT.parents[2] / "tools"))
+        import headphones
+        self.assertEqual(self.c.HEADPHONES_DEVICES, headphones.DEVICES)
+        self.assertIn("def is_headphones", self.c.HEADPHONES_PY)
+
+    def test_replay_history_and_missed_say_why(self):
+        self.assertIsNone(self.c.headphones_missing())
+        self._call("on")
+        (self.dir / "last.pcm").write_bytes(b"PCM")
+        entry = {"text": "Hello.", "voice": "colleague"}
+        with mock.patch.object(self.c, "service_paused", return_value=False), \
+                mock.patch.object(self.c, "player_command", return_value=["cat"]), \
+                mock.patch.dict(os.environ), \
+                mock.patch.object(self.c.subprocess, "Popen", side_effect=AssertionError), \
+                mock.patch.object(self.c, "render", side_effect=AssertionError), \
+                self.assertLogs("claude_speak", "ERROR") as logged:
+            self.assertEqual((self.c.replay(), self.c.history_play(entry)), (1, 1))
+            rc, sentence = self.c.missed_start()
+        self.assertEqual(sum("Box" in z for z in logged.output), 2)
+        self.assertEqual((rc, "Box" in sentence), (1, True))
+        self.device["headphones"] = True
+        self.assertIsNone(self.c.headphones_missing())
+
+    def test_check(self):
+        new = {"state": "ready", "headphones": {}}
+        module = mock.Mock()
+        module.soundsource_running.return_value = False
+        with mock.patch.object(self.c, "duck_module", return_value=module):
+            text, problem, notice = self.c._headphones_check(new)
+            self.assertIn("device-on", text)
+            self.assertEqual((problem, notice), (False, True))
+            self.assertIn("older", self.c._headphones_check({"state": "ready"})[0])
+            self.device["headphones"] = True
+            self.assertEqual(self.c._headphones_check(new), ("on, Box", False, False))
+            self.assertEqual(self.c._headphones_check({"state": "off"})[1:], (False, False))
+            module.soundsource_running.return_value = True
+            self.assertIn("SoundSource", self.c._headphones_check(new)[0])
+            self.device = None
+            self.assertEqual(self.c._headphones_check(new)[1:], (False, True))
+        with mock.patch.object(self.c, "HEADPHONES_PY", ""):
+            self.assertTrue(self.c._headphones_check(new)[1])
 
 
 class Microphone(unittest.TestCase):
@@ -6204,7 +7040,8 @@ class ProjectMute(unittest.TestCase):
                               env=self._env(env), timeout=30)
 
     def _call(self) -> str:
-        return self.log_file.read_text(encoding="utf-8") if self.log_file.exists() else ""
+        return (without_id(self.log_file.read_text(encoding="utf-8"))
+                if self.log_file.exists() else "")
 
     def _stop(self, dir: str, text: str = "<!-- speak: Hello. -->",
               env: dict | None = None) -> str:

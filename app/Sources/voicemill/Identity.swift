@@ -52,13 +52,17 @@ enum Identity {
     static let symbolProjects = "folder.badge.minus"
     static let symbolLetFinish = "ellipsis.bubble"
     static let symbolMicrophone = "mic.slash"
+    static let symbolHeadphones = "headphones"
     static let symbolMarker = "quote.bubble"
     static let symbolDuck = "music.note"
     static let symbolStock = "tray.full"
     static let symbolStockLast = "arrow.uturn.backward"
     static let symbolStockAll = "arrow.triangle.2.circlepath"
+    static let symbolPause = "pause"
+    static let symbolResume = "playpause"
     static let symbolStop = "stop"
     static let symbolReplay = "arrow.counterclockwise"
+    static let symbolMissed = "text.badge.checkmark"
     static let symbolHistory = "clock.arrow.circlepath"
     static let symbolVoice = "person.wave.2"
     static let symbolTempo = "metronome"
@@ -94,6 +98,9 @@ enum Identity {
     /// Switch of the pause while the microphone is busy, in the same directory (MICROPHONE in
     /// claude_speak.py and speech_service.py)
     static let microphoneFile = "microphone"
+    /// Switch "Speak only with headphones", in the same directory (HEADPHONES_ONLY in
+    /// claude_speak.py and speech_service.py)
+    static let headphonesOnlyFile = "headphones-only"
     /// Switch "Show the speech marker in apps", in the same directory (MARKER_SHOW in
     /// claude_speak.py)
     static let markerFile = "marker"

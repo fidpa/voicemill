@@ -7,15 +7,58 @@
 ![Python](https://img.shields.io/badge/Python-3.10%20to%203.12-blue?style=flat-square&logo=python&logoColor=white)
 ![Status](https://img.shields.io/badge/Status-Alpha-orange?style=flat-square)
 
-voicemill makes Claude Code talk. In conversation mode Claude adds a short version written for the ear to every answer, and a natural voice reads it aloud while the written answer with code and tables stays on screen. The speech is computed locally via Qwen3-TTS, on a Mac with Apple Silicon, on Linux with an NVIDIA graphics card or, still experimental, on Windows 11 with a graphics card that supports Vulkan: no cloud voice, no account, no cost. The same voices also turn books, articles, talk transcripts, scripts and your own notes into audiobooks as MP3.
+voicemill makes Claude Code talk. In conversation mode Claude adds a short version written for the ear to every answer, and a natural voice reads it aloud while the written answer with code and tables stays on screen. You hear when a long task is done, without watching the window.
+
+The speech is computed on your own computer via Qwen3-TTS, without a cloud voice and without an account for one. On a Mac with Apple Silicon there is an app for the menu bar. Linux with an NVIDIA graphics card works from the clone, as does, still experimental, Windows 11 with a graphics card that supports Vulkan. The same voices also turn books, articles and your own notes into audiobooks as MP3.
 
 https://github.com/user-attachments/assets/32332e69-bd7d-412e-826f-9ffc54afb0b8
 
 *Watch with sound: Claude fixes a failing test. The window shows the full answer with cause and fix, and the voice sums it up in three sentences.*
 
-voicemill is the English port of [Stimmwerk](https://github.com/fidpa/stimmwerk), which does the same for German text. The code follows Stimmwerk file by file; the parts that depend on the language (the read-aloud text, the rules for spoken answers, the voices) are written for English. [PORTING.md](PORTING.md) records which Stimmwerk version the port is based on and where it differs.
-
 > **Note to Claude:** Read this file in full before you start anything, and follow the section [Guide for Claude](#guide-for-claude) at the end. Everything you need to know about decisions and pitfalls is in this file.
+
+## Quick start
+
+### Let Claude Code speak (Mac app)
+
+You need a Mac with Apple Silicon, macOS 15 or newer, [Claude Code](https://claude.com/claude-code) and about 4 GB of free space.
+
+```bash
+brew tap fidpa/voicemill
+brew trust --tap fidpa/voicemill               # Homebrew 7 and later loads foreign taps only after this
+brew install --cask voicemill
+```
+
+Without Homebrew: download the DMG of the [latest release](https://github.com/fidpa/voicemill/releases/latest) and drag the app into the Applications folder; from the DMG it sets up nothing.
+
+1. **Open voicemill.** On the first start a window leads through the setup: it downloads about 3 GB of speech models once, plays a sample of the voice you choose and registers the hooks in Claude Code after asking.
+2. **Decide when it speaks.** "Every session speaks from the start" is switched on and costs about 1,000 tokens per session (measured in Stimmwerk). Without it, `/speak` turns the voice on in the session you are in.
+3. **Ask Claude Code something.** The first answer takes a few seconds longer because the model loads. "Shh" as the only input stops the voice, `/speak off` turns it off for the session.
+
+voicemill is in alpha. What has been tested, and on which computers, is under [Known limitations](#known-limitations) and [How it was tested](#how-it-was-tested). What the menu can do is under [Mac app for conversation mode](#mac-app-for-conversation-mode).
+
+**On Linux and Windows, or without the app,** the clone brings the same conversation mode: run `./setup.sh` as below, then follow [integrations/claude-code/](integrations/claude-code/README.md).
+
+### Make audiobooks (clone)
+
+The app does not make audiobooks, for them you need the clone and the programs under [Requirements](#requirements):
+
+```bash
+git clone https://github.com/fidpa/voicemill
+cd voicemill
+./setup.sh                                       # once, a few minutes
+./narrate.sh text.txt                            # -> text.mp3 next to it
+```
+
+Without Git it works too: download it on GitHub via "Code" and "Download ZIP" and unpack it.
+
+### With Claude
+
+Claude Code can also set up the clone for you. Put the folder wherever you like, open Claude Code in any folder and write:
+
+**"The folder `<path>/voicemill` contains voicemill, a local English text-to-speech tool for audiobooks. Read the README.md there and set it up for me."**
+
+Claude checks your Mac, sets everything up, asks about your texts and runs a listening test first. Only when you like it is the whole text narrated.
 
 ## Why voicemill exists
 
@@ -24,6 +67,8 @@ Claude Code answers in text, so following a long task means watching the window.
 If you want to listen to a longer text instead of reading it, you have two bad options. Cloud services sound good, but the text goes to someone else's server. Fast local speech engines such as Piper sounded wooden in the tests of the original project. And reading a PDF aloud as it is fails on footnotes, page numbers and abbreviations, whatever the voice.
 
 voicemill combines a natural voice that runs entirely on the Mac with a read-aloud text for English. The read-aloud text turns "e.g." into "for example" and "on 3 October" into "on the third of October", and leaves out what gets in the way when listening.
+
+voicemill is the English port of [Stimmwerk](https://github.com/fidpa/stimmwerk), which does the same for German text. The code follows Stimmwerk file by file; the parts that depend on the language (the read-aloud text, the rules for spoken answers, the voices) are written for English. [PORTING.md](PORTING.md) records which Stimmwerk version the port is based on and where it differs.
 
 ## Features
 
@@ -57,46 +102,25 @@ voicemill combines a natural voice that runs entirely on the Mac with a read-alo
 
 ## Requirements
 
+This list is for the clone. What the Mac app needs is under [Quick start](#quick-start).
+
 - **A Mac with Apple Silicon** (M1 or newer) **or Linux x86_64 with an NVIDIA card** (driver 580 or newer, RTX 20xx or newer, about 7 GB of free graphics memory, glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or newer, not RHEL 9 and not Alpine; Stimmwerk was tested on Ubuntu 24.04)
 - **Or Windows 11 x64** with a graphics card that supports Vulkan and 2.5 GB of free graphics memory, 8 GB of free main memory (measured 5.8 GB on Stimmwerk), [Git for Windows](https://git-scm.com/download/win) (Git Bash), Python 3.12 (`winget install Python.Python.3.12`) or uv (`winget install astral-sh.uv`), ffmpeg with ffplay (`winget install Gyan.FFmpeg`) and the Visual C++ runtime (`winget install Microsoft.VCRedist.2015+.x64`). There `setup.sh` also fetches llama.cpp (34 MB) and the model files (about 3 GB) and at the end measures how fast the card speaks.
 - **Space:** about 0.5 GB for the programs (on Linux 3.4 GB, both measured on Stimmwerk) and 3 GB for the speech models
 - **Internet for the download of the models** on the first run; after that everything also works without a network. With a network, voicemill asks for a newer state on macOS and Linux every time it loads the speech model, see [SECURITY.md](SECURITY.md#what-goes-to-the-network)
 - [Homebrew](https://brew.sh) with `ffmpeg` (`brew install ffmpeg`), for Word and Markdown files also `pandoc`; on Linux `sudo apt install ffmpeg libportaudio2 pandoc` (Fedora: `sudo dnf install ffmpeg-free portaudio pandoc`)
 - [uv](https://docs.astral.sh/uv/) (`brew install uv`, recommended, fetches Python itself) or Python 3.10 to 3.12 (`brew install python@3.12`)
-- Optional: [Claude Code](https://claude.com/claude-code) for the guided setup
+- [Claude Code](https://claude.com/claude-code) for conversation mode; for audiobooks optional, for the guided setup
 
-## Quick start
-
-```bash
-git clone https://github.com/fidpa/voicemill
-cd voicemill
-./setup.sh                                       # once, a few minutes
-./narrate.sh text.txt                            # -> text.mp3 next to it
-```
-
-Without Git it works too: download it on GitHub via "Code" and "Download ZIP" and unpack it.
-
-### With Claude
-
-Put the folder wherever you like. Then open Claude Code, in any folder, and write:
-
-**"The folder `<path>/voicemill` contains voicemill, a local English text-to-speech tool for audiobooks. Read the README.md there and set it up for me."**
-
-Claude checks your Mac, sets everything up, asks about your texts and runs a listening test first. Only when you like it is the whole text narrated.
+## Usage
 
 ### Mac app for conversation mode
 
-If all you want is for Claude Code to read its answers aloud, you do not need the clone. The app for the menu bar brings its own Python, needs neither Homebrew nor ffmpeg, loads the models on the first start and registers the hooks in Claude Code after asking. The menu has a slider for the volume of the voice (not of the Mac), Mute (also for a chosen duration), single projects muted for a while, Stop, Replay, History, Voice, Tempo and Sample, a pause while another program uses the microphone, a switch with a slider that makes music and videos of other programs quieter while voicemill speaks (resting while SoundSource runs), plus a switch that shows in apps such as T3 Code under the answer what is read aloud, and the stock of fixed announcements, from which approvals and questions sound without computing (single recordings can be recorded anew); the history renders earlier answers anew, also those that stayed silent, and with ⌥ reads the whole reply instead of the short version. Audiobooks are still made by the clone.
+The app for the menu bar brings its own Python and needs neither Homebrew nor ffmpeg to run. The menu has a slider for the volume of the voice (not of the Mac), Mute (also for a chosen duration), single projects muted for a while, Pause and Resume, Stop, Replay, Play missed answers, History, Voice, Tempo and Sample, a pause while another program uses the microphone, a switch with which voicemill speaks only through headphones, a switch with a slider that makes music and videos of other programs quieter while voicemill speaks (resting while SoundSource runs), plus a switch that shows in apps such as T3 Code under the answer what is read aloud, and the stock of fixed announcements, from which approvals and questions sound without computing (single recordings can be recorded anew); the history renders earlier answers anew, also those that stayed silent, and with ⌥ reads the whole reply instead of the short version.
 
-```bash
-brew tap fidpa/voicemill
-brew trust --tap fidpa/voicemill               # Homebrew 7 and later loads foreign taps only after this
-brew install --cask voicemill
-```
+If clone and app are on one Mac, the app uses the core the hooks point to. Details are in [app/README.md](app/README.md).
 
-Without Homebrew: download the DMG of the [latest release](https://github.com/fidpa/voicemill/releases/latest) and drag the app into the Applications folder; from the DMG it sets up nothing. Requirements: Apple Silicon, macOS 15 or newer, about 3 GB for the models. If clone and app are on one Mac, the app uses the core the hooks point to. Details are in [app/README.md](app/README.md).
-
-## Usage
+### Narrate texts and PDFs
 
 ```bash
 ./narrate.sh script.pdf                          # -> script_readaloud.txt and script.mp3
@@ -124,7 +148,7 @@ Let long texts run overnight. `caffeinate -i ./narrate.sh long-text.txt` keeps t
 
 **Timings:** `./narrate.sh -z text.json text.txt` writes next to the MP3, for every chunk, the text and the seconds in which it can be heard, plus voice, tempo, total duration and a checksum of the input text. The values are counted samples, not a recognition. At tempo 1.0 they are exact, otherwise divided by the tempo; in a sample of Stimmwerk on 2026-11-29 the total duration at 1.0 and 1.2 differed from the MP3 by 0.02 seconds. The file is written only after the finished MP3. From it you can build videos with the currently spoken text in the picture.
 
-**Checking chunks:** The model rolls every chunk anew; now and then one sounds like another speaker or contains a wrong word. `--check-voice 0.95` compares every chunk from 1.5 seconds on with the reference of the voice and makes it anew up to three times if it differs. The value 0.95 was measured in Stimmwerk with a single cloned German voice (196 chunks, 2026-12-26) and can differ for other voices. With English text all chunks of `narrator` (180) and `colleague` (90) lay at 0.987 or higher (2026-12-27), so 0.95 rejected none of them. In a blind listening test with that voice all five chunks below 0.95 sounded foreign, plus one at 0.959; 0.96 catches that one too and speaks about 2 instead of 0.7 of 100 chunks anew. `--check-command PROGRAM` calls a program of your own per chunk with the WAV and a file with the text, such as a speech recognizer. If a chunk stays flagged, `narrate.sh` takes the best version and reports it.
+**Checking chunks:** The model rolls every chunk anew; now and then one sounds like another speaker or contains a wrong word. `--check-voice 0.95` compares every chunk from 1.5 seconds on with the reference of the voice and makes it anew up to three times if it differs. The value 0.95 was measured in Stimmwerk with a single cloned German voice (196 chunks, 2026-12-26) and can differ for other voices. With English text all chunks of `narrator` (180) and `colleague` (90) lay at 0.987 or higher (2026-12-27), so 0.95 rejected none of them. In a blind listening test with that voice all five chunks below 0.95 sounded foreign, plus one at 0.959; 0.96 catches that one too and speaks about 2 instead of 0.7 of 100 chunks anew. With women's voices the measure detects less: against a German woman's voice of Stimmwerk, a man's voice reached up to 0.965 and another woman's voice up to 0.988 (2026-12-28). `--check-command PROGRAM` calls a program of your own per chunk with the WAV and a file with the text, such as a speech recognizer. If a chunk stays flagged, `narrate.sh` takes the best version and reports it.
 
 ### Command overview
 

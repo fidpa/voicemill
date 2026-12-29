@@ -28,8 +28,8 @@ does not (measured on Stimmwerk, 2026-12-05).
 - The service locks before it computes the first sentence, about 2.5 s before the first audio
   (measured on Stimmwerk, 2026-12-05). For it the watch therefore waits LEAD_IN seconds, unless the
   first audio is already with the player: then PLAYING is in the lock file, and it ducks at once.
-- Silent means: the service holds the lock in the pause while the microphone is busy
-  (microphone_busy in speech_service.state), or a holder with a PID holds it longer than
+- Silent means: the service holds the lock in a pause (microphone_busy or pause in
+  speech_service.state), or a holder with a PID holds it longer than
   LOCK_AGE: that one hangs (broken connection) and releases it only when someone else wants to
   play.
 - Back only after RUN_ON seconds without sound, so that the music does not pump between a
@@ -170,7 +170,9 @@ BACKUP = "duck.soundsource"
 BACKUP_LOCK = "duck.soundsource.lock"
 LOCK_HOLDER = "service"  # as in speech_service.py: the service writes a word instead of a PID
 PLAYING = "playing"  # as LOCK_PLAYING in speech_service.py: the first audio is with the player
-MICROPHONE_BUSY = "microphone_busy"  # field of the state file in the pause for a busy microphone
+# Fields of the state file in the pause for a busy microphone and in the one by hand
+MICROPHONE_BUSY = "microphone_busy"
+PAUSE_BY_HAND = "pause"
 
 RC_ALREADY_RUNNING = 3
 
@@ -1160,7 +1162,8 @@ class Watch:
             return False, ""
         parts = content.split()
         if parts[:1] == [LOCK_HOLDER]:
-            return MICROPHONE_BUSY not in (self.state_source() or {}), content
+            state = self.state_source() or {}
+            return MICROPHONE_BUSY not in state and PAUSE_BY_HAND not in state, content
         if len(parts) >= 2 and parts[0].isdigit():
             try:
                 if self.wall_clock() - float(parts[1]) > LOCK_AGE:

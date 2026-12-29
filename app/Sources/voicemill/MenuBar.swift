@@ -40,6 +40,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
                                             Identity.symbolLetFinish)
     private lazy var microphoneEntry = entry(Texts.microphone, #selector(microphoneToggle),
                                              Identity.symbolMicrophone)
+    private lazy var headphonesEntry = entry(Texts.headphones, #selector(headphonesToggle),
+                                             Identity.symbolHeadphones)
+    /// Visible only while the switch is on and the output device does not report itself as
+    /// headphones
+    private lazy var headphonesDeviceEntry = entry(Texts.headphonesDevice(""),
+                                                   #selector(headphonesDeviceToggle))
     private lazy var markerEntry = entry(Texts.marker, #selector(markerToggle),
                                          Identity.symbolMarker)
     private lazy var stockEntry = entry(Texts.stockOn, #selector(stockToggle),
@@ -74,6 +80,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private lazy var quitServiceEntry = entry(Texts.quitService, #selector(quitService),
                                               Identity.symbolQuitService)
     private lazy var logEntry = entry(Texts.openLog, #selector(openLog), Identity.symbolLog)
+    /// "Pause" or "Resume", depending on the state file of the service
+    private lazy var pauseEntry = entry(Texts.pause, #selector(pauseToggle),
+                                        Identity.symbolPause)
+    /// Play missed answers; the title names the count from missed --json
+    private lazy var missedEntry = entry(Texts.missed(nil), #selector(missed),
+                                         Identity.symbolMissed)
     private let historyMenu = NSMenu()
     /// History read last (history --json): the menu shows it right away and rebuilds the
     /// submenu only when something changed; otherwise the entries would jump under the mouse
@@ -168,8 +180,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(submenu(projectsEntry, projectsMenu, Identity.symbolProjects))
         projectsFill()
         menu.addItem(.separator())
+        menu.addItem(pauseEntry)
         menu.addItem(entry(Texts.stop, #selector(stop), Identity.symbolStop))
         menu.addItem(entry(Texts.replay, #selector(replay), Identity.symbolReplay))
+        menu.addItem(missedEntry)
         menu.addItem(submenu(NSMenuItem(title: Texts.history, action: nil, keyEquivalent: ""),
                              historyMenu, Identity.symbolHistory))
         historyFill()
@@ -181,6 +195,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
         letFinishEntry.toolTip = Texts.letFinishHelp
         menu.addItem(letFinishEntry)
         menu.addItem(microphoneEntry)
+        headphonesEntry.toolTip = Texts.headphonesHelp
+        menu.addItem(headphonesEntry)
+        headphonesDeviceEntry.toolTip = Texts.headphonesDeviceHelp
+        headphonesDeviceEntry.isHidden = true
+        menu.addItem(headphonesDeviceEntry)
         menu.addItem(duckEntry)
         let row = duckLevelEntry()
         duckLevelRow = row
@@ -326,6 +345,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     private func symbolSet() {
         item.button?.image = Symbol.organPipes(state.phase, mute: state.mute,
+                                               noHeadphones: state.headphonesMissing,
                                                failing: state.failing,
                                                solo: state.soloUntil != nil)
     }
@@ -338,10 +358,15 @@ final class MenuBar: NSObject, NSMenuDelegate {
         if !volumeRunning {
             volumeSlider.integerValue = ServiceState.volumeRead()
         }
+        pauseEntry.title = state.paused ? Texts.resume : Texts.pause
+        pauseEntry.toolTip = state.paused ? nil : Texts.pauseHelp
+        MenuBar.symbol(pauseEntry, state.paused ? Identity.symbolResume : Identity.symbolPause)
         muteEntry.state = state.mute ? .on : .off
         muteEntry.title = state.muteUntil.map(Texts.muteUntil) ?? Texts.mute
         letFinishEntry.state = ServiceState.letFinishOn() ? .on : .off
         microphoneEntry.state = ServiceState.microphoneOn() ? .on : .off
+        headphonesEntry.state = ServiceState.headphonesOnlyOn() ? .on : .off
+        headphonesRead()
         markerEntry.state = ServiceState.markerOn() ? .on : .off
         stockEntry.state = ServiceState.stockOn() ? .on : .off
         // The switch may also have changed in the terminal
@@ -365,7 +390,43 @@ final class MenuBar: NSObject, NSMenuDelegate {
         projectsFill()
         projectsRead()
         historyRead()
+        missedRead()
         ServiceState.status { [weak self] status in self?.statusLineSet(status) }
+    }
+
+    // MARK: Missed answers
+
+    /// Reads in the background how many answers were missed. Without missed ones the entry is
+    /// gray. If the list is not readable, it stays clickable: the click then reports the reason
+    private func missedRead() {
+        hook(["missed", "--json"]) { run in
+            let json = run.json
+            guard let list = json["entries"] as? [[String: Any]] else {
+                self.missedEntry.title = Texts.missed(nil)
+                self.missedEntry.toolTip = run.rc == 0 ? Texts.missedCoreTooOld
+                    : run.message
+                self.missedEntry.action = #selector(self.missed)
+                return
+            }
+            let running = json["running"] as? Bool == true
+            self.missedEntry.title = running ? Texts.missedRunning
+                : Texts.missed(list.count)
+            self.missedEntry.toolTip = Texts.missedHelp(
+                skipped: json["skipped"] as? Int ?? 0)
+            self.missedEntry.action = running || list.isEmpty ? nil
+                : #selector(self.missed)
+        }
+    }
+
+    /// A new core always says a sentence; a core without the command ends silently with 0
+    @objc private func missed() {
+        hook(["missed"]) { run in
+            if run.rc != 0 {
+                self.report(Texts.errorTitle, run.message)
+            } else if run.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.report(Texts.errorTitle, Texts.missedCoreTooOld)
+            }
+        }
     }
 
     // MARK: History
@@ -792,6 +853,16 @@ final class MenuBar: NSObject, NSMenuDelegate {
            let busy = microphone["busy"] as? [String], !busy.isEmpty {
             phase = Texts.servicePaused(busy)
         }
+        // Only with headphones, and none are there: otherwise that looks like a defect
+        if let headphones = status["headphones"] as? [String: Any],
+           headphones["on"] as? Bool == true, headphones["present"] as? Bool == false {
+            phase = Texts.headphonesMissing
+        }
+        // The pause by hand comes first: only that one the user ends
+        if let pause = status["pause"] as? [String: Any] {
+            phase = Texts.servicePausedByHand(waiting: pause["waiting"] as? Int ?? 0,
+                                              questions: pause["questions"] as? Int ?? 0)
+        }
         // A failing or hanging audio output comes first: every reply that should play here stays
         // silent. An older core does not know the field
         var help = ""
@@ -914,6 +985,41 @@ final class MenuBar: NSObject, NSMenuDelegate {
             if run.json["microphone"] is Bool { return }
             self.report(Texts.errorTitle,
                         run.rc != 0 ? run.message : Texts.microphoneCoreTooOld)
+        }
+    }
+
+    /// Speak only with headphones on or off; menuWillOpen reads the check mark from the file
+    @objc private func headphonesToggle() {
+        headphonesCall(ServiceState.headphonesOnlyOn() ? "off" : "on")
+    }
+
+    /// Remember the current output device as headphones or forget it again
+    @objc private func headphonesDeviceToggle() {
+        headphonesCall(headphonesDeviceEntry.state == .on ? "device-off" : "device-on")
+    }
+
+    private func headphonesCall(_ action: String) {
+        hook(["headphones", action, "--json"]) { run in
+            if run.json["headphones"] is Bool { return }
+            self.report(Texts.errorTitle,
+                        run.rc != 0 ? run.message : Texts.headphonesCoreTooOld)
+        }
+    }
+
+    /// Asks where the sound would go now only while the switch is on
+    private func headphonesRead() {
+        guard ServiceState.headphonesOnlyOn() else {
+            headphonesDeviceEntry.isHidden = true
+            return
+        }
+        hook(["headphones", "--json"]) { run in
+            let json = run.json
+            let confirmed = json["confirmed"] as? Bool == true
+            let device = json["device"] as? String ?? ""
+            self.headphonesDeviceEntry.title = Texts.headphonesDevice(device)
+            self.headphonesDeviceEntry.state = confirmed ? .on : .off
+            self.headphonesDeviceEntry.isHidden = device.isEmpty
+                || !(confirmed || json["present"] as? Bool == false)
         }
     }
 
@@ -1076,6 +1182,17 @@ final class MenuBar: NSObject, NSMenuDelegate {
             self.item.menu?.cancelTracking()
             let text = run.rc != 0 ? run.message : Texts.volumeCoreTooOld
             DispatchQueue.main.async { self.report(Texts.errorTitle, text) }
+        }
+    }
+
+    /// A new core always says a sentence; a core without the command ends silently with 0
+    @objc private func pauseToggle() {
+        hook(["key-pause"]) { run in
+            if run.rc != 0 {
+                self.report(Texts.errorTitle, run.message)
+            } else if run.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.report(Texts.errorTitle, Texts.pauseCoreTooOld)
+            }
         }
     }
 

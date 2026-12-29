@@ -27,6 +27,11 @@ final class ServiceState {
     /// Whether coreaudiod hangs (hung under core_audio in the state file); nil: unknown, no
     /// service or one that does not know the field
     private(set) var coreAudioHung: Bool?
+    /// Pause by hand (pause in the state file); the one for a busy microphone does not count
+    private(set) var paused = false
+    /// Speak only with headphones applies and none are there (headphones_missing); without a
+    /// service no
+    private(set) var headphonesMissing = false
     private(set) var mute = false
     /// End of the deadline of the mute switch; nil without a deadline or when not muted
     private(set) var muteUntil: Date?
@@ -58,6 +63,8 @@ final class ServiceState {
     func read() {
         var new = Phase.off
         var newFailing = false
+        var newPaused = false
+        var newNoHeadphones = false
         var newCoreAudio: Bool?
         let file = Identity.serviceDir.appendingPathComponent(Identity.stateFile)
         if let data = try? Data(contentsOf: file),
@@ -71,15 +78,20 @@ final class ServiceState {
             default: new = .off
             }
             newFailing = object["output_failing"] is [String: Any]
+            newPaused = object["pause"] is [String: Any]
+            newNoHeadphones = object["headphones_missing"] as? Bool == true
             newCoreAudio = (object["core_audio"] as? [String: Any])?["hung"] as? Bool
         }
         let (newMute, newUntil) = ServiceState.muteRead()
         let newSolo = ServiceState.soloRead()
         deadlineSet([newUntil, newSolo].compactMap { $0 }.min())
-        if new != phase || newFailing != failing || newCoreAudio != coreAudioHung
-            || newMute != mute || newUntil != muteUntil || newSolo != soloUntil {
+        if new != phase || newFailing != failing || newPaused != paused
+            || newNoHeadphones != headphonesMissing
+            || newCoreAudio != coreAudioHung || newMute != mute || newUntil != muteUntil || newSolo != soloUntil {
             phase = new
             failing = newFailing
+            paused = newPaused
+            headphonesMissing = newNoHeadphones
             coreAudioHung = newCoreAudio
             mute = newMute
             muteUntil = newUntil
@@ -148,6 +160,12 @@ final class ServiceState {
     static func microphoneOn() -> Bool {
         FileManager.default.fileExists(
             atPath: Identity.muteDir.appendingPathComponent(Identity.microphoneFile).path)
+    }
+
+    /// Speak only with headphones on: the file is there (headphones_only_on in the hook script)
+    static func headphonesOnlyOn() -> Bool {
+        FileManager.default.fileExists(
+            atPath: Identity.muteDir.appendingPathComponent(Identity.headphonesOnlyFile).path)
     }
 
     /// Show the speech marker in apps on: the file is there (marker_show_on in the hook script)

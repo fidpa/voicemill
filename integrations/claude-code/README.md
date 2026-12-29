@@ -77,11 +77,13 @@ stays. Running sessions usually take over changed hooks at once
 Registered are the Python and the script of this installation, with a guard in front: if one of
 the two is missing, say after deleting or moving the directory, the hook ends quietly instead of
 reporting an error with every input. Own entries without this guard, say registered by hand,
-get it afterwards; the command behind it stays as it is. Other hooks and fields such as `async`
-stay as they are.
-`--switch` replaces only Python and script in a foreign entry; a prefix such as
-`SPEAK_DEVICES='here macbook'`, an `env` or `cd x &&` in front and the subcommand stay. If two
-entries stand there for the same event, one stays, otherwise every answer would speak twice.
+get it afterwards; the command behind it stays as it is. If `python3` stands there without a path,
+the guard looks for it in the search path. A wrong subcommand, such as `Stop` instead of `stop`, is
+corrected; if the entry calls something else as well, `register` reports it as a conflict. Other
+hooks and fields such as `async` stay as they are. `--switch` replaces Python and script in a foreign
+entry and corrects the subcommand too; a prefix such as `SPEAK_DEVICES='here macbook'`, an `env` or
+`cd x &&` in front stay. If two entries stand there for the same event, one stays, otherwise every
+answer would speak twice.
 `unregister` (also only with `--apply`) takes the entries and the link of this installation out
 again. An entry that calls something besides this script (`afplay x && … stop`) neither command
 removes; they report it as a conflict.
@@ -309,6 +311,9 @@ takes over the next start.
 | Stop hearing one project for a while, keep hearing the others | `/speak mute project 30m` for the project of this session, back with `/speak unmute project`; in the Mac app the menu "Projects". Questions, approvals and aborts come through, see below |
 | Hear only one project for a while, new ones stay silent too | `/speak solo 2h` in a session of this project, `/speak solo` in another one adds its project; back with `/speak solo off`. In the Mac app ⌥ in the menu "Projects". From all other projects everything stays silent, including questions, see below |
 | Hear the last answer in full, say when you are not at the screen | `/speak full`: Claude speaks it once in detail, up to about 600 words, tables as sentences; the mode stays. In mode off, in file mode, on a muted device or project only the hook answers. Without a turn of Claude: `replay --full` (see history) or in the Mac app ⌥ in the menu "History" |
+| Hear what you missed while you were away or the device was muted | `/speak missed` or "Play missed answers" in the Mac app; "Shh" or Stop ends it entirely, see History |
+| Pause briefly and listen on later | `claude_speak.py key-pause` as a keyboard shortcut or "Pause" in the Mac app, see Pause by hand |
+| Hear something only when you wear headphones, say in the office | `claude_speak.py headphones on` or "Speak only with headphones" in the Mac app; back with `headphones off`, see Only with headphones |
 | Ask further | just type: the running answer finishes speaking, the next one follows |
 | Questions of other sessions should interrupt a running answer | `claude_speak.py let-finish off` or switch off "Let answers finish" in the Mac app; back with `let-finish on`. The default is on, see below |
 | The voice stays silent and the reason is unclear | `/voicemill-debug` (linked as above under 3.): checks mute switch, microphone pause, output and service, restarts a hanging service and names the cause |
@@ -690,6 +695,17 @@ streaming. The
 service attenuates the breath while streaming too; for that it holds back 0.6 s, so that a
 breath that reaches over a block boundary is detected as a whole.
 
+**Foreign voice:** Now and then the model speaks a sentence with another speaker. The service
+therefore compares the first 1.5 s of every sentence with the recording of the voice and computes the
+sentence anew before anything is audible, at most twice. A rejected start costs one to two seconds,
+otherwise the first sound comes as early as without the comparison (measured in Stimmwerk on a Mac
+mini M4 Pro, 2026-12-28). If all three versions sound foreign, it plays the last one and leaves the
+voice unchecked until it restarts; the log says so. Not detected are a very similar voice (such as
+`coworker` instead of `coworker-young`), a change in the middle of a sentence and sentences shorter
+than 1.5 s. On Windows there is no comparison. The limits come from German voices. With the seven
+English voices none of 336 correct sentences was rejected; against `colleague` a sentence of another
+voice was detected in 97 % of the cases, against `narrator` in 72 % (2026-12-29).
+
 **Volume:** The German voices of Stimmwerk were at about −21 LUFS, music on streaming services
 is at about −14 LUFS. With 8 dB the German `marketing.wav` was at −14.0 LUFS (measured on
 2026-11-26). The English voices are not measured yet. If the voice still gets lost next to loud
@@ -915,7 +931,7 @@ places, the prefix of the stop hook also counts for the stop word.
 
 ## Keyboard shortcuts: stop, replay and mute
 
-Three commands for keyboard shortcuts on the device that plays. They read no stdin and need only
+Commands for keyboard shortcuts on the device that plays. They read no stdin and need only
 `python3` (from 3.9) and a clone of this repo on the device:
 
 | Command | Effect |
@@ -923,6 +939,8 @@ Three commands for keyboard shortcuts on the device that plays. They read no std
 | `python3 <REPO>/integrations/claude-code/claude_speak.py key-stop` | ends what is playing on this device: the player that holds the lock and, where the service runs, its own playback. Waiting answers stay |
 | `python3 <REPO>/integrations/claude-code/claude_speak.py replay` | plays the last answer this device played once more, under the same lock; returns at once. Not on a muted device. Older answers: history (below) |
 | `python3 <REPO>/integrations/claude-code/claude_speak.py replay --full` | reads out the whole newest answer in the history, prepared for listening (history, below); on the computer that runs Claude Code |
+| `python3 <REPO>/integrations/claude-code/claude_speak.py key-pause` | pauses what the service of this device is playing and what waits there, and speaks on the next time (Pause by hand, below) |
+| `python3 <REPO>/integrations/claude-code/claude_speak.py missed` | plays one after another what stayed silent (history, below); on the computer that runs Claude Code. Returns at once |
 | `python3 <REPO>/integrations/claude-code/claude_speak.py key-mute` | flips the mute switch like `/speak mute` and `/speak unmute`, depending on whether this device is muted right now (an expired deadline counts as unmuted), and prints the message. It mutes with `SPEAK_MUTE_DURATION` from the settings file, otherwise without a deadline. With a duration (`key-mute 30m`, `key-mute until 17:30`, as with `/speak mute`) it always mutes, with this deadline from now on; what is not a duration switches nothing and ends with exit 2. It reads the devices from the settings file and from `settings.json`; ssh must go through without a prompt |
 
 The volume of this device is set by
@@ -1136,8 +1154,9 @@ settings file, and the service reads it anew with every query. `com.rogueamoeba.
   pause; nobody asks there. The same holds for a player that plays here but whose sound
   another computer computed, as long as the pause is not running already.
 - During the pause the whole queue waits, also answers that never play here (`/speak file`,
-  answers for another device), and "Replay" waits for the lock. Answers that wait longer than 5
-  minutes expire, questions after 30 minutes; their text stays in the history.
+  answers for another device), and "Replay" refuses. Answers that wait longer than 5 minutes
+  expire, questions after 30 minutes, answers for another device after two to three. They count as
+  missed, `missed` plays them.
 - Another computer whose player waits for the lock gives up after its own deadline, about two
   to three minutes. If the pause ends just before, the answer aborts in the middle of a
   sentence.
@@ -1148,6 +1167,68 @@ settings file, and the service reads it anew with every query. `com.rogueamoeba.
   because `corespeechd` holds the input permanently for "Hey Siri".
 - If Core Audio hangs (seen after disconnecting AirPods), the pause ends after 5 s without an
   answer, and the service speaks on without a query.
+
+## Pause by hand
+
+`python3 <REPO>/integrations/claude-code/claude_speak.py key-pause` or "Pause" in the menu of the
+Mac app pauses what the speech service of this device is playing and what waits there. The same
+command or "Resume" speaks on, starting the begun sentence from the start. If a question is waiting,
+it comes first. From a terminal, `./speak.sh --pause` and `--resume` work too.
+
+- If nothing is playing or waiting, the command says so and switches nothing. The same holds while
+  another computer plays here: its sound is already in the player.
+- Stop and "Shh" discard the paused answer during the pause. The pause stays, otherwise the next
+  session would start speaking at once. Mute discards everything that waits and ends the pause. What
+  it discards counts as missed.
+- After 30 minutes a forgotten pause ends. The waiting answers then expire and count as missed. Per
+  session only the youngest open question or approval sounds, that of a subagent separately from that
+  of the main thread.
+- Answers that this device computes for another one wait too. After two to three minutes they expire
+  and stand in the history of the sending session as missed.
+- "Replay" and `missed` refuse during the pause. If it begins while missed answers are playing, they
+  go on afterwards.
+- `./speak.sh --quit` discards the pause along with everything that waits.
+- The pause exists only where the service itself plays, so not on a device that only plays and not on
+  Windows. The media key of the keyboard keeps controlling the music.
+
+## Only with headphones
+
+`python3 <REPO>/integrations/claude-code/claude_speak.py headphones on` or "Speak only with
+headphones" in the Mac app (macOS only, off by default). While the switch is on, something sounds on
+this Mac only if the audio ends up on headphones. Otherwise everything stays silent, including
+questions and approvals. What stayed silent counts as missed and can be played later. `headphones`
+without an argument names the state and the output device, with `--json` for the Mac app.
+
+- The switch is the file `~/.cache/voicemill/headphones-only` and applies only to the device on which
+  it lies. It works from the next answer on; what is already playing plays to the end.
+- What counts is the device that macOS uses as output, not whether headphones are plugged in
+  somewhere. Headphones are whatever reports itself as such to Core Audio. Stimmwerk checked AirPods
+  Pro and a cable in the headphone jack of a desktop Mac (macOS 27.3, 2026-12-29). Bluetooth alone is
+  not enough, speakers and cars use it too.
+- If your headphones do not report themselves as such, choose them as output and confirm them with
+  `headphones device-on` or in the Mac app with "… is a pair of headphones"; `device-off` takes it
+  back. The list lies with mode 600 in `~/.cache/voicemill/headphones-devices`; with Bluetooth it
+  contains the address of the device.
+- If you disconnect the headphones in the middle of an answer, the sound does not move to the
+  speaker. The answer ends and counts as missed.
+- If the output device cannot be determined, it stays silent.
+
+**Limits:**
+
+- AirPods that lie next to your ear stay connected, and the answer plays in them. Even in the closed
+  case they speak on until macOS disconnects them. If the answer plays to the end there, it counts as
+  played.
+- SoundSource can redirect voicemill to another device. The switch does not see that, `check` points
+  it out.
+- Answers that another computer plays here over ssh are checked by this device only if that computer
+  has a version with the switch. An older one plays all the same. This device needs `python3` and
+  `ffmpeg` or the Mac app; with `ffplay` alone it stays silent.
+- So far the switch was checked only in Stimmwerk, on a desktop Mac, not yet in voicemill itself and
+  not on a laptop.
+
+**The service follows the output device**, also without the switch: if you connect AirPods or choose
+another output in macOS, it speaks the next answer there. A running one stays where it is. With
+`SPEAK_OUTPUT` it stays with the device named there.
 
 ## History: earlier answers once more
 
@@ -1184,6 +1265,7 @@ into "read in full", or into "short version only" where the whole answer is miss
 | `claude_speak.py replay N` | renders entry N anew (1 is the newest) |
 | `claude_speak.py replay --id ID` | renders the entry with this ID anew |
 | `claude_speak.py replay --full [N \| --id ID]` | reads out the whole answer of the entry, without N that of the newest; if it is missing there, the command says so instead of taking an older one |
+| `claude_speak.py missed [--json]` | plays the missed answers, see below; with `--json` only the list |
 | `claude_speak.py history --delete` | deletes the whole history |
 
 What plays is not the sound of back then but the text rendered anew: with the voice of the
@@ -1193,6 +1275,21 @@ word the same. An aborted answer thus comes complete. It plays through the devic
 an answer, so on the device used last, and with a click in the menu that is this one. Mute
 applies here too, stop word and `key-stop` abort. On Windows the history works as well, only
 `replay` without an argument does not.
+
+**Playing missed answers.** `missed` plays the last answer of every session if it stayed silent
+because no device was in use, the device was muted or no headphones were there, or if it expired in a
+pause. The oldest comes first; "From project X." stands before each one, and the number of answers
+before the first.
+
+- A session drops out as soon as you have entered something there or heard a newer answer, and also
+  after twelve hours. The answer stays in the history.
+- Projects you muted or hid by solo are left out. The command and the tooltip in the Mac app say how
+  many those are.
+- Stop, "Shh" and mute end the playback of missed answers entirely. Only what played to the end counts
+  as heard afterwards.
+- What was missed on another computer is not included, because it stands only in the history there.
+  Answers without a speech marker and the announcements of questions and approvals are not included
+  either.
 
 The history lies in `~/.cache/voicemill/history/` on the computer that runs Claude Code, one
 file per answer with mode 600, the directory with 700. What is older than seven days is deleted
@@ -1268,6 +1365,7 @@ under `env`, over that those before the command of the stop hook. Per line it re
 | `Mute` | as a notice every muted device, since when and until when, and an expired deadline whose file still lies there; as a notice every muted project with its deadline (only on the device that computes), as an error an unreadable `muted-projects`; as a notice a running solo with its deadline and projects, as an error an unreadable `solo-projects`; as an error a `SPEAK_MUTE_DURATION` in the file that is not a duration, as a notice one in `settings.json`, where it does not apply |
 | `Volume` | as a notice a volume of this device below 100 %, at 0 % with "so silent" |
 | `Microphone` | only with `microphone on`: whether the service here has paused right now and because of which program, otherwise what `microphone.py` reports; as a notice where the pause does not work (no own service, no macOS 14.2 or later) or a running service does not know it yet; as an error a core without `microphone.py` |
+| `Headphones` | only with `headphones on`: the output device; as a notice when it is not a pair of headphones or cannot be determined and everything therefore stays silent, when SoundSource is running or when the running service does not know the switch yet; as an error a core without `headphones.py` |
 | `Let finish` | only as a notice: with `let-finish off`, that questions and approvals interrupt running answers, or that the switch has no effect here because no service of its own plays; with `let-finish on`, that the running service is older and still interrupts |
 | `Ducking` | only with `duck on`, as a notice: how loud other sounds stay while speaking and whether the Mac app ducks right now; without a running watch, that it works only with the app; with SoundSource running, that it rests and why; outside macOS, that it does not work there |
 | `Marker` | only with `marker on`: that the speech marker appears as a quote line in apps, as a notice if the hook MessageDisplay is missing |
@@ -1318,7 +1416,9 @@ and writes moments in milliseconds:
   with its reason and buffer level, first audible sound at the DAC (`sound_ms`) and the silence
   at the start of the sound. Plus `first_streamed`, the compute time per second of audio by which
   the service decides on streaming (`stream_factor`), the starts of the player (`starts`, more
-  than one means an underrun) and the time without sound after it (`gaps_ms`). If the service waits
+  than one means an underrun) and the time without sound after it (`gaps_ms`). `voice` names per
+  sentence the similarity with the recording of the voice, raw and without what all voices have in
+  common, `voice_foreign` the same values of the rejected versions. If the service waits
   for the result of a call, the receipt carries `watched`; if the result ended the announcement, the
   end line `superseded` also carries `settled`, and `result_ms` says when the service found it. The
   approval of a subagent carries `subagent` in the receipt. Jobs without an ID, such as from other
@@ -1375,6 +1475,7 @@ service on another device writes its own log without the ID of this hook.
 | `playback.log`: `Playback on … aborted after … (upper limit)`, `Player ssh ended with 255` or `speak.sh on … did not end … after the player, ended` | The device fell asleep during playback, or the connection broke. ssh gives up after about 15 s, otherwise the playback ends at the latest at the upper limit (two minutes plus a quarter second per character) | nothing to do, the next answer plays again; if it happens often, check the sleep settings of the device |
 | Device choice: device chosen, but nothing to hear | The player takes the default output of the device, such as a monitor instead of the built-in speakers | switch the output on the device (macOS: System Settings > Sound > Output) |
 | The first sound does not come earlier, although mlx-audio 0.6.4 or later is installed | Tempo not 1.0, first job after loading, or the service last computed too slowly | `SPEAK_TEMPO=1.0`; the line `Job:` in the log of the service shows `first_streamed` and `stream_factor` |
+| A sentence sounds like a foreign voice | The comparison with the voice did not notice it, because the other one is too similar, it changed only in the middle of the sentence or the sentence is shorter than 1.5 s; or the voice is exempt after three foreign versions | Read the line `Job:` in the log of the service (`voice`, `voice_foreign`); if it says that the voice still sounds foreign after 3 versions, `./speak.sh --quit` makes the service check again from the next job on |
 | Streaming: short gaps in the middle of a sentence | The service computes hardly faster than the voice speaks | `chain.py`, lines `underrun` and gaps; if it stays that way, a tempo other than 1.0 turns streaming off |
 | Windows, computed itself: pauses between the sentences | The card computes slower than the sound plays (`check`, line `Tempo`, factor below 1.3) | accept it, lower `SPEAK_TEMPO` or remote mode |
 | Windows, computed itself: `Compute here: … off` and no sound | The service did not start or ended because of an error in the compute path | log `%USERPROFILE%\.local\state\voicemill\speech_service.log`; `./speak.sh --file 'Test.'` in Git Bash shows the error directly |
