@@ -4542,7 +4542,7 @@ def _silent_note(job: Job, reason: str) -> None:
 
 
 def note_foreign_job(text: str, voice: str, source: str, announce: str,
-                     project: str = "", silent: str = "") -> str:
+                     project: str = "", silent: str = "", interim: bool = False) -> str:
     """Job of another device into the history of this computer (HISTORY_SCRIPT,
     history_note): the session runs there, its hook writes the history there, and it would
     otherwise be missing in the menu of the app here. Only over ssh (SSH_CONNECTION), only with
@@ -4551,8 +4551,9 @@ def note_foreign_job(text: str, voice: str, source: str, announce: str,
     either: the other device renders an entry anew that is in the history there already. The
     project is the mark of a finished answer (PROJECT_VARIABLE), else it comes from the
     announcement ("From Notes."), which hooks before this state send along as well. silent notes
-    that the answer stays silent (SILENT_PROJECT). Returns the ID of the entry, empty without one.
-    An error costs only the entry."""
+    that the answer stays silent (SILENT_PROJECT). interim marks an interim sentence, so that
+    missed --since leaves it out. Returns the ID of the entry, empty without one. An error costs
+    only the entry."""
     if (not source or source in (HISTORY_SOURCE, MISSED_SOURCE)
             or not os.environ.get("SSH_CONNECTION") or os.environ.get(HISTORY_NOTED)):
         return ""
@@ -4560,11 +4561,8 @@ def note_foreign_job(text: str, voice: str, source: str, announce: str,
         hit = ANNOUNCE_PROJECT.fullmatch(announce.strip())
         project = hit.group(1) if hit else ""
     try:
-        module = _hook_module()
-        if silent:
-            return module.history_note({"session_id": source}, text.strip(), voice, project,
-                                       silent)
-        return module.history_note({"session_id": source}, text.strip(), voice, project)
+        return _hook_module().history_note({"session_id": source}, text.strip(), voice, project,
+                                           silent, interim=interim)
     # Broad, because the hook script can be missing or of another state; the answer should
     # sound anyway
     except Exception as e:
@@ -5320,6 +5318,10 @@ def main() -> int:
     if not text.strip():
         log.error("No text")
         return 1
+    interim = args.interim
+    if args.deliver and not interim and re.fullmatch(r"[0-9]{1,15}",
+                                                     os.environ.get(INTERIM_VARIABLE, "")):
+        interim = int(os.environ[INTERIM_VARIABLE])
     # Mark of a finished answer (only the stop branch of the hook script sets it, over ssh as
     # env in front). If its project is muted, the call does not even accept it, before the
     # service starts; the caller notes it with MUTED_PROJECT_RC in the history
@@ -5328,7 +5330,7 @@ def main() -> int:
         log.info("Project %s is muted, job not accepted", project)
         if args.deliver:
             note_foreign_job(text, args.voice, args.source, args.announce, project,
-                             SILENT_PROJECT)
+                             SILENT_PROJECT, interim > 0)
         return MUTED_PROJECT_RC
     # Project of every announcement of a session, for solo (speak_out in the hook script, over ssh
     # as env in front). A hook without solo sends only the mark above; then that applies, and the
@@ -5340,7 +5342,7 @@ def main() -> int:
         log.info("Project %s is not in the solo, job not accepted", origin)
         if args.deliver:
             note_foreign_job(text, args.voice, args.source, args.announce, origin,
-                             SILENT_SOLO)
+                             SILENT_SOLO, interim > 0)
         return solo_rc
     newly_started: list = []
     try:
@@ -5368,10 +5370,6 @@ def main() -> int:
         request["subagent"] = True
     if args.history_id:
         request["history_id"] = args.history_id
-    interim = args.interim
-    if args.deliver and not interim and re.fullmatch(r"[0-9]{1,15}",
-                                                     os.environ.get(INTERIM_VARIABLE, "")):
-        interim = int(os.environ[INTERIM_VARIABLE])
     if interim > 0 and args.source:
         request["interim"] = interim
     if args.transcript:
@@ -5389,7 +5387,8 @@ def main() -> int:
     if origin and not args.file:
         request["origin"] = origin
     if args.deliver:
-        entry_id = note_foreign_job(text, args.voice, args.source, args.announce, origin)
+        entry_id = note_foreign_job(text, args.voice, args.source, args.announce, origin,
+                                    interim=interim > 0)
         counted: list = []
         begin = time.monotonic()
         try:

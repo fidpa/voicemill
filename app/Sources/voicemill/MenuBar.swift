@@ -86,6 +86,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// Play missed answers; the title names the count from missed --json
     private lazy var missedEntry = entry(Texts.missed(nil), #selector(missed),
                                          Identity.symbolMissed)
+    /// Whether a run of missed is playing right now, also one from a point in the history
+    private var missedActive = false
     private let historyMenu = NSMenu()
     /// History read last (history --json): the menu shows it right away and rebuilds the
     /// submenu only when something changed; otherwise the entries would jump under the mouse
@@ -409,6 +411,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 return
             }
             let running = json["running"] as? Bool == true
+            if running != self.missedActive {
+                self.missedActive = running
+                self.historyFill()
+            }
             self.missedEntry.title = running ? Texts.missedRunning
                 : Texts.missed(list.count)
             self.missedEntry.toolTip = Texts.missedHelp(
@@ -485,6 +491,41 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return title
     }
 
+    /// Entry from history --json as a menu entry; the ID is in representedObject. Without note it
+    /// says why the answer stayed silent
+    private func historyRow(_ e: [String: Any], _ action: Selector,
+                            note own: String? = nil) -> NSMenuItem {
+        let when = e["when"] as? String ?? "", project = e["project"] as? String ?? ""
+        let preview = e["preview"] as? String ?? ""
+        let silent = e["silent"] as? String ?? ""
+        let note = own ?? (silent.isEmpty ? ""
+            : silent == Identity.silentProject ? Texts.projectMuted
+            : silent == Identity.silentSolo ? Texts.projectNotInSolo : Texts.notPlayed)
+        let row = entry(Texts.historyEntry(when: when, project: project, preview: preview,
+                                           note: note), action)
+        row.attributedTitle = MenuBar.historyTitle(when: when, project: project, preview: preview,
+                                                   note: note)
+        row.representedObject = e["id"] as? String
+        row.toolTip = e["text"] as? String
+        return row
+    }
+
+    /// "Play everything from …": the same entries, a click plays from there to the newest. Gray
+    /// without a submenu while a run is playing or no history is there
+    private func historySinceEntry() -> NSMenuItem {
+        let e = NSMenuItem(title: Texts.historySince, action: nil, keyEquivalent: "")
+        e.toolTip = missedActive ? Texts.historySinceRunning : Texts.historySinceHelp
+        guard let history, !history.isEmpty, historyError == nil, !missedActive else {
+            return e
+        }
+        let menu = NSMenu()
+        for answer in history {
+            menu.addItem(historyRow(answer, #selector(historySincePlay(_:))))
+        }
+        e.submenu = menu
+        return e
+    }
+
     /// Never empty: an empty submenu closes at once
     private func historyFill() {
         historyMenu.removeAllItems()
@@ -499,38 +540,18 @@ final class MenuBar: NSObject, NSMenuDelegate {
         if let history {
             if history.isEmpty && historyError == nil { gray(Texts.historyEmpty) }
             for e in history {
-                let when = e["when"] as? String ?? "", project = e["project"] as? String ?? ""
-                let preview = e["preview"] as? String ?? ""
-                let silent = e["silent"] as? String ?? ""
-                let note = silent.isEmpty ? ""
-                    : silent == Identity.silentProject ? Texts.projectMuted
-                    : silent == Identity.silentSolo ? Texts.projectNotInSolo : Texts.notPlayed
-                let item = entry(Texts.historyEntry(when: when, project: project,
-                                                    preview: preview, note: note),
-                                 #selector(historyPlay(_:)))
-                item.attributedTitle = MenuBar.historyTitle(when: when, project: project,
-                                                            preview: preview, note: note)
-                item.representedObject = e["id"] as? String
+                let item = historyRow(e, #selector(historyPlay(_:)))
                 historyMenu.addItem(item)
                 // An older core delivers no field full: then no alternative
-                guard let full = e["full"] as? Bool else {
-                    item.toolTip = e["text"] as? String
-                    continue
-                }
+                guard let full = e["full"] as? Bool else { continue }
                 item.toolTip = [e["text"] as? String, Texts.fullTip].compactMap { $0 }
                     .joined(separator: "\n\n")
                 // Alternative right behind it, visible while ⌥ is held. Without the whole reply
                 // gray, so that ⌥ does not silently do nothing
                 let other = full ? Texts.readInFull : Texts.shortVersionOnly
-                let alternative = entry(Texts.historyEntry(when: when, project: project,
-                                                           preview: preview, note: other),
-                                        #selector(historyFull(_:)))
-                alternative.attributedTitle = MenuBar.historyTitle(when: when, project: project,
-                                                                   preview: preview, note: other)
+                let alternative = historyRow(e, #selector(historyFull(_:)), note: other)
                 alternative.isAlternate = true
                 alternative.keyEquivalentModifierMask = .option
-                alternative.representedObject = e["id"] as? String
-                alternative.toolTip = e["text"] as? String
                 if !full { alternative.action = nil }
                 historyMenu.addItem(alternative)
             }
@@ -539,6 +560,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             gray(Texts.historyLoading)
         }
         historyMenu.addItem(.separator())
+        historyMenu.addItem(historySinceEntry())
         historyMenu.addItem(entry(Texts.historyDelete, #selector(historyDelete)))
     }
 
@@ -752,6 +774,19 @@ final class MenuBar: NSObject, NSMenuDelegate {
     @objc private func historyPlay(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         hook(["replay", "--id", id])
+    }
+
+    /// A core with missed but without this option ends with 2, one entirely without it silently with 0
+    @objc private func historySincePlay(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        hook(["missed", "--since-id", id]) { run in
+            if run.rc == 2 || (run.rc == 0 && run.out.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty) {
+                self.report(Texts.errorTitle, Texts.historySinceCoreTooOld)
+            } else if run.rc != 0 {
+                self.report(Texts.errorTitle, run.message)
+            }
+        }
     }
 
     @objc private func historyDelete() {

@@ -103,27 +103,25 @@ step "Core"
 readonly TARGET="${RES}/${CORE}"
 # Code also when it is not committed yet (a development build needs a new file right away);
 # voices only when git knows them: own, untracked voices in the working tree do not belong in
-# a DMG that becomes public. The compute path for Windows (tools/qwen_gguf.py,
+# a DMG that becomes public. Every file stands here by name, because a pattern such as *.py would
+# also take drafts along. The compute path for Windows (tools/qwen_gguf.py,
 # tools/qwen3_tts_gguf/) is left out on purpose: nothing imports it on the Mac, and every file
 # would have to be signed on its own
-CODE="$(git -C "${REPO}" ls-files --cached --others --exclude-standard -- speak.sh LICENSE \
-    THIRD_PARTY_LICENSES.md tools/speech_service.py tools/qwen.py tools/breath.py \
-    tools/models.py tools/file_lock.py tools/microphone.py tools/duck.py \
-    tools/stock.py tools/vocals.py tools/standstill.py tools/headphones.py \
-    integrations/claude-code/claude_speak.py \
-    integrations/claude-code/speak.md integrations/claude-code/README.md)" \
+readonly CORE_CODE=(
+    speak.sh LICENSE THIRD_PARTY_LICENSES.md
+    tools/speech_service.py tools/qwen.py tools/breath.py tools/models.py
+    tools/file_lock.py tools/microphone.py tools/duck.py tools/stock.py
+    tools/vocals.py tools/standstill.py tools/headphones.py
+    integrations/claude-code/claude_speak.py integrations/claude-code/hook_setup.py
+    integrations/claude-code/speak.md integrations/claude-code/README.md
+)
+CODE="$(git -C "${REPO}" ls-files --cached --others --exclude-standard -- "${CORE_CODE[@]}")" \
     || error "git ls-files failed"
 VOICES="$(git -C "${REPO}" ls-files -- voices)" || error "git ls-files failed"
+for file in "${CORE_CODE[@]}"; do
+    [[ $'\n'"${CODE}"$'\n' == *$'\n'"${file}"$'\n'* ]] || error "Core incomplete, missing: ${file}"
+done
 CORE_FILES="${CODE}"$'\n'"${VOICES}"
-[[ "${CORE_FILES}" == *tools/models.py* ]] || error "Core incomplete: ${CORE_FILES}"
-[[ "${CORE_FILES}" == *tools/speech_service.py* ]] || error "Core incomplete: ${CORE_FILES}"
-[[ "${CORE_FILES}" == *tools/file_lock.py* ]] || error "Core incomplete: ${CORE_FILES}"
-[[ "${CORE_FILES}" == *tools/microphone.py* ]] || error "Core incomplete: ${CORE_FILES}"
-[[ "${CORE_FILES}" == *tools/duck.py* ]] || error "Core incomplete: ${CORE_FILES}"
-[[ "${CORE_FILES}" == *tools/stock.py* ]] || error "Core incomplete: ${CORE_FILES}"
-[[ "${CORE_FILES}" == *tools/vocals.py* ]] || error "Core incomplete: ${CORE_FILES}"
-[[ "${CORE_FILES}" == *tools/standstill.py* ]] || error "Core incomplete: ${CORE_FILES}"
-[[ "${CORE_FILES}" == *tools/headphones.py* ]] || error "Core incomplete: ${CORE_FILES}"
 while read -r file; do
     mkdir -p "${TARGET}/$(dirname "${file}")" && cp "${REPO}/${file}" "${TARGET}/${file}" \
         || error "cannot be copied: ${file}"
@@ -149,6 +147,21 @@ step "Bytecode (unchecked-hash)"
 # bytecode and write new bytecode into the signed bundle
 "${PY}" -I -m compileall -q -f -j 0 --invalidation-mode unchecked-hash "${LIB}" "${TARGET}" \
     >/dev/null || error "compileall failed"
+
+step "Load the modules of the core"
+# A file that a module imports and that is missing in CORE_CODE would otherwise only surface on the user's Mac
+"${PY}" -I -B -c '
+import importlib, sys
+from pathlib import Path
+files = [Path(d) for d in sys.argv[1:] if d.endswith(".py")]
+sys.path[:0] = dict.fromkeys(str(d.parent) for d in files)
+for file in files:
+    importlib.import_module(file.stem)
+# The hook script loads this module only in the command
+if sys.modules["claude_speak"]._hook_setup([]) is None:
+    sys.exit(1)
+print(len(files), "modules loaded", file=sys.stderr)
+' "${CORE_CODE[@]/#/${TARGET}/}" || error "A module of the core does not load in the bundle"
 
 step "Shell in Swift"
 xcrun swiftc -O -target "arm64-apple-macos${MACOS_MIN}" \

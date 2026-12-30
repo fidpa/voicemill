@@ -5,6 +5,41 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-30: Play everything from a point in the history, faster hooks
+
+Ported from Stimmwerk v0.62.0 to v0.63.0.
+
+### Added
+
+- **Play everything from a point in the history.** "Play everything from …" in the menu "History" of
+  the Mac app or `claude_speak.py missed --since N` (the number from `history`) plays every answer from
+  the chosen entry to the newest, the oldest first, also those already heard. This helps if you were
+  away only briefly: up to 30 minutes without input answers count as heard, and "Play missed answers"
+  does not find them.
+- Interim sentences, the announcements of questions, approvals and aborts, and silent projects stay
+  out; the command names how many answers from silent projects are missing. Stop and "Shh" end
+  everything. If there is nothing to play from the point, the command ends with exit 1.
+
+### Changed
+
+- **The hooks of Claude Code start faster,** because Python compiles the hook script anew at every call
+  and the file is about a seventh smaller. In Stimmwerk the hook for the display took a median of 84
+  instead of 108 ms on a Mac mini M4 Pro (41 calls each with Python 3.12); not measured for voicemill.
+- **`register`, `unregister`, `set` and `check` are in `hook_setup.py`** next to `claude_speak.py`. You
+  still call them through `claude_speak.py`, and existing hook entries stay valid. If you copied the
+  hook script by hand, you need both files for these four commands. If the second one is missing, they
+  say so, and the hooks go on speaking.
+- **The log tells both ways apart.** `playback.log` says "Missed answers" or "Playing from a point".
+
+### Fixed
+
+- **Interim sentences of other devices are marked in the history.** This was missing when the Mac
+  computes for another device. If the interim sentence was the newest entry, `replay --full` said there
+  was only a short version instead of reading the answer before it. Older entries stay without the mark.
+- **The build of the Mac app notices missing files.** If a file of the copy list is missing or a module
+  of the core does not load in the bundle, `app/build.sh` aborts. Before, it checked only nine names;
+  any other missing file would only have surfaced on the user's Mac.
+
 ## [0.19.0] - 2026-12-29: Play missed answers, pause by hand, speak only with headphones, a check for foreign voices
 
 Ported from Stimmwerk v0.60.0 to v0.62.0.
@@ -1131,6 +1166,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.20.0]: https://github.com/fidpa/voicemill/releases/tag/v0.20.0
 [0.19.0]: https://github.com/fidpa/voicemill/releases/tag/v0.19.0
 [0.18.0]: https://github.com/fidpa/voicemill/releases/tag/v0.18.0
 [0.17.0]: https://github.com/fidpa/voicemill/releases/tag/v0.17.0

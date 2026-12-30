@@ -152,7 +152,7 @@ enum Texts {
         guard let count else { return "Play missed answers" }
         return count == 0 ? "Nothing missed" : "Play missed answers (\(count))"
     }
-    static let missedRunning = "Playing missed answers"
+    static let missedRunning = "Playing several answers"
     static func missedHelp(skipped: Int) -> String {
         "Plays the last answer of every session from the past twelve hours if it stayed silent "
             + "because nobody was there, the device was muted or no headphones were connected. "
@@ -167,6 +167,12 @@ enum Texts {
     static let historyUnreadable = "History not readable"
     static let historyNoReply = "The registered installation does not know a history yet. "
         + "Update it or switch to the app in the conversation mode."
+    static let historySince = "Play everything from …"
+    static let historySinceHelp = "Plays all answers from the chosen one to the newest, also those "
+        + "already heard. Interim sentences, announcements and silent projects stay out. Stop ends it."
+    static let historySinceRunning = "Several answers are playing already, Stop ends that."
+    static let historySinceCoreTooOld = "The registered installation cannot play from a point in "
+        + "the history yet. Update it or switch the conversation mode to the app."
     /// Entry in the menu History: time, project and beginning of the text; note says why the
     /// answer did not sound (notPlayed: muted, no device in use; projectMuted), empty when it
     /// sounded. As plain text for VoiceOver, the menu shows the same parts formatted

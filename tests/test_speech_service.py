@@ -3543,6 +3543,32 @@ class ForeignHistory(unittest.TestCase):
         self.assertEqual([(e["project"], e["text"]) for e in self._entries()],
                          [("Notes", "Hello.")])
 
+    def test_interim_sentence_is_marked_in_the_history(self):
+        # Both ways another device takes: the variable in front of the call and --interim. Plus the
+        # three places at which the call writes the entry
+        def call(text, *options, environment=None, **replacement):
+            argv = ["speech_service.py", "--deliver", "--source", "abc", *options, text]
+            replacement = {"_project_muted": False, "_solo_silences": False, **replacement}
+            with unittest.mock.patch.object(sys, "argv", argv), \
+                    unittest.mock.patch.dict(os.environ, environment or {}), \
+                    unittest.mock.patch.object(self.s, "service_start", return_value=True), \
+                    unittest.mock.patch.object(self.s, "receive", return_value=0), \
+                    unittest.mock.patch.multiple(self.s, **{
+                        name: unittest.mock.Mock(return_value=value)
+                        for name, value in replacement.items()}):
+                self.s.main()
+
+        variable = {self.s.INTERIM_VARIABLE: "1700000000000"}
+        call("Answer.")
+        call("Variable.", environment=variable)
+        call("Option.", "--interim", "1700000000000")
+        call("Muted.", environment={**variable, self.s.PROJECT_VARIABLE: "x"}, _project_muted=True)
+        call("Solo.", environment={**variable, self.s.ORIGIN_VARIABLE: "x"}, _solo_silences=True)
+        self.assertEqual({e["text"]: (e.get("interim", False), e["silent"])
+                          for e in self._entries()},
+                         {"Answer.": (False, ""), "Variable.": (True, ""), "Option.": (True, ""),
+                          "Muted.": (True, "project"), "Solo.": (True, "solo")})
+
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing")
 class ProjectMuted(ForeignHistory):
@@ -3565,6 +3591,7 @@ class ProjectMuted(ForeignHistory):
     test_replay_from_the_history_no_new_entry = None
     test_missing_hook_script_costs_only_the_entry = None
     test_deliver_writes_before_the_audio = None
+    test_interim_sentence_is_marked_in_the_history = None
 
     def _main(self, *argv: str, project: str | None = None):
         environment = {self.s.PROJECT_VARIABLE: project} if project is not None else {}
@@ -3720,6 +3747,7 @@ class Solo(ForeignHistory):
     test_replay_from_the_history_no_new_entry = None
     test_missing_hook_script_costs_only_the_entry = None
     test_deliver_writes_before_the_audio = None
+    test_interim_sentence_is_marked_in_the_history = None
 
     def _main(self, *argv: str, **environment: str):
         with unittest.mock.patch.object(sys, "argv", ["speech_service.py", *argv]), \
@@ -3968,7 +3996,8 @@ class WholeSound(unittest.TestCase):
                 # Mute switch, solo and volume of this computer lie next to it as well
                 unittest.mock.patch.object(speech_service, "LAST_PCM", self.dir / "last.pcm"),
                 unittest.mock.patch.object(speech_service, "choose_output", lambda: None),
-                unittest.mock.patch.object(speech_service, "note_foreign_job", lambda *_: ""),
+                unittest.mock.patch.object(speech_service, "note_foreign_job",
+                                           lambda *_, **__: ""),
                 unittest.mock.patch.object(speech_service.Service, "_microphone_load",
                                            lambda _: None),
                 unittest.mock.patch.object(speech_service, "_service_process", self._start),

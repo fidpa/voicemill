@@ -321,7 +321,7 @@ tools/chain.py              evaluate the wait from the hook to the first sound p
 tools/readaloud.py          PDF or text -> text for reading aloud
 tools/pdf_to_text.py        running text from a PDF (PyMuPDF, for scans Tesseract)
 tools/check.py              find problem spots, estimate length and compute time
-integrations/claude-code/   conversation mode for Claude Code: hook script, /speak, guide
+integrations/claude-code/   conversation mode for Claude Code: hook script, setup, /speak, guide
 app/                        Mac app for the menu bar: build, signature, shell in Swift, app icon
 images/                     screenshots for this README
 SECURITY.md                 report a vulnerability, security model and its limits

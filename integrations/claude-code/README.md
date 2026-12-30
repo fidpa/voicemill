@@ -13,7 +13,8 @@ voices unless they say otherwise.
 | Part | File | Task |
 |---|---|---|
 | Speech service | `speak.sh`, `tools/speech_service.py` | keeps the model loaded, speaks sentence by sentence, stop per session |
-| Hook script | `claude_speak.py` | Stop: speech marker from the answer to `speak.sh`, on request over ssh and to the device used last; UserPromptSubmit: `--stop` on a stop word; StopFailure: announcement when an error of the API aborts the turn; SessionStart (optional): mode from the start; PreToolUse, PermissionRequest and Notification (optional): announcement when Claude asks or waits for an approval; MessageDisplay (optional): show the speech marker as a quote line in apps like T3 Code and speak an interim sentence before longer work; Stop and the announcements write every speech marker into the history, Stop also the whole answer; `replay --full`: the whole answer prepared for listening; `check`: check the setup |
+| Hook script | `claude_speak.py` | Stop: speech marker from the answer to `speak.sh`, on request over ssh and to the device used last; UserPromptSubmit: `--stop` on a stop word; StopFailure: announcement when an error of the API aborts the turn; SessionStart (optional): mode from the start; PreToolUse, PermissionRequest and Notification (optional): announcement when Claude asks or waits for an approval; MessageDisplay (optional): show the speech marker as a quote line in apps like T3 Code and speak an interim sentence before longer work; Stop and the announcements write every speech marker into the history, Stop also the whole answer; `replay --full`: the whole answer prepared for listening |
+| Setup | `hook_setup.py` | `register`, `unregister`, `set` and `check`; all four are called through `claude_speak.py`, which needs the file next to it |
 | Command | `speak.md` | `/speak` turns the mode on, `/speak file` switches to audio files in the answer, `/speak off` turns it off again; `/speak full` lets Claude speak the last answer once in detail |
 
 In conversation mode Claude writes an HTML comment `<!-- speak: … -->` at the end of every
@@ -311,7 +312,7 @@ takes over the next start.
 | Stop hearing one project for a while, keep hearing the others | `/speak mute project 30m` for the project of this session, back with `/speak unmute project`; in the Mac app the menu "Projects". Questions, approvals and aborts come through, see below |
 | Hear only one project for a while, new ones stay silent too | `/speak solo 2h` in a session of this project, `/speak solo` in another one adds its project; back with `/speak solo off`. In the Mac app ⌥ in the menu "Projects". From all other projects everything stays silent, including questions, see below |
 | Hear the last answer in full, say when you are not at the screen | `/speak full`: Claude speaks it once in detail, up to about 600 words, tables as sentences; the mode stays. In mode off, in file mode, on a muted device or project only the hook answers. Without a turn of Claude: `replay --full` (see history) or in the Mac app ⌥ in the menu "History" |
-| Hear what you missed while you were away or the device was muted | `/speak missed` or "Play missed answers" in the Mac app; "Shh" or Stop ends it entirely, see History |
+| Hear what you missed while you were away or the device was muted | `/speak missed` or "Play missed answers" in the Mac app; "Shh" or Stop ends it entirely, see History. Everything since a point in time, also what already played: in the Mac app "History" > "Play everything from …" |
 | Pause briefly and listen on later | `claude_speak.py key-pause` as a keyboard shortcut or "Pause" in the Mac app, see Pause by hand |
 | Hear something only when you wear headphones, say in the office | `claude_speak.py headphones on` or "Speak only with headphones" in the Mac app; back with `headphones off`, see Only with headphones |
 | Ask further | just type: the running answer finishes speaking, the next one follows |
@@ -1266,10 +1267,11 @@ into "read in full", or into "short version only" where the whole answer is miss
 | `claude_speak.py replay --id ID` | renders the entry with this ID anew |
 | `claude_speak.py replay --full [N \| --id ID]` | reads out the whole answer of the entry, without N that of the newest; if it is missing there, the command says so instead of taking an older one |
 | `claude_speak.py missed [--json]` | plays the missed answers, see below; with `--json` only the list |
+| `claude_speak.py missed --since N \| --since-id ID` | plays all answers from this entry to the newest, also those already heard, see below |
 | `claude_speak.py history --delete` | deletes the whole history |
 
 What plays is not the sound of back then but the text rendered anew: with the voice of the
-entry, tempo and volume as set now, without the announcement of the project. Qwen3-TTS never
+entry, tempo and volume as set now. `replay` does not announce the project, `missed` does. Qwen3-TTS never
 speaks the same way twice, so the repetition is the same in content but not stressed word for
 word the same. An aborted answer thus comes complete. It plays through the device choice like
 an answer, so on the device used last, and with a click in the menu that is this one. Mute
@@ -1290,6 +1292,22 @@ before the first.
 - What was missed on another computer is not included, because it stands only in the history there.
   Answers without a speech marker and the announcements of questions and approvals are not included
   either.
+
+**Everything from a point.** If you were away only briefly, "Play missed answers" finds nothing: up to
+`SPEAK_IDLE` (30 minutes) the device counts as in use, and the answers sounded in an empty room.
+`missed --since N` therefore plays everything from entry N (the number from `history`) to the one that
+was the newest at the start, the oldest first, also what you have already heard. In the Mac app this is
+in the menu "History" under "Play everything from …". What comes in meanwhile speaks by itself as usual.
+
+- The number of answers stands before the first one. "From project X." is added only when the project
+  changes.
+- Interim sentences and the announcements of questions, approvals and aborts are left out. Interim
+  sentences that the Mac computed for another device up to v0.19.0 are not marked in the history and
+  sound too.
+- Projects you muted or hid by solo are left out, the command names their number. If there is nothing
+  else to play from the point, it ends with exit 1.
+- Stop, "Shh" and mute end everything, and at most one playback of missed or chosen answers runs at a
+  time.
 
 The history lies in `~/.cache/voicemill/history/` on the computer that runs Claude Code, one
 file per answer with mode 600, the directory with 700. What is older than seven days is deleted

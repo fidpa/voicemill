@@ -35,7 +35,7 @@ bundle.
 
 | File | Task |
 |---|---|
-| `build.sh` | copy and thin out Python, install packages, copy the core, bytecode, shell, Info.plist, check |
+| `build.sh` | copy and thin out Python, install packages, copy the core (every file by name in `CORE_CODE`), bytecode, load the modules of the core as a trial, shell, Info.plist, check |
 | `sign.sh` | sign every Mach-O file, then the bundle; DMG; notarization with a deadline |
 | `check_bundle.py` | find Mach-O files; check that nothing requires more than the minimum macOS and that every `.py` has bytecode |
 | `packages.txt` | names of the packages; the versions are in `../requirements.txt` |
@@ -70,7 +70,7 @@ of the setup calls a command of the core and reads its JSON:
 | Slider "Other sounds" | `claude_speak.py duck-level 0` to `duck-level 100`, each with `--json` |
 | Menu "Conversation mode" > "Show the speech marker in apps" | `claude_speak.py marker on --json`, `marker off --json`; the hook for it is registered in the setup ("Allow showing the speech marker in apps", `register --display`) |
 | Menu "Conversation mode" > "Fixed announcements" | "Keep in stock" `claude_speak.py stock on --json`, `stock off --json`; "Re-record last" `stock redo-last --json`; "Re-record all" `stock clear --json` |
-| Menu "History" | `claude_speak.py history --json --count 25`, a click `replay --id …`, with ⌥ `replay --full --id …` (the whole reply; gray "short version only" where the field `full` is false; a core without the field shows no alternative), "Delete history …" `history --delete --json` |
+| Menu "History" | `claude_speak.py history --json --count 25`, a click `replay --id …`, with ⌥ `replay --full --id …` (the whole reply; gray "short version only" where the field `full` is false; a core without the field shows no alternative), "Play everything from …" `missed --since-id …` (gray while missed answers are playing or the history is empty or not readable), "Delete history …" `history --delete --json` |
 | "Restart Core Audio …", only while the service reports it as hanging | no command of the core: `osascript` with the password dialog of macOS (`CoreAudio.swift`) |
 | Menu "Notify when Core Audio hangs" | no command of the core: notifications of macOS (`CoreAudio.swift`) |
 | Menu "Check"; at start the choice of the core, voice and tempo | `claude_speak.py check --json` |
@@ -155,7 +155,9 @@ If the hooks point to a clone without the command, the app reports that.
 
 **Pause and missed answers:** "Pause" holds what the service speaks on this Mac and what is waiting.
 The entry then reads "Resume", and the status line counts what is waiting ("Paused, 4 waiting, 1
-question"). "Play missed answers (3)" plays the last answer of every session that stayed silent. The
+question"). "Play missed answers (3)" plays the last answer of every session that stayed silent. In
+the menu "History", "Play everything from …" plays every answer from the chosen entry to the newest,
+also those already heard. If the clone the hooks point to does not know this yet, the app says so. The
 rules are in the README of the conversation mode under
 [Pause by hand](../integrations/claude-code/README.md#pause-by-hand) and
 [History](../integrations/claude-code/README.md#history-earlier-answers-once-more).

@@ -475,6 +475,24 @@ class HookScript(unittest.TestCase):
             self.assertEqual(self.c.invoke(["--stop"]), 1)
         self.assertIn("setup.sh", log.output[0])
 
+    def test_register_as_a_process(self):
+        # The only test that loads hook_setup.py on Windows: as a program as by hand, with folders
+        # of its own instead of the real settings.json
+        tmp = Path(tempfile.mkdtemp(prefix="register"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        script = REPO / "integrations" / "claude-code" / "claude_speak.py"
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("SPEAK_")}
+        environment.update(CLAUDE_CONFIG_DIR=str(tmp / "claude"), XDG_CONFIG_HOME=str(tmp / "xdg"),
+                           XDG_RUNTIME_DIR=str(tmp / "run"), HOME=str(tmp), USERPROFILE=str(tmp))
+        for suffix, written in ((), False), (("--apply",), True):
+            r = subprocess.run([sys.executable, "-B", str(script), "register", "--json", *suffix],
+                               capture_output=True, encoding="utf-8", timeout=60, env=environment)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            result = json.loads(r.stdout)
+            self.assertEqual([s["event"] for s in result["steps"]],
+                             ["Stop", "UserPromptSubmit", "StopFailure"])
+            self.assertEqual((tmp / "claude" / "settings.json").exists(), written)
+
 
 @unittest.skipUnless(DEPENDENCIES, "numpy and soundfile missing (qwen.py needs them)")
 class ModelsWithRevision(unittest.TestCase):
