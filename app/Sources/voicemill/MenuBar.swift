@@ -109,6 +109,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private var projectsSoloUntil: Date?
     /// Project of the answer that is playing, from the status of the service; empty if none
     private var speakingProject = ""
+    /// System-wide keyboard shortcuts (Hotkeys.swift) and their window
+    private let hotkeys = Hotkeys(store: .standard, registration: CarbonRegistration())
+    private lazy var hotkeysWindow = HotkeysWindow(hotkeys)
+    private lazy var hotkeysEntry = entry(Texts.hotkeys(withoutEffect: 0),
+                                          #selector(hotkeysShow),
+                                          Identity.symbolHotkeys)
+    /// Reports that are open or about to open
+    private var openReports: Set<String> = []
     private lazy var loginEntry = entry(Texts.startAtLogin, #selector(loginToggle),
                                         Identity.symbolLogin)
 
@@ -121,13 +129,33 @@ final class MenuBar: NSObject, NSMenuDelegate {
         state.watch()
         symbolSet()
         item.menu = menuBuild()
+        rightClickWatch()
+        hotkeys.start { [weak self] in self?.hotkeyPressed($0) }
         ducker.changed = { [weak self] in self?.duckShow() }
         ducker.reconcile()
         coreDetermine { hooks in
-            // On the first start without registered hooks: set up right away
-            if hooks.isEmpty && !UserDefaults.standard.bool(forKey: Identity.setupShown) {
+            // On the first start without registered hooks: set up right away. Not when an action
+            // from the Shortcuts app started the app: then the user is not looking right now, and
+            // the window comes at the next start
+            if hooks.isEmpty && !UserDefaults.standard.bool(forKey: Identity.setupShown)
+                && !SelectionState.shared.actionCalled {
                 self.setUp()
             }
+        }
+    }
+
+    /// Right-click or ⌃-click on the symbol stops instead of opening the menu. With item.menu macOS
+    /// opens it on every click; the monitor takes the click out before that, and the left click
+    /// stays as it is. Under macOS 27.3.1 the ⌃-click arrives as rightMouseDown too (measured on
+    /// Stimmwerk on 2026-12-30); the query of the key is for older systems
+    private func rightClickWatch() {
+        NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) {
+            [weak self] event in
+            let right = event.type == .rightMouseDown || event.modifierFlags.contains(.control)
+            guard let self, right, let window = self.item.button?.window,
+                  event.window === window else { return event }
+            self.stop()
+            return nil
         }
     }
 
@@ -183,7 +211,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
         projectsFill()
         menu.addItem(.separator())
         menu.addItem(pauseEntry)
-        menu.addItem(entry(Texts.stop, #selector(stop), Identity.symbolStop))
+        let stopEntry = entry(Texts.stop, #selector(stop), Identity.symbolStop)
+        stopEntry.toolTip = Texts.stopHelp
+        menu.addItem(stopEntry)
         menu.addItem(entry(Texts.replay, #selector(replay), Identity.symbolReplay))
         menu.addItem(missedEntry)
         menu.addItem(submenu(NSMenuItem(title: Texts.history, action: nil, keyEquivalent: ""),
@@ -207,7 +237,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         duckLevelRow = row
         menu.addItem(row)
         menu.addItem(shortcutsEntry)
-        menu.addItem(notificationEntry)
+        menu.addItem(.separator())
         let modeMenu = NSMenu()
         markerEntry.toolTip = Texts.markerHelp
         modeMenu.addItem(markerEntry)
@@ -227,6 +257,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(submenu(NSMenuItem(title: Texts.conversationMode, action: nil,
                                         keyEquivalent: ""),
                              modeMenu, Identity.symbolConversationMode))
+        menu.addItem(hotkeysEntry)
+        menu.addItem(notificationEntry)
         menu.addItem(quitServiceEntry)
         menu.addItem(loginEntry)
         menu.addItem(logEntry)
@@ -377,6 +409,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
         coreAudioShow()
         notification.permissionRead()
         loginEntry.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        // What was taken last time may be free by now
+        if !hotkeys.errors.isEmpty { hotkeys.reconcile() }
+        hotkeysEntry.title = Texts.hotkeys(withoutEffect: hotkeys.errors.count)
         let option = NSEvent.modifierFlags.contains(.option)
         quitServiceEntry.isHidden = !option
         logEntry.isHidden = !option
@@ -935,8 +970,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
             if self.reading == start {
                 self.settingsRead(json)
             }
+            self.selectionShare()
             done(hooks)
         }
+    }
+
+    /// Core, voice and tempo for the actions of the Shortcuts app
+    private func selectionShare() {
+        SelectionState.shared.set(Selection(core: core, voice: voice, tempo: sampleTempo))
     }
 
     /// Voice and tempo from the lines under Variable; only lines of level ok, errors about the
@@ -1113,7 +1154,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// SHORTCUTS_ROUND (duck.py) and reports them, then the entry disappears
     @objc private func shortcutsSetUp() {
         guard !shortcutsRunning else { return }
-        report(Texts.shortcutsTitle, Texts.shortcutsImport)
+        reportAndWait(Texts.shortcutsTitle, Texts.shortcutsImport)
         shortcutsRunning = true
         duckShow()
         hook(["duck", "shortcuts", "--json"]) { run in
@@ -1234,6 +1275,18 @@ final class MenuBar: NSObject, NSMenuDelegate {
     @objc private func stop() { hook(["key-stop"]) }
     @objc private func replay() { hook(["replay"]) }
 
+    @objc private func hotkeysShow() { hotkeysWindow.show() }
+
+    /// A shortcut does the same as the entry in the menu
+    private func hotkeyPressed(_ command: HotkeyCommand) {
+        switch command {
+        case .stop: stop()
+        case .pause: pauseToggle()
+        case .replay: replay()
+        case .mute: muteToggle()
+        }
+    }
+
     @objc private func voiceChoose(_ sender: NSMenuItem) {
         let name = sender.title
         reading += 1
@@ -1242,6 +1295,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             let json = run.json
             let (effective, takesEffect) = MenuBar.applied(json, chosen: name, previous: self.voice)
             self.voice = effective ?? Identity.defaultVoice
+            self.selectionShare()
             let sources = json["overridden"] as? [String] ?? []
             if !takesEffect && !sources.isEmpty {
                 self.report(Texts.overridden, Texts.overriddenText(Texts.theVoice, sources))
@@ -1265,9 +1319,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
             if takesEffect {
                 self.tempoKnown = true
                 self.tempoInvalid = false
+                self.selectionShare()
                 self.sample()
                 return
             }
+            self.selectionShare()
             let sources = json["overridden"] as? [String] ?? []
             if !sources.isEmpty {
                 self.report(Texts.overridden, chosen == nil
@@ -1378,7 +1434,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         alert.addButton(withTitle: Texts.sourceCode)
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertSecondButtonReturn {
-            NSWorkspace.shared.open(URL(string: "\(Identity.repo)/releases/tag/v\(version)")!)
+            NSWorkspace.shared.open(URL(string: "\(Identity.repo)/tree/v\(version)")!)
         }
     }
 
@@ -1415,7 +1471,20 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     @objc private func quit() { NSApp.terminate(nil) }
 
+    /// The same report comes only once as long as it is open: a shortcut can be pressed several
+    /// times while it waits. Through the RunLoop instead of at once: a runModal in a block of the
+    /// main queue would hold back the results of the further calls, and they would report one after
+    /// another after the closing. Different reports follow one another
     private func report(_ title: String, _ text: String) {
+        guard openReports.insert(title + text).inserted else { return }
+        RunLoop.main.perform(inModes: [.default]) {
+            self.reportAndWait(title, text)
+            self.openReports.remove(title + text)
+        }
+    }
+
+    /// Returns only when the report is closed
+    private func reportAndWait(_ title: String, _ text: String) {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = text

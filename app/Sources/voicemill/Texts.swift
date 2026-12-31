@@ -146,6 +146,7 @@ enum Texts {
     static let pauseCoreTooOld = "The registered installation does not know the pause yet. "
         + "Update it or switch the conversation mode to the app."
     static let stop = "Stop"
+    static let stopHelp = "A right-click on the symbol in the menu bar does the same"
     static let replay = "Replay"
     /// With the count, nil as long as it has not been read
     static func missed(_ count: Int?) -> String {
@@ -227,6 +228,37 @@ enum Texts {
     static let remove = "Remove …"
     static let quitService = "Quit service"
     static let startAtLogin = "Start at login"
+    /// Keyboard shortcuts: menu entry, window and reasons why one does not work
+    static func hotkeys(withoutEffect: Int) -> String {
+        withoutEffect == 0 ? "Keyboard shortcuts …"
+            : "Keyboard shortcuts … (\(withoutEffect) without effect)"
+    }
+    static let hotkeysTitle = "Keyboard shortcuts"
+    static let hotkeysTurnOn = "Use keyboard shortcuts in every program"
+    static let pauseAndResume = "Pause and resume"
+    static let hotkeyNone = "none"
+    static let hotkeyPress = "Press keys …"
+    static func hotkeyChange(_ command: String) -> String { "Change the shortcut for \(command)" }
+    static func hotkeyClear(_ command: String) -> String { "Remove the shortcut for \(command)" }
+    static let hotkeysSuggestions = "Restore suggestions"
+    static let hotkeysNotice = "The shortcuts apply as long as voicemill runs in the menu bar. "
+        + "If another program uses the same shortcut, usually only voicemill still reacts. "
+        + "voicemill cannot detect that."
+    static let hotkeyRecordingNotice = "⎋ cancels, ⌫ removes the shortcut. If a key press does not "
+        + "arrive here, another program or macOS already uses it."
+    static let hotkeyTooFew = "Use at least two of the keys ⌃, ⌥ and ⌘, otherwise other programs can "
+        + "no longer use this shortcut. Function keys also work on their own."
+    static func hotkeyDuplicate(_ command: String) -> String { "Already used for \"\(command)\"." }
+    static let hotkeyFromMacOS = "macOS itself uses this one. You can change it in System Settings "
+        + "under Keyboard > Keyboard Shortcuts."
+    static let hotkeyTaken = "Another program has reserved this shortcut for itself."
+    static func hotkeyRejected(_ status: Int32) -> String {
+        "macOS does not accept this shortcut (error \(status))."
+    }
+    static let spaceBar = "Space"
+    /// A 5 on the keypad is another key than the one in the upper row
+    static func keypad(_ char: String) -> String { "\(char) (keypad)" }
+    static func keyNumber(_ number: UInt32) -> String { "Key \(number)" }
     static let openLog = "Open log"
     static let about = "About voicemill"
     static let updates = "Check for updates …"
@@ -339,6 +371,18 @@ enum Texts {
         + "no entry of this app."
     static let removed = "Removed. Claude no longer speaks."
     static let errorTitle = "That did not work"
+
+    // Errors of the actions in the Shortcuts app; their titles are in Actions.swift
+    static let actionCoreUnknown = "voicemill is not ready yet. Try again in a minute."
+    static let actionCoreDoesNotStart = "voicemill could not start its core. Install the app again."
+    static func actionCloneDoesNotStart(_ dir: String) -> String {
+        "voicemill could not start the registered installation. Run setup.sh in \(dir)."
+    }
+    static let actionModelsMissing = "The speech models are still missing. Download them in "
+        + "voicemill under Conversation mode > Set up."
+    static let actionDurationLimits = "The duration must be between 1 minute and 24 hours."
+    static let actionVolumeLimits = "The volume must be between 0 and 100 percent."
+
     static let aboutText = "Local English speech output for Claude Code, under the AGPL-3.0. "
         + "Audiobooks from texts and PDFs are made by the clone of the repo (narrate.sh)."
     static let sourceCode = "Source code"

@@ -46,6 +46,8 @@ Usage (as a hook, input is the hook JSON on stdin; setup: README.md next to this
     python3 integrations/claude-code/claude_speak.py key-mute DURATION   mute all devices
         with this deadline (30m, 2h, until 17:30), even if they are muted already; exit 2 if
         DURATION is not a duration
+    python3 integrations/claude-code/claude_speak.py key-unmute   unmute all devices, even if they
+        are unmuted already. Both end with 1 if this device did not follow
     python3 integrations/claude-code/claude_speak.py projects [--json]   projects of the last
         24 hours and muted projects, in remote mode from the computer that computes
     python3 integrations/claude-code/claude_speak.py project-mute NAME DURATION   project muted
@@ -158,8 +160,8 @@ together is in README.md next to this file; here only what is needed to read the
   silent because of solo.
 - /speak full goes to Claude (speak.md, "With full") and does not change the mode; the
   prompt hook catches it where nobody heard the answer (full_block).
-- /speak mute and /speak unmute (or key-mute) create or delete the file MUTE next to
-  player.lock on this device, on the devices of the device choice and on the Mac that
+- /speak mute and /speak unmute (or key-mute and key-unmute) create or delete the file MUTE next
+  to player.lock on this device, on the devices of the device choice and on the Mac that
   computes. Where it lies, nothing plays (LOCK_PY, REMOTE_PLAYER, play, speak_out, plus
   the service itself, speech_service.py); the mode of the sessions stays as it was.
   /speak mute DURATION (30m, 2h, until 17:30; mute_duration) writes a deadline into the second
@@ -2968,12 +2970,14 @@ def remote_mute_on(deadline: int | None) -> str:
             f"|| {{ rm -f {new}; exit 1; }}; {REMOTE_STOP}")
 
 
-def mute_set(mute: bool, deadline: int | None = None, not_understood: str = "") -> str:
+def mute_set(mute: bool, deadline: int | None = None,
+             not_understood: str = "") -> tuple[str, bool]:
     """All sessions muted or unmuted again: create or delete the file MUTE here and on every
     device from mute_targets, with a deadline (seconds since 1970) in the second line. Mute
     also ends what is playing right now and empties the queue of the service. Returns the
     sentence for the user, with the devices that ssh did not reach: the old state still holds
-    there. not_understood is a duration that mute_duration did not understand."""
+    there. Plus whether this device followed. not_understood is a duration that mute_duration
+    did not understand."""
     file = player_lock().with_name(MUTE)
     here_ok = True
     if mute:
@@ -3042,7 +3046,24 @@ def mute_set(mute: bool, deadline: int | None = None, not_understood: str = "") 
         sentence += (f" I did not understand the duration \"{not_understood}\", "
                      f"{'the default deadline applies' if deadline is not None else 'muted without a deadline'}.")
     log_line(f"Mute switch {'on' if mute else 'off'}: {sentence}")
-    return sentence
+    return sentence, here_ok
+
+
+def _key_switch(mute: bool, deadline: int | None = None) -> int:
+    """Switch and print the sentence. If this device did not follow, the sentence goes to stderr,
+    with exit 1. Another device that was not reachable is named only in the sentence: it is often
+    asleep, and the caller still got what there was to get here. SPEAK_REMOTE often stands only in
+    settings.json; without reading it the computer that computes would stay muted after unmute."""
+    _from_settings()
+    sentence, followed = mute_set(mute, deadline)
+    print(sentence, file=sys.stdout if followed else sys.stderr)
+    return 0 if followed else 1
+
+
+def key_unmute() -> int:
+    """Lift the mute switch on all devices, even if this one is unmuted already: the action of the
+    Shortcuts app is to result in unmuted and not to toggle."""
+    return _key_switch(False)
 
 
 def key_mute(duration: str | None = None) -> int:
@@ -3062,13 +3083,10 @@ def key_mute(duration: str | None = None) -> int:
                   if not_understood else "key-mute: duration missing (30m, 2h, until 17:30)",
                   file=sys.stderr)
             return 2
-        print(mute_set(True, deadline))
-        return 0
+        return _key_switch(True, deadline)
     if muted_since() is None:
-        print(mute_set(True, mute_default()))
-    else:
-        print(mute_set(False))
-    return 0
+        return _key_switch(True, mute_default())
+    return _key_switch(False)
 
 
 # --- Projects muted for a while ---------------------------------------------------------------
@@ -6453,6 +6471,14 @@ def _command(argv: list[str]) -> int | None:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
         config_apply()
         return key_mute(" ".join(argv[1:]))
+    # Before argparse like key-pause; the devices often stand only in the settings file
+    if argv[:1] == ["key-unmute"]:
+        logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+        if len(argv) > 1:
+            print("Usage: key-unmute, without any argument", file=sys.stderr)
+            return 2
+        config_apply()
+        return key_unmute()
     if argv[:1] == ["key-pause"]:
         # Before argparse like missed: an older version would otherwise report success quietly
         logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
@@ -6567,7 +6593,7 @@ def _hook_prompt(payload: dict, session: str) -> int:
         # duration the default deadline applies, otherwise muted without a deadline
         if switch == "mute" and deadline is None:
             deadline = mute_default()
-        sentence = mute_set(switch == "mute", deadline, not_understood)
+        sentence, _ = mute_set(switch == "mute", deadline, not_understood)
         if switch == "unmute":
             sentence += solo_notice(project(payload))
         print(json.dumps({"decision": "block", "reason": sentence}, ensure_ascii=False))

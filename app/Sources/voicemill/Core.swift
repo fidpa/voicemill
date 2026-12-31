@@ -7,7 +7,7 @@
 // marker), so that only one service with one state speaks (check --json, field hooks_core).
 import Foundation
 
-struct Core: Equatable {
+struct Core: Equatable, Sendable {
     let dir: URL
     let python: URL
     let inBundle: Bool
@@ -76,6 +76,9 @@ struct Core: Equatable {
 
 /// Result of a call: exit code, stdout, stderr and the last JSON line of stdout
 struct Run {
+    /// rc of a process that did not start; error is then the text of macOS
+    static let notStarted: Int32 = -1
+
     let rc: Int32
     let out: String
     let error: String
@@ -99,18 +102,34 @@ struct Run {
 }
 
 enum Call {
-    /// Run a process in the background; done comes on the main thread
-    static func start(_ p: Process, done: @escaping (Run) -> Void) {
+    /// Run a process in the background; done comes on the queue on, by default on the main thread.
+    /// input goes to stdin, started comes right after the start
+    static func start(_ p: Process, input: Data? = nil, on queue: DispatchQueue = .main,
+                      started: @escaping () -> Void = {}, done: @escaping (Run) -> Void) {
         let out = Pipe(), err = Pipe()
+        let into = input == nil ? nil : Pipe()
         p.standardOutput = out
         p.standardError = err
-        p.standardInput = FileHandle.nullDevice
+        p.standardInput = into ?? FileHandle.nullDevice
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 try p.run()
             } catch {
-                DispatchQueue.main.async { done(Run(rc: -1, out: "", error: "\(error)")) }
+                let run = Run(rc: Run.notStarted, out: "", error: "\(error)")
+                queue.async { done(run) }
                 return
+            }
+            started()
+            if let into, let input {
+                // Next to the reading, otherwise a long text and a full output would hold each
+                // other up. If the core ends before that, the writing is to fail and not end the
+                // app with SIGPIPE; its exit code says why it ended
+                let handle = into.fileHandleForWriting
+                _ = fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1)
+                DispatchQueue.global().async {
+                    try? handle.write(contentsOf: input)
+                    try? handle.close()
+                }
             }
             // Read both pipes before waiting: a full pipe would stop the process
             var errData = Data()
@@ -126,7 +145,7 @@ enum Call {
             let run = Run(rc: p.terminationStatus,
                           out: String(decoding: outData, as: UTF8.self),
                           error: String(decoding: errData, as: UTF8.self))
-            DispatchQueue.main.async { done(run) }
+            queue.async { done(run) }
         }
     }
 
@@ -160,7 +179,7 @@ enum Call {
         do {
             try p.run()
         } catch {
-            done(Run(rc: -1, out: "", error: "\(error)"))
+            done(Run(rc: Run.notStarted, out: "", error: "\(error)"))
         }
     }
 }

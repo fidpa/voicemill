@@ -5,6 +5,55 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-31: Actions for the Shortcuts app, keyboard shortcuts, right-click to stop
+
+Ported from Stimmwerk v0.63.0 to v0.65.0.
+
+### Added
+
+- **Five actions for the Shortcuts app.** The Mac app offers "Speak with voicemill", "Stop voicemill",
+  "Pause voicemill", "Mute voicemill" and "Set voicemill volume". Before, a shortcut needed a shell
+  command for that. Mute applies for a duration of 1 minute to 24 hours (2 hours by default) and, like
+  unmute, to all devices you have set up. From macOS 26 on the actions can also be put into automations.
+  In Stimmwerk they have so far been tried only in shortcuts started by hand or from the terminal.
+- "Speak with voicemill" can wait until the text has been spoken. If you abort the shortcut, exactly this
+  text stops.
+- **Keyboard shortcuts in the Mac app.** "Keyboard shortcuts …" in the menu turns on system-wide shortcuts
+  for Stop, Pause, Replay and Mute. Suggested are ⌃⌥⌘S, ⌃⌥⌘P, ⌃⌥⌘R and ⌃⌥⌘M; you can change or remove each of
+  them in the same window. They are off by default. They need no permission in the System Settings and also
+  work while T3 Code is in front, which swallows the keyboard shortcuts of the Shortcuts app (measured on
+  Stimmwerk).
+- The window refuses shortcuts that macOS or another command of the app uses. If another program uses the
+  same shortcut, usually only voicemill still reacts (measured on Stimmwerk); the app cannot detect that.
+- **A right-click on the symbol stops.** A right-click or ⌃-click on the symbol in the menu bar ends what is
+  playing without opening the menu.
+- **`key-unmute`** lifts the mute switch on all devices without toggling.
+- `speak.sh --pause`, `--resume` and `--pause-toggle` print the result for a script with `--json`.
+
+### Changed
+
+- **`key-mute` ends with exit 1 if this device could not be switched.** Before, it reported success then
+  too. Another device that is not reachable is still only named in the message.
+- Building the Mac app now needs Xcode. The Command Line Tools lack the tool that describes the actions.
+- **"Source code" under "About voicemill" opens the source code.** The link in the Mac app now leads to
+  the README and the files of the installed version, instead of to its release page.
+- **The menu of the Mac app separates speaking from setup.** A line now stands between the switches for
+  speaking ("Let answers finish" to "Lower other sounds") and "Conversation mode", "Notify when Core
+  Audio hangs" and "Start at login".
+- **A short answer gets a short spoken version.** `speak.md` now says that after a written answer of a few
+  sentences one spoken sentence with the result is usually enough. Before, Claude often also read out
+  what it had checked along the way.
+
+### Fixed
+
+- **The spoken version is in English in every session.** `speak.md` did not say so. With another
+  language set for Claude Code, or in a conversation in another language, Claude could write the speech
+  marker in that language, and the English voice read it out. The written answer keeps its language.
+- **`key-mute` also reaches the computer that computes if it stands only in `settings.json`.** Before, it
+  worked there only if `SPEAK_REMOTE` was in the settings file.
+- **The pause no longer says "nothing is sounding" while another computer or "Replay" plays here.** That
+  happened on devices that only play. It still cannot stop this sound, but now it says so.
+
 ## [0.20.0] - 2026-12-30: Play everything from a point in the history, faster hooks
 
 Ported from Stimmwerk v0.62.0 to v0.63.0.
@@ -1166,6 +1215,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.21.0]: https://github.com/fidpa/voicemill/releases/tag/v0.21.0
 [0.20.0]: https://github.com/fidpa/voicemill/releases/tag/v0.20.0
 [0.19.0]: https://github.com/fidpa/voicemill/releases/tag/v0.19.0
 [0.18.0]: https://github.com/fidpa/voicemill/releases/tag/v0.18.0

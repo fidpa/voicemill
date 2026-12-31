@@ -35,6 +35,16 @@ enum Identity {
     /// ("30m"), as /speak mute 30m understands it (MUTE_MINUTES, MUTE_DURATION_LIMITS)
     static let muteMinutes = [5, 15, 30, 60, 120, 360]
     static let muteUnit = "m"
+    /// Shortest and longest duration for key-mute in minutes (MUTE_DURATION_LIMITS in the hook
+    /// script, there in seconds); the action "Mute voicemill" names them in its message
+    static let muteMinuteLimits = 1...1440
+    /// Actions for the Shortcuts app: beginning of the source of a job, by which an abort stops
+    /// exactly that one, and for this many seconds speaking waits for the menu on a cold start
+    /// (check asks sleeping devices one after another, up to 6 s each)
+    static let actionSource = "shortcut-"
+    static let actionCoreDeadline: TimeInterval = 60
+    /// Field reason from speak.sh --pause --json when nothing sounds or waits
+    static let pauseEmpty = "empty"
     /// Note in the history when an answer stayed silent because its project is muted
     /// (SILENT_PROJECT in the hook script)
     static let silentProject = "project"
@@ -74,6 +84,7 @@ enum Identity {
     static let symbolQuitService = "power"
     static let symbolCoreAudio = "arrow.clockwise"
     static let symbolCoreAudioNotify = "bell"
+    static let symbolHotkeys = "keyboard"
     static let symbolLogin = "person.crop.circle.badge.checkmark"
     static let symbolLog = "doc.text"
     static let symbolAbout = "info.circle"
@@ -155,6 +166,12 @@ enum Identity {
     /// notified
     static let coreAudioNotify = "coreAudioNotify"
     static let coreAudioNotified = "coreAudioNotified"
+    /// UserDefaults: switch of the keyboard shortcuts (off by default) and their assignment per
+    /// command; without an assignment the suggestions apply (HotkeyCommand.suggestion)
+    static let hotkeysOn = "hotkeysOn"
+    static let hotkeysAssignment = "hotkeysAssignment"
+    /// Four characters by which the app recognizes its keyboard shortcuts at macOS ("VCML")
+    static let hotkeysSignature: UInt32 = 0x5643_4D4C
     /// Identifier of the notification; a new one replaces the old one
     static let coreAudioNotificationID = "core-audio"
     /// Right edge of the column in the menu "Projects" (until when muted, when last spoken)

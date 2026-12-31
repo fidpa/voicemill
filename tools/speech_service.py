@@ -5097,36 +5097,61 @@ def service_start(wait: bool = True, started: list | None = None) -> bool:
     return False
 
 
-def pause_command(action: str) -> int:
+def _foreign_player() -> bool:
+    """Whether a player holds the lock of this device right now and not the service: the answer of
+    another computer or "Replay". The service itself stands in it as LOCK_HOLDER, also in the pause
+    while the microphone is busy, in which nothing sounds; a player with its PID."""
+    try:
+        with open(LAST_PCM.with_name(LOCK), encoding="utf-8") as file:
+            if file_lock.try_lock(file):
+                return False  # free; closing gives it back
+            return file.read().split()[:1] not in ([], [LOCK_HOLDER])
+    except OSError:
+        return False  # without a lock file no player has ever played here
+
+
+def pause_command(action: str, as_json: bool = False) -> int:
     """--pause, --resume, --pause-toggle: switch and print the result as a sentence. Exit 1 if
-    the pause did not begin although it should, or the service does not reply."""
+    the pause did not begin although it should, or the service does not reply. as_json prints
+    pause, reason (as in the protocol) and error instead of the sentence, with the same exit: that
+    is how the Mac app tells "nothing to pause" from an error. pause is null if the service did not
+    say it."""
+    def end(rc: int, sentence: str, pause: bool | None = None, reason: str = "") -> int:
+        if rc:
+            log.error("%s", sentence)
+        if as_json:
+            print(json.dumps({"pause": pause, "reason": reason, "error": sentence if rc else ""},
+                             ensure_ascii=False))
+        elif not rc:
+            print(sentence)
+        return rc
+
     reply = {"ok": True, "pause": False, "reason": "already" if action == "off" else "empty"}
     if _reachable(socket_path()):
         try:
             reply = send({"cmd": "pause", "action": action})
         except (OSError, ValueError) as e:
-            log.error("Service does not reply: %s", e or type(e).__name__)
-            return 1
+            return end(1, f"Service does not reply: {str(e) or type(e).__name__}")
     if not reply.get("ok"):
         error = str(reply.get("error") or "unknown error")
         if error.startswith("Unknown command"):
             error = ("The running service does not know the pause yet, speak.sh --quit "
                      "restarts it")
-        log.error("%s", error)
-        return 1
-    reason = reply.get("reason")
+        return end(1, error)
+    pause, reason = bool(reply.get("pause")), str(reply.get("reason") or "")
+    # The service knows only its own jobs
+    if reason == "empty" and not WINDOWS and _foreign_player():
+        reason = "foreign"
     if reason == "empty":
-        log.error("Nothing is sounding or waiting right now that could be paused")
-        return 1
+        return end(1, "Nothing is sounding or waiting right now that could be paused", pause, reason)
     if reason == "foreign":
-        log.error("Another computer is playing here right now, the pause does not stop it")
-        return 1
-    if reply.get("pause"):
-        print(f"Paused. After {HAND_MAX / 60:g} minutes the pause ends by itself, "
-              "waiting answers then count as missed.")
-    else:
-        print("Nothing is paused." if reason == "already" else "Speaking on.")
-    return 0
+        return end(1, "Another computer or \"Replay\" is playing here right now, the pause does "
+                      "not stop that", pause, reason)
+    if pause:
+        return end(0, f"Paused. After {HAND_MAX / 60:g} minutes the pause ends by itself, "
+                      "waiting answers then count as missed.", pause, reason)
+    return end(0, "Nothing is paused." if reason == "already" else "Speaking on.",
+               pause, reason)
 
 
 def main() -> int:
@@ -5226,8 +5251,13 @@ def main() -> int:
     parser.add_argument("--fixed", default="", metavar="PART",
                         help="fixed part of the text, such as the start of an approval: the "
                              "service plays it from the stock once it is computed")
+    parser.add_argument("--json", action="store_true",
+                        help="with --pause, --resume and --pause-toggle: the result as JSON "
+                             "(pause, reason, error), for the Mac app")
     parser.add_argument("--idle", type=float, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.json and not (args.pause or args.resume or args.pause_toggle):
+        parser.error("--json works only with --pause, --resume and --pause-toggle")
 
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
@@ -5264,7 +5294,7 @@ def main() -> int:
         return quit_service(socket_path())
 
     if args.pause or args.resume or args.pause_toggle:
-        return pause_command("on" if args.pause else "off" if args.resume else "toggle")
+        return pause_command("on" if args.pause else "off" if args.resume else "toggle", args.json)
 
     if args.stop or args.status:
         else_current = args.stop and args.else_current

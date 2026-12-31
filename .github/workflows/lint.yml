@@ -61,10 +61,11 @@ jobs:
                       "$(grep -E '^soundfile==' requirements.txt)" \
                       "$(grep -E '^scipy==' requirements.txt)"
 
-      # Five tests always skip themselves here (four need mlx-audio: the player under the
+      # Six tests always skip themselves here (four need mlx-audio: the player under the
       # lock, taking back from its buffer for the priority and two probes of streaming with
-      # the real player). More means: a test has silently lost a dependency, and the CI
-      # checks less than it shows.
+      # the real player; app.yml checks the keyboard shortcuts and the actions of the Mac app on
+      # a Mac). More means: a test has silently lost a dependency, and the CI checks less than
+      # it shows.
       # shell: bash sets pipefail. Without it only the exit code of tee would count, and the job
       # would stay green with failed tests
       - name: Run tests
@@ -72,8 +73,8 @@ jobs:
         run: |
           python -m unittest discover -s tests -v 2>&1 | tee output.txt
           skipped="$(grep -oE 'skipped=[0-9]+' output.txt | cut -d= -f2 || true)"
-          if [ "${skipped:-0}" -gt 5 ]; then
-            echo "::error::${skipped} tests skipped, expected at most 5"
+          if [ "${skipped:-0}" -gt 6 ]; then
+            echo "::error::${skipped} tests skipped, expected at most 6"
             exit 1
           fi
 

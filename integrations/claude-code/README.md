@@ -932,8 +932,13 @@ places, the prefix of the stop hook also counts for the stop word.
 
 ## Keyboard shortcuts: stop, replay and mute
 
-Commands for keyboard shortcuts on the device that plays. They read no stdin and need only
-`python3` (from 3.9) and a clone of this repo on the device:
+**With the Mac app** "Keyboard shortcuts …" in the menu is enough: a window turns on system-wide
+shortcuts for Stop, Pause, Replay and Mute and changes them (off by default, suggested are ⌃⌥⌘S, P, R
+and M). A right-click on the symbol in the menu bar stops without a shortcut. Details are in the
+[README of the app](../../app/README.md#the-shell-in-swift).
+
+Without the app there are commands for keyboard shortcuts on the device that plays. They read no
+stdin and need only `python3` (from 3.9) and a clone of this repo on the device:
 
 | Command | Effect |
 |---|---|
@@ -942,7 +947,8 @@ Commands for keyboard shortcuts on the device that plays. They read no stdin and
 | `python3 <REPO>/integrations/claude-code/claude_speak.py replay --full` | reads out the whole newest answer in the history, prepared for listening (history, below); on the computer that runs Claude Code |
 | `python3 <REPO>/integrations/claude-code/claude_speak.py key-pause` | pauses what the service of this device is playing and what waits there, and speaks on the next time (Pause by hand, below) |
 | `python3 <REPO>/integrations/claude-code/claude_speak.py missed` | plays one after another what stayed silent (history, below); on the computer that runs Claude Code. Returns at once |
-| `python3 <REPO>/integrations/claude-code/claude_speak.py key-mute` | flips the mute switch like `/speak mute` and `/speak unmute`, depending on whether this device is muted right now (an expired deadline counts as unmuted), and prints the message. It mutes with `SPEAK_MUTE_DURATION` from the settings file, otherwise without a deadline. With a duration (`key-mute 30m`, `key-mute until 17:30`, as with `/speak mute`) it always mutes, with this deadline from now on; what is not a duration switches nothing and ends with exit 2. It reads the devices from the settings file and from `settings.json`; ssh must go through without a prompt |
+| `python3 <REPO>/integrations/claude-code/claude_speak.py key-mute` | flips the mute switch like `/speak mute` and `/speak unmute`, depending on whether this device is muted right now (an expired deadline counts as unmuted), and prints the message. It mutes with `SPEAK_MUTE_DURATION` from the settings file, otherwise without a deadline. With a duration (`key-mute 30m`, `key-mute until 17:30`, as with `/speak mute`) it always mutes, with this deadline from now on; what is not a duration switches nothing and ends with exit 2. It reads the devices from the settings file and from `settings.json`; ssh must go through without a prompt. If this device could not be switched, it ends with exit 1; another one that ssh does not reach is only named in the message |
+| `python3 <REPO>/integrations/claude-code/claude_speak.py key-unmute` | lifts the mute switch on all devices like `/speak unmute`, even if this device is unmuted already; exit 1 as with `key-mute` |
 
 The volume of this device is set by
 `python3 <REPO>/integrations/claude-code/claude_speak.py volume 60` (0 to 100, without a number
@@ -967,7 +973,8 @@ enter the command above and assign a keyboard shortcut in the details of the sho
 latter only with installed Command Line Tools, otherwise every key press opens the installation
 dialog. In the settings of the app under "Advanced" running scripts must be allowed. `replay`
 adds Homebrew to PATH itself, because the app starts without it. The labels in the interface may
-differ depending on the macOS version.
+differ depending on the macOS version. Some programs swallow these shortcuts while they are in front,
+such as T3 Code; those of the Mac app arrive there (measured on Stimmwerk).
 
 **Linux with GNOME:** Settings, Keyboard, "Custom Shortcuts", with the same command.
 
@@ -1174,10 +1181,11 @@ settings file, and the service reads it anew with every query. `com.rogueamoeba.
 `python3 <REPO>/integrations/claude-code/claude_speak.py key-pause` or "Pause" in the menu of the
 Mac app pauses what the speech service of this device is playing and what waits there. The same
 command or "Resume" speaks on, starting the begun sentence from the start. If a question is waiting,
-it comes first. From a terminal, `./speak.sh --pause` and `--resume` work too.
+it comes first. From a terminal, `./speak.sh --pause` and `--resume` work too; with
+`--json` they print `pause`, `reason` and `error` for a script.
 
 - If nothing is playing or waiting, the command says so and switches nothing. The same holds while
-  another computer plays here: its sound is already in the player.
+  another computer or "Replay" plays here: that sound is already in the player.
 - Stop and "Shh" discard the paused answer during the pause. The pause stays, otherwise the next
   session would start speaking at once. Mute discards everything that waits and ends the pause. What
   it discards counts as missed.

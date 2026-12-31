@@ -107,6 +107,9 @@ costs attention.
 
 - **Usually one to three sentences, at most about 60 words**, which is about half a minute.
   More only if a detailed explanation is explicitly wanted.
+- **A short answer gets a short marker.** If the written answer is only a few sentences long, one
+  sentence with the result is usually enough: "The prompt is deleted from the share." What was
+  checked along the way and is fine stays in the text.
 - **The result first.** After that only what needs to be known or decided now. Derivation,
   details and evidence stay in the written part; a pointer like "The details are in the
   text" is enough.
@@ -122,6 +125,9 @@ costs attention.
 The marker is spoken language, not text read aloud. The standard: the way a colleague at the
 next desk would say it.
 
+- **Always in English,** even if the conversation or the language set for Claude is another one,
+  because the voices only speak English. This also applies to the marker under "Interim". The
+  written answer stays in its language.
 - **Short sentences**, one thought per sentence, no nested clauses and no parentheses. The
   voice speaks sentence by sentence; a sentence over about 25 words sounds strained.
 - **Conversational tone:** address the listener as "you", full sentences, "I" and "we" are

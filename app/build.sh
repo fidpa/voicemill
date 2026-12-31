@@ -11,7 +11,8 @@
 #
 # Exit codes: 0 done and checked, 1 error (message on stderr), 2 wrong call.
 #
-# Needs: Mac with Apple Silicon, uv, Xcode or Command Line Tools (swiftc).
+# Needs: Mac with Apple Silicon, uv, Xcode. The Command Line Tools alone are not enough: they lack
+# appintentsmetadataprocessor, which describes the actions for the Shortcuts app.
 
 set -uo pipefail
 
@@ -28,6 +29,14 @@ step() { echo "== $*" >&2; }
 command -v uv >/dev/null 2>&1 || error "uv missing: brew install uv"
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOS_MIN}"
+
+# Working directory for the metadata of the actions; the trap clears it away after an abort too
+METADATA=""
+cleanup() {
+    [[ -n "${METADATA}" ]] && rm -rf -- "${METADATA}"
+    return 0
+}
+trap cleanup EXIT
 
 lock_write() {
     # Direct pins from requirements.txt for the names in packages.txt; uv resolves the rest. Via
@@ -60,6 +69,13 @@ if [[ -z "${VERSION}" ]]; then
     VERSION="$(git -C "${REPO}" describe --tags --always --dirty 2>/dev/null)" || VERSION="v0.0.0"
 fi
 [[ -f "${APP_DIR}/packages.lock" ]] || error "app/packages.lock missing: app/build.sh --lock"
+# Right at the start, not only after minutes behind Python and packages
+PROCESSOR="$(xcrun --find appintentsmetadataprocessor 2>/dev/null)" \
+    || error "appintentsmetadataprocessor missing: install Xcode and choose it with xcode-select"
+SDK="$(xcrun --sdk macosx --show-sdk-path)" || error "SDK for macOS not found"
+XCODE_BUILD="$(xcodebuild -version | awk '/^Build version/ {print $3}')" || XCODE_BUILD=""
+[[ -n "${XCODE_BUILD}" ]] || error "Build number of Xcode not readable"
+readonly PROCESSOR SDK XCODE_BUILD
 
 # CFBundleShortVersionString needs X.Y.Z, CFBundleVersion a growing number
 SHORT="$(echo "${VERSION#v}" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+')" || SHORT="0.0.0"
@@ -164,9 +180,28 @@ print(len(files), "modules loaded", file=sys.stderr)
 ' "${CORE_CODE[@]/#/${TARGET}/}" || error "A module of the core does not load in the bundle"
 
 step "Shell in Swift"
-xcrun swiftc -O -target "arm64-apple-macos${MACOS_MIN}" \
+readonly TARGET_SYSTEM="arm64-apple-macos${MACOS_MIN}"
+METADATA="$(mktemp -d "${BUILD_ROOT}/actions.XXXXXX")" || error "mktemp failed"
+# -wmo writes the fixed values of all files into one; from it and from the source code the metadata
+# of the actions (App Intents) come into being below. actions_protocols.json names the protocols
+# whose types the compiler records for that
+xcrun swiftc -O -wmo -module-name "${NAME}" -target "${TARGET_SYSTEM}" -sdk "${SDK}" \
+    -emit-const-values-path "${METADATA}/${NAME}.swiftconstvalues" \
+    -Xfrontend -const-gather-protocols-file -Xfrontend "${APP_DIR}/actions_protocols.json" \
     "${APP_DIR}/Sources/${NAME}/"*.swift -o "${BUNDLE}/Contents/MacOS/${NAME}" \
     || error "swiftc failed"
+
+step "Actions for the Shortcuts app"
+printf '%s\n' "${APP_DIR}/Sources/${NAME}/"*.swift > "${METADATA}/sources" \
+    && printf '%s\n' "${METADATA}/${NAME}.swiftconstvalues" > "${METADATA}/values" \
+    || error "Lists for the metadata cannot be written"
+# Ends with 0 even if it writes nothing; check_bundle.py checks what ends up in the bundle
+"${PROCESSOR}" --force --output "${RES}" --toolchain-dir "${PROCESSOR%/usr/bin/*}" \
+    --module-name "${NAME}" --sdk-root "${SDK}" --xcode-version "${XCODE_BUILD}" \
+    --platform-family macOS --deployment-target "${MACOS_MIN}" --target-triple "${TARGET_SYSTEM}" \
+    --source-file-list "${METADATA}/sources" --swift-const-vals-list "${METADATA}/values" \
+    > "${METADATA}/log" 2>&1 \
+    || { cat "${METADATA}/log" >&2; error "Metadata of the actions cannot be created"; }
 sed -e "s/@NAME@/${NAME}/g" -e "s/@IDENTIFIER@/${IDENTIFIER}/g" -e "s/@VERSION@/${SHORT}/g" \
     -e "s/@BUILD@/${BUILD}/g" -e "s/@MACOS_MIN@/${MACOS_MIN}/g" \
     "${APP_DIR}/Info.plist" > "${BUNDLE}/Contents/Info.plist" || error "Info.plist failed"

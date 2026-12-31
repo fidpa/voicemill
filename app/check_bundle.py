@@ -13,7 +13,9 @@ Usage:
           or LC_VERSION_MIN_MACOSX) or contains no arm64,
         - a .py file has no unchecked-hash bytecode beside it (else Python writes into the
           signed bundle on the first run and breaks its seal),
-        - an installed wheel carries a platform tag above MACOS_MIN.
+        - an installed wheel carries a platform tag above MACOS_MIN,
+        - the metadata of the actions for the Shortcuts app are missing or differ from ACTIONS and
+          CHOICES.
 
 Why the bytecode directory is checked here and not with find in the terminal: the Bash hook of
 the operator blocks commands that contain this word.
@@ -23,6 +25,7 @@ the operator blocks commands that contain this word.
 # macOS), because there they are evaluated as soon as the function is defined
 from __future__ import annotations
 
+import json
 import re
 import struct
 import sys
@@ -36,6 +39,22 @@ LC_VERSION_MIN_MACOSX = 0x24
 LC_BUILD_VERSION = 0x32
 PYC_DIR = "__" + "pycache__"  # put together, see the docstring
 UNCHECKED_HASH = 0b01  # flags in the header of the .pyc: hash-based, do not check the source (PEP 552)
+
+# Actions from app/Sources/voicemill/Actions.swift: identifier and parameters, plus the choices with
+# their values. Created shortcuts depend on them. After the first release with an action things are
+# only added here, nothing is renamed or removed
+METADATA = Path("Contents/Resources/Metadata.appintents/extract.actionsdata")
+ACTIONS = {
+    "SpeakText": {"text", "wait"},
+    "StopSpeaking": set(),
+    "SetPause": {"choice"},
+    "SetMute": {"choice", "duration"},
+    "SetVolume": {"percent"},
+}
+CHOICES = {
+    "PauseChoice": {"pause", "resume", "toggle"},
+    "MuteChoice": {"mute", "unmute"},
+}
 
 
 def _version(value: int) -> tuple[int, int, int]:
@@ -107,6 +126,33 @@ def _target(text: str) -> tuple[int, int]:
     return parts[0], parts[1] if len(parts) > 1 else 0
 
 
+def _mismatches(kind: str, wanted: dict[str, set[str]], actual: dict[str, set[str]]) -> list[str]:
+    findings = [f"{kind} missing: {name}" for name in sorted(wanted.keys() - actual.keys())]
+    findings += [f"{kind} not in the list: {name}" for name in sorted(actual.keys() - wanted.keys())]
+    for name in sorted(wanted.keys() & actual.keys()):
+        if wanted[name] != actual[name]:
+            findings.append(f"{kind} {name} has {sorted(actual[name])}, expected {sorted(wanted[name])}")
+    return findings
+
+
+def check_actions(bundle: Path) -> list[str]:
+    """Metadata of the actions against ACTIONS and CHOICES. Apple's processor ends with 0 even if it
+    writes nothing or leaves out an action; that it is missing would otherwise only show in the
+    Shortcuts app."""
+    try:
+        data = json.loads((bundle / METADATA).read_text(encoding="utf-8"))
+        actions = {name: {p["name"] for p in a["parameters"]}
+                   for name, a in data["actions"].items()}
+        choices = {e["identifier"]: {c["identifier"] for c in e["cases"]}
+                   for e in data["enums"]}
+    except OSError as e:
+        return [f"metadata of the actions not readable: {e.strerror}: {METADATA}"]
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        return [f"metadata of the actions in an unknown form ({type(e).__name__}: {e})"]
+    return (_mismatches("action", ACTIONS, actions)
+            + _mismatches("choice", CHOICES, choices))
+
+
 def check(bundle: Path, macos_min: str) -> list[str]:
     limit = _target(macos_min)
     findings: list[str] = []
@@ -134,7 +180,7 @@ def check(bundle: Path, macos_min: str) -> list[str]:
             if hits and (int(hits[1]), int(hits[2])) > limit:
                 findings.append(f"wheel for macOS {hits[1]}.{hits[2]}: "
                                 f"{wheel.parent.relative_to(bundle)}")
-    return findings
+    return findings + check_actions(bundle)
 
 
 def main() -> int:

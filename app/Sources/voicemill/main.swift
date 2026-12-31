@@ -6,7 +6,8 @@
 // by app/build.sh with xcrun swiftc, without an Xcode project. Texts are in Texts.swift, names
 // and paths in Identity.swift, the symbol in Symbol.swift, the menu in MenuBar.swift, the setup
 // window in Setup.swift, the lowering of other sounds in Ducker.swift, the restart of Core Audio
-// and the notification about it in CoreAudio.swift.
+// and the notification about it in CoreAudio.swift, the keyboard shortcuts in Hotkeys.swift and
+// their window in HotkeysWindow.swift.
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {

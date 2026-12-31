@@ -490,7 +490,7 @@ class Defaults(unittest.TestCase):
         # every duration, otherwise the entry would end with exit 2
         import re
 
-        from claude_speak import duration_seconds
+        from claude_speak import MUTE_DURATION_LIMITS, duration_seconds
         repo = SCRIPT.parent.parent.parent
         identity = (repo / "app" / "Sources" / "voicemill" / "Identity.swift").read_text(
             encoding="utf-8")
@@ -502,6 +502,10 @@ class Defaults(unittest.TestCase):
         self.assertEqual(minutes, [5, 15, 30, 60, 120, 360])
         for m in minutes:
             self.assertEqual(duration_seconds(f"{m}{unit.group(1)}"), m * 60, m)
+        # The action for the Shortcuts app refuses other durations itself
+        limits = re.search(r"static let muteMinuteLimits = (\d+)\.\.\.(\d+)", identity)
+        self.assertIsNotNone(limits)
+        self.assertEqual(tuple(int(g) * 60 for g in limits.groups()), MUTE_DURATION_LIMITS)
 
     def test_every_voice_complete_and_documented(self):
         # Every voice needs recording and text, mono 24 kHz, 10 to 20 seconds (README, "Your
@@ -4234,6 +4238,82 @@ class MuteSwitch(unittest.TestCase):
                 self.assertIn(sentence, run.stderr)
         self.assertFalse(self._mute().exists())
         self.assertFalse(self.log_file.exists())
+
+    def _command(self, *arguments: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPT), *arguments], text=True,
+                              capture_output=True, env=self.env, timeout=30)
+
+    def _only_in_the_file(self) -> None:
+        """Devices only in the settings file, the way the app calls the command."""
+        conf = self.tmp / ".config" / "voicemill" / "speak.conf"
+        conf.parent.mkdir(parents=True)
+        conf.write_text("".join(f"{name}={self.env.pop(name)}\n" for name in (
+            "SPEAK_DEVICES", "SPEAK_REMOTE", "SPEAK_REMOTE_REPO")), encoding="utf-8")
+
+    def test_key_unmute_knows_the_devices_of_the_settings_file(self):
+        self.env["SPEAK_DEVICES"] = "office"
+        self._only_in_the_file()
+        for previous in ("muted", "unmuted"):
+            with self.subTest(previous=previous):
+                for place in ("", "office", "mac") if previous == "muted" else ():
+                    self._mute(place).parent.mkdir(parents=True, exist_ok=True)
+                    self._mute(place).write_text("1700000000\n", encoding="utf-8")
+                run = self._command("key-unmute")
+                self.assertEqual((run.returncode, run.stdout), (
+                    0, "Conversation mode: unmuted again here and on office, mac.\n"), run.stderr)
+                for place in ("", "office", "mac"):
+                    self.assertFalse(self._mute(place).exists(), place)
+
+    def test_key_unmute_takes_no_argument(self):
+        self._key("30m")
+        run = self._command("key-unmute", "30m")
+        self.assertEqual((run.returncode, run.stdout), (2, ""))
+        self.assertTrue(self._mute().exists())
+
+    def test_key_fails_when_this_device_does_not_follow(self):
+        # A directory in the place of the file: neither to be replaced nor deleted, not even for
+        # root as in Docker. The command switches the other devices anyway
+        self.env["SPEAK_DEVICES"] = "office"
+        self._mute().mkdir(parents=True)
+        for command, there in ((("key-mute", "30m"), True), (("key-unmute",), False),
+                               (("key-mute",), False)):
+            with self.subTest(command=command):
+                run = self._command(*command)
+                self.assertEqual((run.returncode, run.stdout), (1, ""), run.stderr)
+                # The app shows the last line
+                self.assertIn("Not reached: here", run.stderr.splitlines()[-1])
+                self.assertEqual(self._mute("office").exists(), there)
+
+    def test_key_does_not_take_the_next_press_for_a_failure(self):
+        # The call waits up to eight seconds for other devices; if a second one switches back in
+        # that time, the first one still did what it should
+        ssh = self.bin / "ssh"
+        ssh.write_text('#!/bin/sh\nrm -f "$ROOT/.cache/voicemill/mute"\nexit 0\n',
+                       encoding="utf-8")
+        for command in (("key-mute", "30m"), ("key-mute",)):
+            with self.subTest(command=command):
+                run = self._command(*command)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertFalse(self._mute().exists())
+
+    def test_key_knows_the_computer_from_settings_json(self):
+        # /speak mute in a session reaches it; without reading the file it would stay muted
+        self.env["SPEAK_DEVICES"] = "office"
+        settings = self.tmp / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"env": {
+            "SPEAK_REMOTE": self.env.pop("SPEAK_REMOTE")}}), encoding="utf-8")
+        for command, muted in ((("key-mute", "30m"), True), (("key-unmute",), False)):
+            with self.subTest(command=command):
+                self.assertIn("on office, mac", self._command(*command).stdout)
+                self.assertEqual(self._mute("mac").exists(), muted)
+
+    def test_key_succeeds_even_when_another_device_sleeps(self):
+        for command in (("key-mute", "30m"), ("key-unmute",)):
+            with self.subTest(command=command):
+                run = self._command(*command)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("Not reached: asleep", run.stdout)
 
     def test_deadline_on_all_devices(self):
         previous = int(time.time())

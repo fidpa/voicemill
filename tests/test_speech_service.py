@@ -3379,6 +3379,67 @@ class HandPause(unittest.TestCase):
                 unittest.mock.patch.object(self.s.log, "error"):
             self.assertEqual((self.s.pause_command("toggle"), self.s.pause_command("off")), (1, 0))
 
+    def _json_run(self, argument: str, reachable: bool, reply) -> tuple[int, dict]:
+        """main() with --json; reply is that of the service or an error while sending."""
+        out = io.StringIO()
+        sending = {"side_effect": reply} if isinstance(reply, Exception) \
+            else {"return_value": reply}
+        with unittest.mock.patch.object(sys, "argv", ["speech_service.py", argument, "--json"]), \
+                unittest.mock.patch.object(self.s, "_reachable", return_value=reachable), \
+                unittest.mock.patch.object(self.s, "send", **sending), \
+                unittest.mock.patch.object(self.s.log, "error"), \
+                contextlib.redirect_stdout(out):
+            rc = self.s.main()
+        return rc, json.loads(out.getvalue())
+
+    def test_command_with_json_tells_empty_from_failed(self):
+        cases = (
+            ("--pause", True, {"ok": True, "pause": True, "reason": ""}, (0, True, "", False)),
+            ("--resume", True, {"ok": True, "pause": False, "reason": ""}, (0, False, "", False)),
+            ("--pause", True, {"ok": True, "pause": False, "reason": "empty"},
+             (1, False, "empty", True)),
+            ("--pause-toggle", True, {"ok": True, "pause": False, "reason": "foreign"},
+             (1, False, "foreign", True)),
+            ("--pause", False, None, (1, False, "empty", True)),
+            ("--resume", False, None, (0, False, "already", False)),
+            # Whether a pause applies is not known then
+            ("--resume", True, OSError("gone"), (1, None, "", True)),
+            ("--pause", True, {"ok": False, "error": "Unknown command: pause"},
+             (1, None, "", True)))
+        for argument, reachable, reply, (rc, pause, reason, error) in cases:
+            with self.subTest(argument=argument, reply=reply):
+                actual, out = self._json_run(argument, reachable, reply)
+                self.assertEqual((actual, out["pause"], out["reason"], bool(out["error"])),
+                                 (rc, pause, reason, error))
+
+    def test_empty_does_not_mean_silent_while_another_player_plays(self):
+        # A device that only plays: the service is off or has nothing, the sound plays anyway
+        empty = {"ok": True, "pause": False, "reason": "empty"}
+        for reachable in (False, True):
+            self.assertEqual(self._json_run("--pause", reachable, empty)[1]["reason"], "empty")
+        holder = self._holder()
+        for reachable in (False, True):
+            with self.subTest(reachable=reachable):
+                rc, out = self._json_run("--pause", reachable, empty)
+                self.assertEqual((rc, out["pause"], out["reason"]), (1, False, "foreign"))
+        self.assertIsNone(holder.poll())
+
+    def test_empty_also_when_the_service_itself_holds_the_lock(self):
+        # In the pause while the microphone is busy it holds it without anything sounding
+        self._holder(f"{self.s.LOCK_HOLDER} {int(time.time())} 1")
+        empty = {"ok": True, "pause": False, "reason": "empty"}
+        self.assertEqual(self._json_run("--pause", True, empty)[1]["reason"], "empty")
+
+    def test_json_applies_only_to_the_pause(self):
+        with unittest.mock.patch.object(sys, "argv", ["speech_service.py", "--stop", "--json"]), \
+                unittest.mock.patch.object(self.s, "_reachable", return_value=True), \
+                unittest.mock.patch.object(self.s, "send") as send, \
+                contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as end:
+            self.s.main()
+        self.assertEqual(end.exception.code, 2)
+        send.assert_not_called()
+
 
 @unittest.skipUnless(MLX_AUDIO, "mlx-audio missing (only in the .venv on the Mac)")
 class PriorityWithRealPlayer(unittest.TestCase):
