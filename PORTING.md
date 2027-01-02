@@ -18,6 +18,7 @@ language requires otherwise. Such places are listed below with a reason.
 | Tag | `v0.67.0` |
 | Commit | `de167e148c15924d5feb724e32571896e8fded33` |
 | Read from | the tag (`git show v0.67.0:<path>`), never the working tree |
+| Already taken over beyond the tag | only `README.md` of commit `5cd30f5` (2027-01-02): demo video, menu of the app and the section on the speech service as lists |
 
 ## Port status
 
