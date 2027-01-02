@@ -47,8 +47,15 @@ final class SetupModel: ObservableObject {
     @Published var message = ""
     @Published var working = false
     @Published var keep = false
-    private var checkValue = ""
-    private var checkValueSwitch = ""
+    /// The last plan came back without a check value; the window then offers "Try again"
+    @Published private(set) var planMissing = false
+    /// Check values for the plan shown. Empty they lock the buttons: with an empty value the core
+    /// would write unchecked
+    @Published private(set) var checkValue = ""
+    @Published private(set) var checkValueSwitch = ""
+    /// Requests for the plan, counted, and the latest whose answer applies
+    private var planRequest = 0
+    private var planState = 0
 
     func macCheck() {
         let path = Bundle.main.bundlePath
@@ -131,12 +138,23 @@ final class SetupModel: ObservableObject {
 
     /// Fetch the plan without writing; with another installation also the plan with --switch,
     /// so that the user sees what that changes. afterError leaves the message of a failed
-    /// registration standing
+    /// registration standing. Answers can overtake each other: only one applies whose switches
+    /// still stand the same and after which no later one came
     func planFetch(afterError: Bool = false) {
         if !afterError { message = "" }
-        Call.start(core.process(core.hookScript, ["register"] + options + ["--json"])) { run in
+        planMissing = false
+        checkValue = ""
+        checkValueSwitch = ""
+        planRequest += 1
+        let request = planRequest, input = options
+        Call.start(core.process(core.hookScript, ["register"] + input + ["--json"])) { run in
+            guard input == self.options, request > self.planState else { return }
+            self.planState = request
+            // An older answer to the same switches may already have reported an error
+            if !afterError { self.message = "" }
             let json = run.json
             self.checkValue = json["check_value"] as? String ?? ""
+            self.planMissing = self.checkValue.isEmpty
             self.plan = Self.lines(json)
             let conflicts = json["conflicts"] as? [String] ?? []
             self.conflict = conflicts.contains { $0.contains("other installation") }
@@ -147,10 +165,18 @@ final class SetupModel: ObservableObject {
             }
             if self.conflict {
                 let p = self.core.process(self.core.hookScript,
-                                          ["register"] + self.options + ["--switch", "--json"])
+                                          ["register"] + input + ["--switch", "--json"])
                 Call.start(p) { run in
-                    self.checkValueSwitch = run.json["check_value"] as? String ?? ""
+                    guard input == self.options, request == self.planState else { return }
                     self.planSwitch = Self.lines(run.json)
+                    // A check value comes with conflicts too, switching would still not work
+                    if run.rc == 0, let value = run.json["check_value"] as? String, !value.isEmpty {
+                        self.checkValueSwitch = value
+                        return
+                    }
+                    self.planMissing = true
+                    let conflicts = run.json["conflicts"] as? [String] ?? []
+                    self.message = conflicts.isEmpty ? run.message : conflicts.joined(separator: "\n")
                 }
             }
         }
@@ -165,10 +191,12 @@ final class SetupModel: ObservableObject {
     }
 
     func register(switching: Bool) {
+        let value = switching ? checkValueSwitch : checkValue
+        guard !working, !value.isEmpty else { return }
         working = true
         message = ""
         let arguments = ["register"] + options + (switching ? ["--switch"] : [])
-            + ["--apply", switching ? checkValueSwitch : checkValue, "--json"]
+            + ["--apply", value, "--json"]
         Call.start(core.process(core.hookScript, arguments)) { run in
             self.working = false
             let json = run.json
@@ -194,6 +222,7 @@ final class SetupModel: ObservableObject {
 struct SetupView: View {
     @ObservedObject var model: SetupModel
     let close: () -> Void
+    static let size = NSSize(width: 560, height: 500)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -205,16 +234,23 @@ struct SetupView: View {
                 }
             }
             Divider()
-            Group {
-                switch model.step {
-                case 0: macCheck
-                case 1: models
-                case 2: listeningTest
-                case 3: conversationMode
-                default: done
+            // With an open change or a second installation the content is higher than the window;
+            // header and buttons below then stay in place
+            ScrollView {
+                Group {
+                    switch model.step {
+                    case 0: macCheck
+                    case 1: models
+                    case 2: listeningTest
+                    case 3: conversationMode
+                    default: done
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .frame(maxHeight: .infinity)
+            // Every step begins at the top
+            .id(model.step)
             Divider()
             HStack {
                 if model.step > 0 && model.step < 4 {
@@ -223,7 +259,9 @@ struct SetupView: View {
                 Spacer()
                 if model.step == 4 {
                     Button(Texts.close, action: close).keyboardShortcut(.defaultAction)
-                } else if model.step < 3 {
+                } else if model.step == 3 {
+                    conversationModeButtons
+                } else {
                     Button(Texts.next) { next() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(!nextPossible)
@@ -231,7 +269,7 @@ struct SetupView: View {
             }
         }
         .padding(20)
-        .frame(width: 560, height: 400)
+        .frame(width: Self.size.width, height: Self.size.height)
         .onAppear { model.macCheck() }
     }
 
@@ -338,22 +376,26 @@ struct SetupView: View {
             }
             if !model.message.isEmpty {
                 line(false, model.message)
-                if model.plan.isEmpty && !model.conflict {
+                if model.planMissing {
                     Button(Texts.retry) { model.planFetch() }
                 }
             }
             if model.conflict {
                 Text(Texts.otherInstallation).fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Button(Texts.keep) { model.keepChoose() }
-                    Button(Texts.switchToApp) { model.register(switching: true) }
-                        .disabled(model.working)
-                }
-            } else {
-                Button(Texts.register) { model.register(switching: false) }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(model.working || !model.message.isEmpty && model.plan.isEmpty)
             }
+        }
+    }
+
+    /// In the footer, so that they can be seen with long content too
+    @ViewBuilder private var conversationModeButtons: some View {
+        if model.conflict {
+            Button(Texts.keep) { model.keepChoose() }
+            Button(Texts.switchToApp) { model.register(switching: true) }
+                .disabled(model.working || model.checkValueSwitch.isEmpty)
+        } else {
+            Button(Texts.register) { model.register(switching: false) }
+                .keyboardShortcut(.defaultAction)
+                .disabled(model.working || model.checkValue.isEmpty)
         }
     }
 
@@ -382,7 +424,7 @@ final class SetupWindow {
         }
         let model = SetupModel()
         model.done = done
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 400),
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: SetupView.size),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = Texts.windowTitle
         window.isReleasedWhenClosed = false
@@ -390,8 +432,11 @@ final class SetupWindow {
             rootView: SetupView(model: model) { [weak self] in self?.close() })
         window.center()
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
-                                               object: window, queue: .main) { [weak self] _ in
-            model.loadCancel()
+                                               object: window, queue: .main) {
+            [weak self, weak model] _ in
+            // Weak, because the observer stays: otherwise every closed model would lie in memory
+            // until the end of the app
+            model?.loadCancel()
             self?.window = nil
         }
         self.window = window

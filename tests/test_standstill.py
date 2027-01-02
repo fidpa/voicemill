@@ -579,7 +579,7 @@ class Recover(WithService):
             self._accept(self._request("One.", "a"),
                          self._request("Two.", "b", supersede=now),
                          self._request("Three.", "c", priority=True))
-            self.assertEqual(self.service.jobs.qsize(), 2)
+            self.assertTrue(_wait_until(lambda: self.service.jobs.qsize() == 2))
             self._supervision().join(5)
         self.assertEqual(self.exits, [self.st.EXIT_RC])
         self.assertEqual(self.successors, [60])
@@ -673,7 +673,7 @@ class Recover(WithService):
 
     def _running(self, **extra):
         self._accept(self._request("Runs.", "a", **extra))
-        self.service.in_progress = self.service.jobs.get_nowait()
+        self.service.in_progress = self.service.jobs.get(timeout=5)
 
     def test_running_job_repeated_once(self):
         with self.assertLogs("speech_service", "INFO"):

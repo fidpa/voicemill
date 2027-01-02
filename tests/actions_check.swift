@@ -1,12 +1,15 @@
 // actions_check.swift - checks for app/Sources/voicemill/Actions.swift and ActionsRun.swift
 //
+// Also ReadSelection.swift (service for selected text), with a pasteboard of its own instead of the
+// clipboard. Whether macOS shows and calls the service only the running app shows.
+//
 // Compiled and started by tests/test_actions_app.py, together with Core.swift, Identity.swift and
 // Texts.swift. The core is a fake in the directory of the program (Bundle.main) and one next to it
 // as a clone: both write call and stdin to $HOME and do what stands in "behavior" there. No run
 // speaks, switches or starts a service. What the Shortcuts app does itself (ask for parameters,
 // show errors, abort) only the running app shows. Exit 0 if everything is right; one line per
 // mismatch, the count at the end.
-import Foundation
+import AppKit
 
 @main
 enum Check {
@@ -74,6 +77,8 @@ enum Check {
         await volume()
         await atOnce()
         await openDialog()
+        await readSelection()
+        await focus()
         await withoutPython()
         print("\(checked) checked, \(wrong) wrong")
         exit(wrong == 0 ? 0 : 1)
@@ -99,13 +104,18 @@ enum Check {
         async let spoken = result {
             try await ActionsRun.speak("Hello", wait: false, deadline: 10)
         }
+        // This is how macOS starts the app: the service arrives before the menu knows the core
+        request("Cold start")
         try? await Task.sleep(for: .milliseconds(200))
         SelectionState.shared.set(Selection(
             core: Core(dir: clone, python: clone.appendingPathComponent(Identity.pythonInClone),
                        inBundle: false),
             voice: "lecturer", tempo: "1.15"))
         equal(await spoken, "ok", "selection comes during the wait")
-        equal(calls().count, 2, "after that models and speaking")
+        await reader.call?.value
+        let after = calls()
+        equal(after.count, 4, "after that models and speaking for each")
+        equal(after.filter { $0.hasSuffix(" --selected") }.count, 1, "selected text on a cold start")
     }
 
     /// Arguments of the last speaking without the UUID of the source, the source separately
@@ -280,6 +290,140 @@ enum Check {
               "speak behind a dialog")
         closed.signal()
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        _ = calls()
+    }
+
+    // MARK: Selected text
+
+    static var notices: [String] = [], setups = 0, confirmed = 0
+    /// Instead of the real program before: the check activates none
+    static var appActive = false, givenBack = 0
+    static let center = NotificationCenter()
+    static let reader = SelectionReader(notice: { notices.append($0) }, setUp: { setups += 1 },
+                                        focus: FocusReturn(center: center, active: { appActive },
+                                                           target: { { givenBack += 1 } }),
+                                        confirm: { confirmed += 1 })
+
+    /// Call the service like macOS, with a pasteboard that disappears right after
+    static func request(_ text: String?) {
+        let board = NSPasteboard(name: NSPasteboard.Name("actions-check-\(UUID().uuidString)"))
+        board.clearContents()
+        if let text { board.setString(text, forType: .string) }
+        var error: NSString = ""
+        let begin = Date()
+        reader.readSelection(board, userData: nil, error: &error)
+        equal(Date().timeIntervalSince(begin) < 0.5, true, "the service returns right away")
+        equal(error, "", "no error to the other program")
+        board.releaseGlobally()
+    }
+
+    static func readSelection() async {
+        // A typo in Info.plist would otherwise stay silent: macOS would show the entry, which does nothing
+        let message = ProcessInfo.processInfo.environment["SERVICE"] ?? ""
+        equal(reader.responds(to: NSSelectorFromString("\(message):userData:error:")), true,
+              "NSMessage \"\(message)\" in Info.plist names the method")
+
+        behavior(modelsPresent + "\necho accepted")
+        for text in ["-v Greetings from the café\nsecond line", String(repeating: "Cafés 😀 ", count: 20_000)] {
+            request(text)
+            await reader.call?.value
+            let (without, source) = split(calls().last ?? "")
+            equal(without, "clone speak -v lecturer -t 1.15 --louder 8 --source --selected", "call of the service")
+            equal(source.hasPrefix("selected-") && source.count == 45, true, "source \(source)")
+            equal(read("input") == text, true, "text of the service, \(text.count) characters")
+        }
+        equal(notices, [], "no notice without an error")
+        equal(confirmed, 0, "no sound when the model is loaded")
+        behavior(modelsPresent + "\necho 'accepted, model loading'")
+        request("Hello")
+        await reader.call?.value
+        equal(confirmed, 1, "sound when the model has to load first")
+        _ = calls()
+
+        for empty in [nil, "", " \n\t"] {
+            request(empty)
+            equal(notices, [Texts.readingWithoutText], "selection without text")
+            notices = []
+        }
+        equal(calls(), [], "no call without text")
+
+        // The core takes long: the second click supersedes the first one, and its job ends
+        behavior(modelsPresent + "\n" + #"case "$*" in *--stop*) exit 0;; esac; "#
+            + #"grep -q First "$HOME/input" && exec sleep 30; exit 0"#)
+        request("First")
+        await waitFor("the first text") { read("calls").contains("--selected") && read("input") == "First" }
+        let begin = Date()
+        request("Second")
+        await reader.call?.value
+        equal(Date().timeIntervalSince(begin) < 10, true, "the second does not wait for the first")
+        equal(read("input"), "Second", "the second text arrives")
+        await waitFor("the stop of the first") { read("calls").contains("--stop") }
+        let lines = calls()
+        let first = split(lines.first { $0.contains("--selected") } ?? "").source
+        equal(lines.contains("clone speak --stop --source \(first)"), true, "stops only the first")
+        equal(notices, [], "superseding is not an error")
+
+        // The same text while the first call is still running: ends it instead of starting anew
+        await MainActor.run { request("First") }
+        await waitFor("the text before the second click") { read("calls").contains("--selected") }
+        await MainActor.run { request("First") }
+        await reader.call?.value
+        await waitFor("the stop after the second click") { read("calls").contains("--stop") }
+        equal(calls().filter { $0.contains("--selected") }.count, 1, "the second click sends nothing")
+        behavior(modelsPresent)
+        await MainActor.run { request("First") }
+        await reader.call?.value
+        equal(calls().filter { $0.contains("--selected") }.count, 1, "the third click reads aloud again")
+
+        for (core, wanted) in [
+            ("echo 'speech_service.py: error: unrecognized arguments: --selected' >&2; exit 2", Texts.readingCoreTooOld),
+            ("echo '12:00:01 Microphone in use by zoom.us' >&2; exit 1", "Microphone in use by zoom.us")] {
+            behavior(modelsPresent + "\n" + core)
+            request("Hello")
+            await reader.call?.value
+            equal(notices, [wanted], "notice: \(wanted)")
+            notices = []
+        }
+        equal(setups, 0, "the setup opens only without models")
+        behavior(#"echo '{"complete": false}'; exit 3"#)
+        request("Hello")
+        await reader.call?.value
+        equal(setups, 1, "without models the setup opens")
+        equal(notices, [], "and no notice with it")
+        _ = calls()
+    }
+
+    /// macOS brings the app to the front for the service, it gives the focus back exactly once
+    @MainActor static func focus() async {
+        func toTheFront() { center.post(name: NSApplication.didBecomeActiveNotification, object: nil) }
+        behavior(modelsPresent)
+        givenBack = 0
+        request("Hello")
+        equal(givenBack, 0, "only when the app is in front")
+        toTheFront()
+        equal(givenBack, 1, "then back to the program before")
+        toTheFront()
+        equal(givenBack, 1, "a window of the app keeps the focus after that")
+        await reader.call?.value
+
+        appActive = true
+        request(nil)
+        appActive = false
+        equal(givenBack, 2, "app already in front, selection without text")
+        toTheFront()
+        equal(givenBack, 2, "nothing noted any more after that")
+
+        request(nil)
+        try? await Task.sleep(for: .seconds(FocusReturn.deadline + 0.1))
+        toTheFront()
+        equal(givenBack, 2, "after the deadline the note no longer applies")
+
+        behavior(#"echo '{"complete": false}'; exit 3"#)
+        request("Hello")
+        await reader.call?.value
+        toTheFront()
+        equal(givenBack, 2, "the window of the setup stays in front")
+        notices = []
         _ = calls()
     }
 

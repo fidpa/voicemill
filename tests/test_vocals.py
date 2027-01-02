@@ -113,6 +113,62 @@ class Split(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self._parts(text), [text])
 
+    def test_tone_counts_for_exactly_one_sentence(self):
+        for text, expected in (
+                ("[serious] One. Two.", [("One.", True), (" Two.", False)]),
+                ("One. [Serious] Two! Three.",
+                 [("One. ", False), ("Two!", True), (" Three.", False)]),
+                ("[serious] One. [serious] Two.", [("One.", True), ("Two.", True)]),
+                ("[serious]: Careful: That deletes all of chapter No. 3 today. Good.",
+                 [("Careful: That deletes all of chapter No. 3 today.", True), (" Good.", False)]),
+                ("“One.” [serious] Two.", [("“One.” ", False), ("Two.", True)]),
+                ("[serious] One\n\nTwo.", [("One", True), ("\n\nTwo.", False)]),
+                ("One\n\n[serious] Two.", [("One\n\n", False), ("Two.", True)]),
+                ("[sigh] [serious] One.", [("[sigh] ", False), ("One.", True)]),
+                ("[serious] [sigh] One.", [("[sigh] One.", True)]),
+                ("[serious] The test by Dr. Meyer is gone, e.g. today. Good.",
+                 [("The test by Dr. Meyer is gone, e.g. today.", True), (" Good.", False)]),
+                ("[serious] It reports: “All gone.” Good.",
+                 [("It reports: “All gone.”", True), (" Good.", False)]),
+                ("[serious] One.\n\n[serious] Two.", [("One.\n\n", True), ("Two.", True)]),
+                ("One.", [("One.", False)]), ("One. [serious]", [("One. ", False)]),
+                ("[serious]", []), ("", []),
+                ("A [serious](https://example.org).",
+                 [("A [serious](https://example.org).", False)]),
+                # English only: an answer with No, a unit and a date end the sentence
+                ("[serious] No. That is gone.", [("No.", True), (" That is gone.", False)]),
+                ("[serious] It took 300 ms. Good.",
+                 [("It took 300 ms.", True), (" Good.", False)]),
+                ("[serious] Gone since May 3. Good.",
+                 [("Gone since May 3.", True), (" Good.", False)]),
+                ("[serious] The logs are gone, the caches etc. Good.",
+                 [("The logs are gone, the caches etc.", True), (" Good.", False)]),
+                ("[serious] Read the book by Miller et al. Good.",
+                 [("Read the book by Miller et al.", True), (" Good.", False)]),
+                ("[serious] It failed in Jan. Good.",
+                 [("It failed in Jan.", True), (" Good.", False)])):
+            with self.subTest(text=text):
+                self.assertEqual(self.vocals.split_tone(text), expected)
+        # English only: behind these abbreviations the sentence goes on
+        for sentence in (
+                "Prof. Miller resigned.", "Mr. Miller resigned.", "Mrs. Miller resigned.",
+                "Ms. Miller resigned.", "The office in St. Louis is closed.",
+                "It was the old build vs. the new one.", "It costs approx. 300 dollars.",
+                "All files incl. the backup are gone.", "That is wrong, cf. the log.",
+                "See Fig. 3 and p. 12.", "See Sec. 4, Ch. 5 and Vol. 6.", "On Jan. 5 it failed.",
+                "On Sept. 5 it failed.", "Logs, caches, etc. are gone.",
+                "The data of Miller et al. are gone."):
+            with self.subTest(sentence=sentence):
+                self.assertEqual(self.vocals.split_tone(f"[serious] {sentence} Good."),
+                                 [(sentence, True), (" Good.", False)])
+
+    def test_tone_in_the_middle_of_a_sentence_is_dropped(self):
+        with self.assertLogs("speech_service", "INFO"):
+            self.assertEqual(self.vocals.split_tone("That is [serious] meant. Good."),
+                             [("That is meant. Good.", False)])
+            self.assertEqual(self.vocals.split_tone("Good [serious]. Yes."),
+                             [("Good. Yes.", False)])
+
     def test_spelling_does_not_matter(self):
         import unicodedata
         for word in ("touché", "Touché", "TOUCHÉ", unicodedata.normalize("NFD", "touché")):
@@ -373,6 +429,76 @@ class InTheService(WithVoice):
             self.service._output(None, a, "G", "g", None, manners)
         self.assertEqual(refs, ["G", "E"])
         self.assertEqual(a.measurement["manners"], {"recording": 1, "narrating": 1})
+
+    def _with_serious(self, text: str, **extra) -> list[tuple[str, str]]:
+        """Job through the real speaker, the voice has serious.wav; per chunk text and recording
+        ("serious" or "base")."""
+        folder = self.dir / VOICE
+        self.sf.write(str(folder / "serious.wav"), _sine(2.0, 0.1), SR)
+        (folder / "serious.txt").write_text("Serious text.", encoding="utf-8")
+        original, pairs = self._chunk, []
+
+        def chunk(model, piece, ref_audio, ref_text, **kw):
+            pairs.append((piece, "serious" if ref_text == "Serious text." else "base"))
+            return original(model, piece)
+
+        self._chunk = chunk
+        self.job = self._job(text, **extra)
+        self._speaker(self.job)
+        return pairs
+
+    def test_serious_counts_only_for_the_sentence_after_it(self):
+        # The serious sentence is shorter than MIN_SENTENCE and stays alone anyway
+        serious = "The release has just failed."
+        self.assertEqual(self._with_serious(f"{self.A}. [serious] {serious} {self.B}"),
+                         [(f"{self.A}.", "base"), (serious, "serious"), (self.B, "base")])
+        self.assertEqual(self.lines[0]["manners"], {"recording": 2, "serious": 1})
+        self.assertNotIn("vocals", self.lines[0])
+        # Around the serious sentence lies the pause between sentences, not that of a paragraph
+        self.assertEqual(self.job.plan,
+                         [(f"{self.A}.", False), (serious, False), (self.B, True)])
+
+    def test_serious_without_recording_as_without_the_bracket(self):
+        text = f"{self.A}. {{}}The release has just failed. {self.B}"
+        self._speaker(self._job(text.format("[serious] ")), self._job(text.format("")))
+        self.assertEqual(self.computed[:len(self.computed) // 2],
+                         self.computed[len(self.computed) // 2:])
+        self.assertNotIn("[", " ".join(self.computed))
+
+    def test_serious_in_the_interim_sentence_stays_with_the_base_recording(self):
+        # The chunks stay the same as without the bracket too
+        self.assertEqual(self._with_serious(f"[serious] That went wrong. {self.B}",
+                                            level_match=True),
+                         [(f"That went wrong. {self.B}", "base")])
+
+    def test_serious_with_announcement_and_short_sentence(self):
+        self.service.last_source = "session-b"
+        self.assertEqual(
+            self._with_serious(f"[serious] The release has just failed. {self.B}",
+                               announce="From Test."),
+            [("From Test. The release has just failed.", "serious"), (self.B, "base")])
+
+    def test_serious_short_sentence_with_filler(self):
+        self.assertEqual(self._with_serious(f"[serious] That went wrong. {self.B}"),
+                         [(f"That went wrong. {self.vocals.FILLER}", "serious"),
+                          (self.B, "base")])
+
+    def test_serious_before_a_question(self):
+        fixed = "Claude has a question for you."
+        question = "Shall that still be finished today or is tomorrow enough?"
+        self.assertEqual(
+            self._with_serious(f"[serious] {self.A}. {fixed} {question}", priority=True,
+                               fixed_text=fixed),
+            [(f"{self.A}.", "serious"), (fixed, "base"), (question, "base")])
+
+    def test_serious_survives_the_pause(self):
+        a = self._job(f"{self.A}. [serious] The release has just failed.", serious=set())
+        a.plan = self.service._with_vocals(a, a.text)
+        self.service.player = self.BufferPlayer()
+        self.service.jobs.put(self._job("Question?", priority=True))
+        self.service.jobs.queue[0].source = "session-b"
+        self.assertTrue(self.service._pause(a, a.plan[1:], [], "priority"))
+        self.assertIn(a.rest.plan[0][0], a.rest.serious)
 
     def _pause(self, reason: str):
         """Plan with a vocal sound: the first chunk sounds, everything lies in the buffer, then it

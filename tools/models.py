@@ -18,8 +18,9 @@ Usage:
                {"event": "progress", "model": REPO, "loaded": BYTES, "total": BYTES}
                {"event": "done"} or {"event": "error", "message": TEXT}
 
-Exit codes: 0 complete or loaded, 1 error (no network, too little space, download failed),
-2 wrong call, 3 check: something is missing.
+Exit codes: 0 complete or loaded, 1 error (no network, too little space, download failed, reader of
+the output gone), 2 wrong call, 3 check: something is missing, 130 aborted (Ctrl-C, "Cancel" in the
+Mac app).
 
 Hugging Face does not resume an aborted file (huggingface_hub#4196): whoever aborts load loads
 the started file again next time. The next call of load clears its leftovers (*.incomplete).
@@ -306,5 +307,11 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    # os._exit instead of sys.exit: at the end Python would wait for the threads of
+    # huggingface_hub, and the download would go on until the 3 GB are there (measured on Stimmwerk
+    # on 2026-12-31). Nothing is lost: Output.report writes every line at once, the system releases
+    # the lock
     except KeyboardInterrupt:
-        sys.exit(130)
+        os._exit(130)
+    except BrokenPipeError:  # the app has ended
+        os._exit(1)

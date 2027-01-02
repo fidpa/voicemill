@@ -19,6 +19,9 @@
 #                                                  # ends as soon as the answer is in the transcript
 #                                                  # --id-from FILE: ID comes only later
 #   ./speak.sh --fixed "Part." "Text Part."        # fixed part from the stock
+#   ./speak.sh --selected -                        # selected text: at once, also when muted; the
+#                                                  # same once more ends it, so does --stop
+#                                                  # --selected
 #   ./speak.sh --stop [--source ID [--else-current]] | --status | --quit
 #   ./speak.sh --pause | --resume | --pause-toggle # pause what plays and waits here
 #                                                  # with --json the result as JSON

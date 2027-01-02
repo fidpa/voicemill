@@ -11,6 +11,8 @@ import importlib.util
 import io
 import json
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -155,6 +157,78 @@ class Models(unittest.TestCase):
             rc, events = self._load()
         self.assertEqual(rc, 1)
         self.assertIn("already being loaded", events[-1]["message"])
+
+    def _abort(self, cancel) -> tuple[int, float]:
+        """models.py as a program, the download is rebuilt: a thread from a pool as in
+        huggingface_hub goes on working for 30 s. Exit code and duration after cancel."""
+        (self.tmp / "rebuilt.py").write_text(REBUILT, encoding="utf-8")
+        # A background job of the shell passes on "ignore SIGINT", then the abort would never arrive
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        process = subprocess.Popen(
+            [sys.executable, "-B", str(self.tmp / "rebuilt.py"), str(REPO / "tools"),
+             str(self.dir)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait, 5)
+        self.addCleanup(process.kill)
+        for line in process.stdout:
+            if json.loads(line)["event"] == "progress":
+                break
+        else:
+            self.fail(process.stderr.read())
+        begin = time.monotonic()
+        cancel(process)
+        try:
+            rc = process.wait(10)
+        except subprocess.TimeoutExpired:
+            self.fail("the download goes on after the abort")
+        return rc, time.monotonic() - begin
+
+    @unittest.skipIf(sys.platform == "win32", "SIGINT does not reach a single process there")
+    def test_cancel_ends_the_download(self):
+        rc, duration = self._abort(lambda p: p.send_signal(signal.SIGINT))
+        self.assertEqual(rc, 130)
+        self.assertLess(duration, 5)
+
+    @unittest.skipIf(sys.platform == "win32", "pipes break with another error there")
+    def test_end_of_the_app_ends_the_download(self):
+        rc, duration = self._abort(lambda p: p.stdout.close())
+        self.assertEqual(rc, 1)
+        self.assertLess(duration, 5)
+
+
+# Runs through the real entry point of models.py; only the network and the list of models are
+# replaced
+REBUILT = """
+import sys, time, types
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+tools, folder = sys.argv[1:]
+sys.path.insert(0, tools)
+pool = ThreadPoolExecutor(1)
+
+def snapshot_download(*args, **kwargs):
+    return pool.submit(time.sleep, 30).result()
+
+hub = types.ModuleType("huggingface_hub")
+hub.snapshot_download = snapshot_download
+hub.constants = types.SimpleNamespace(HF_HUB_CACHE=folder)
+sys.modules["huggingface_hub"] = hub
+sys.modules["tqdm"] = types.ModuleType("tqdm")
+sys.modules["tqdm"].tqdm = type("tqdm", (), {})
+sys.argv = ["models.py", "load", "--json"]
+source = open(tools + "/models.py", encoding="utf-8").read()
+head, entry = source.split('if __name__ == "__main__":')
+module = types.ModuleType("__main__")
+module.__file__ = tools + "/models.py"
+exec(compile(head, "models.py", "exec"), module.__dict__)
+module.models = lambda: [("a/b", ["*"], "abc")]
+module.cache_dir = lambda repo: Path(folder)
+module.total = lambda repo, patterns, revision=None: (100, 0)
+module.complete = lambda repo, patterns, revision=None: False
+exec(compile("if True:" + entry, "models.py", "exec"), module.__dict__)
+"""
 
 
 if __name__ == "__main__":

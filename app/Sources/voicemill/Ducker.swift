@@ -40,9 +40,13 @@ private final class Begin {
 final class Ducker {
     /// Tells the menu that disturbed, soundsource or shortcuts changed
     var changed: (() -> Void)?
-    /// The watch reports that SoundSource runs; the app then creates no tap (duck.py)
+    /// The watch reports that SoundSource runs; the app then creates no tap (duck.py), and a failed
+    /// one no longer matters
     private(set) var soundsource = false {
-        didSet { if soundsource != oldValue { changed?() } }
+        didSet {
+            if soundsource { set(tapMissing: false) }
+            if soundsource != oldValue { changed?() }
+        }
     }
     /// Whether the two shortcuts for SoundSource are present; nil as long as the watch has not
     /// reported it, with an older core that does not know them, and as long as the ducking
@@ -50,9 +54,9 @@ final class Ducker {
     private(set) var shortcuts: Bool? {
         didSet { if shortcuts != oldValue { changed?() } }
     }
-    /// The watch ended several times, Core Audio does not answer, or the shortcuts fail
-    /// repeatedly; the menu shows a notice
-    var disturbed: Bool { aborted || hung || shortcutsError }
+    /// The watch ended several times, Core Audio does not answer or refuses the tap, or the
+    /// shortcuts fail repeatedly; the menu shows a notice
+    var disturbed: Bool { aborted || hung || shortcutsError || tapMissing }
     /// The watch reports shortcuts_error; it passes as soon as a call works again
     private var shortcutsError = false
     /// The watch could not be started or ended too often; until the next switching on
@@ -60,6 +64,8 @@ final class Ducker {
     /// A call to Core Audio has been running for over a minute; it passes as soon as it returns.
     /// On the first ducking that is mostly the permission dialog, which waits for the user
     private var hung = false
+    /// The last attempt to create the tap failed; it passes with the next one that works
+    private var tapMissing = false
 
     private let queue = DispatchQueue(label: "voicemill.ducker")
     private let begin = Begin()
@@ -76,15 +82,24 @@ final class Ducker {
     private var rate: Float = 48000
     private let level = DuckerLevel()
     private var dissolve: DispatchWorkItem?
+    /// Whether to duck. Without a tap that means: it failed, a new output device tries it once
+    /// more. With a tap but without wanted it is just fading out
+    private var wanted = false
+    /// Switching on that the last job belongs to (session on the main thread)
+    private var sessionOfSound = 0
 
     // Only on the main thread
     private var watch: Process?
     private var stopped = true
     private var attempts = 0
+    private var watchSince = Date.distantPast
     private var lastAlive = Date.distantPast
     private var supervision: Timer?
     private var switchTimer: Timer?
-    private var switchLast: Bool?
+    private var switchLast: Date?
+    /// Counts on as soon as ducking stops; what Core Audio still reports after that about an old
+    /// job no longer applies
+    private var session = 0
 
     init() {
         let path = Identity.duckLog
@@ -98,7 +113,7 @@ final class Ducker {
             try? FileManager.default.moveItem(at: path, to: old)
         }
         logFile = open(path.path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
-        queue.async { self.observe() }
+        onCoreAudio { self.observe() }
     }
 
     private func log(_ text: String) {
@@ -112,15 +127,17 @@ final class Ducker {
     // MARK: Watch (main thread)
 
     /// Starts or stops the watch according to the switch; at the start of the app, after a
-    /// click in the menu, when the menu opens and when the switch changes in the terminal
+    /// click in the menu, when the menu opens and when the switch changes in the terminal. A watch
+    /// given up after duckAttempts starts anew only after off and on again, as the notice in the
+    /// menu says; otherwise it would vanish when the menu opens
     func reconcile() {
-        let on = ServiceState.duckOn()
-        switchLast = on
+        let switchNow = ServiceState.duckSince()
+        if switchNow != switchLast { set(aborted: false) }
+        switchLast = switchNow
         switchWatch()
-        if on {
-            if watch == nil && stopped {
+        if switchNow != nil {
+            if watch == nil && stopped && !aborted {
                 attempts = 0
-                set(aborted: false)
                 start()
             }
         } else {
@@ -133,7 +150,7 @@ final class Ducker {
     private func switchWatch() {
         guard switchTimer == nil else { return }
         let t = Timer(timeInterval: Identity.duckSwitchRound, repeats: true) { [weak self] _ in
-            guard let self, ServiceState.duckOn() != self.switchLast else { return }
+            guard let self, ServiceState.duckSince() != self.switchLast else { return }
             self.reconcile()
         }
         RunLoop.main.add(t, forMode: .common)
@@ -141,11 +158,12 @@ final class Ducker {
     }
 
     private func set(aborted: Bool? = nil, hung: Bool? = nil,
-                     shortcutsError: Bool? = nil) {
+                     shortcutsError: Bool? = nil, tapMissing: Bool? = nil) {
         let before = disturbed
         if let aborted { self.aborted = aborted }
         if let hung { self.hung = hung }
         if let shortcutsError { self.shortcutsError = shortcutsError }
+        if let tapMissing { self.tapMissing = tapMissing }
         if disturbed != before { changed?() }
     }
 
@@ -191,13 +209,12 @@ final class Ducker {
         do {
             try p.run()
         } catch {
-            log("watch not startable: \(error)")
-            set(aborted: true)
-            stopped = true
+            onceMore("watch not startable: \(error)")
             return
         }
         watch = p
         lastAlive = Date()
+        watchSince = lastAlive
         if supervision == nil {
             let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.supervise() }
             RunLoop.main.add(t, forMode: .common)
@@ -213,7 +230,19 @@ final class Ducker {
         if let p = watch, p.isRunning { p.terminate() }
         watch = nil
         soundsourceForget()
-        onCoreAudio { self.dissolveNow() }
+        // If the call still hangs, the supervision reports it again after the next switching on
+        set(hung: false)
+        withoutSound()
+    }
+
+    /// Stop ducking and dissolve without a transition
+    private func withoutSound() {
+        session += 1
+        set(tapMissing: false)
+        onCoreAudio {
+            self.wanted = false
+            self.dissolveNow()
+        }
     }
 
     /// For the end of the app: wait at most one second, after that the tap ends with the app
@@ -241,7 +270,11 @@ final class Ducker {
         if on {
             let pids = (object["exempt"] as? [Int] ?? []).map { pid_t($0) }
             let factor = Float(object["factor"] as? Double ?? 0.25)
-            onCoreAudio { self.duck(pids, factor) }
+            let session = self.session
+            onCoreAudio {
+                self.sessionOfSound = session
+                self.duck(pids, factor)
+            }
         } else {
             onCoreAudio { self.rampUp() }
         }
@@ -252,7 +285,7 @@ final class Ducker {
         guard watch === process || watch == nil else { return }
         watch = nil
         soundsourceForget()
-        onCoreAudio { self.dissolveNow() }
+        withoutSound()
         guard !stopped, ServiceState.duckOn() else {
             stopped = true
             return
@@ -262,8 +295,14 @@ final class Ducker {
             stopped = true
             return
         }
+        if Date().timeIntervalSince(watchSince) >= Identity.duckStable { attempts = 0 }
+        onceMore("watch ended with \(rc)")
+    }
+
+    /// The watch does not run: start anew after a pause or give up after duckAttempts
+    private func onceMore(_ reason: String) {
         attempts += 1
-        log("watch ended with \(rc), attempt \(attempts) of \(Identity.duckAttempts)")
+        log("\(reason), attempt \(attempts) of \(Identity.duckAttempts)")
         guard attempts < Identity.duckAttempts else {
             stopped = true
             set(aborted: true)
@@ -275,14 +314,17 @@ final class Ducker {
     }
 
     /// Every second: without a sign of life from the watch, dissolve the tap. If a call to Core
-    /// Audio hangs for longer than a minute, the ducking counts as disturbed until it returns;
-    /// the first call waits for the permission dialog, therefore not earlier (on 2026-12-05 once
-    /// 13 s, once over a minute, until the user clicked)
+    /// Audio hangs for longer than duckHangs, the ducking counts as disturbed until it returns
     private func supervise() {
         if Date().timeIntervalSince(lastAlive) > Identity.duckSilent {
-            onCoreAudio { self.dissolveNow() }
+            onCoreAudio {
+                self.wanted = false
+                self.dissolveNow()
+            }
         }
-        let long = begin.date.map { Date().timeIntervalSince($0) > 60 } ?? false
+        let long = begin.date.map {
+            Date().timeIntervalSince($0) > Identity.duckHangs
+        } ?? false
         if long && !hung {
             log("a call to Core Audio has been running for over a minute "
                 + "(possibly waiting for the permission)")
@@ -295,11 +337,15 @@ final class Ducker {
     // MARK: Core Audio (queue)
 
     private func onCoreAudio(_ work: @escaping () -> Void) {
-        queue.async {
-            self.begin.date = Date()
-            work()
-            self.begin.date = nil
-        }
+        queue.async { self.measure(work) }
+    }
+
+    /// Around every work on the queue, also around the one that Core Audio or a timer starts
+    /// there: otherwise the supervision does not see when it hangs
+    private func measure(_ work: () -> Void) {
+        begin.date = Date()
+        work()
+        begin.date = nil
     }
 
     private static let system = AudioObjectID(kAudioObjectSystemObject)
@@ -345,11 +391,13 @@ final class Ducker {
     private func observe() {
         var device = Ducker.address(kAudioHardwarePropertyDefaultOutputDevice)
         AudioObjectAddPropertyListenerBlock(Ducker.system, &device, queue) { [weak self] _, _ in
-            self?.deviceChanged()
+            guard let self else { return }
+            self.measure { self.deviceChanged() }
         }
         var processes = Ducker.address(kAudioHardwarePropertyProcessObjectList)
         AudioObjectAddPropertyListenerBlock(Ducker.system, &processes, queue) { [weak self] _, _ in
-            self?.exemptionsReconcile()
+            guard let self else { return }
+            self.measure { self.exemptionsReconcile() }
         }
     }
 
@@ -360,8 +408,9 @@ final class Ducker {
         dissolve = nil
         pids = newPids
         targetFactor = factor
+        wanted = true
         if !active {
-            create()
+            createAndReport()
             return
         }
         exemptionsReconcile()
@@ -370,13 +419,26 @@ final class Ducker {
     }
 
     private func rampUp() {
+        wanted = false
         guard active else { return }
         level.step = (1 - min(level.factor, 1)) / (rate * Identity.duckUp) + 1e-7
         level.target = 1
-        let work = DispatchWorkItem { [weak self] in self?.dissolveNow() }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.measure { self.dissolveNow() }
+        }
         dissolve = work
         queue.asyncAfter(deadline: .now() + Double(Identity.duckUp) + 0.1,
                          execute: work)
+    }
+
+    private func createAndReport() {
+        create()
+        let missing = !active, session = sessionOfSound
+        DispatchQueue.main.async {
+            // By now it may be switched off or SoundSource started
+            if session == self.session && !self.soundsource { self.set(tapMissing: missing) }
+        }
     }
 
     private func create() {
@@ -483,12 +545,13 @@ final class Ducker {
         exempted = new
     }
 
-    /// New default output device: tap and aggregate belong to the old one, so create anew
+    /// New default output device: tap and aggregate belong to the old one, so create anew, unless it
+    /// is just fading out. If the tap failed, it gets one more attempt with the new device
     private func deviceChanged() {
-        guard active else { return }
-        log("output device changed, creating anew")
+        guard active || wanted else { return }
+        log("output device changed, \(wanted ? "creating anew" : "dissolving")")
         dissolveNow()
-        create()
+        if wanted { createAndReport() }
     }
 
     private func dissolveNow() {

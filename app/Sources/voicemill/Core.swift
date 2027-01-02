@@ -101,6 +101,54 @@ struct Run {
     }
 }
 
+/// What check --json says about which installations the hooks in settings.json call
+enum HookState: Equatable {
+    /// Hook scripts; empty if nothing is registered
+    case known([String])
+    /// settings.json is not readable, or check failed, with the reason. That is something other
+    /// than "nothing registered": what applied before keeps applying
+    case unknown(String)
+
+    init(_ run: Run) {
+        let json = run.json
+        if let hooks = json["hooks_core"] as? [String] {
+            self = .known(hooks)
+            return
+        }
+        let lines = json["lines"] as? [[String: Any]] ?? []
+        let reason = lines.first {
+            $0["area"] as? String == "Hooks" && $0["level"] as? String == "error"
+        }?["text"] as? String
+        self = .unknown(reason ?? run.message)
+    }
+
+    var reason: String? {
+        if case .unknown(let reason) = self { return reason }
+        return nil
+    }
+
+    /// Core that speaks: the one the hooks point to, else the one in the bundle; if it is
+    /// unknown, the previous one stays
+    func core(previous: Core) -> Core {
+        guard case .known(let hooks) = self else { return previous }
+        return hooks.count == 1 ? (Core.forScript(hooks[0]) ?? .bundle) : .bundle
+    }
+
+    /// Whether voice and tempo from the same answer apply. With an unreadable settings.json only
+    /// those from the settings file are in there; they are better than the default, but not better
+    /// than ones already read. Without lines nothing is in there, and a choice in the menu stays
+    func settingsApply(_ json: [String: Any], read: Bool) -> Bool {
+        reason == nil || !read && json["lines"] != nil
+    }
+
+    /// Whether the setup window opens by itself: the first time without registered hooks. If an
+    /// action started the app, the user is not looking right now; then only when they open the
+    /// app themselves
+    func setupDue(shown: Bool, actionCalled: Bool, opened: Bool) -> Bool {
+        self == .known([]) && !shown && (!actionCalled || opened)
+    }
+}
+
 enum Call {
     /// Run a process in the background; done comes on the queue on, by default on the main thread.
     /// input goes to stdin, started comes right after the start

@@ -14,6 +14,10 @@ comes twice in a row while the service runs. If the voice does not have the soun
 dropped, and the sentence sounds without it. [word](target), numbers, spaces and single letters in
 brackets are not vocal sounds and stay in the text.
 
+[serious] is not a vocal sound but a tone: the sentence behind it is made from the additional
+reference <voice>/serious.wav (split_tone). Without it the bracket is dropped as with a missing
+sound.
+
 The recordings may be raw: the audio is cropped to the sound here and faded in and out, the level is
 matched to the voice by the service.
 """
@@ -59,6 +63,21 @@ FILLER_ATTEMPTS = 3
 _MARKS = ".,;:!?…"
 _PARAGRAPH_END = re.compile(r"\n[ \t]*\n\s*\Z")
 _PARAGRAPH_START = re.compile(r"[ \t]*\n[ \t]*\n")
+_TONE = re.compile(rf"\[{qwen.SERIOUS}\](?!\()", re.I)
+# Sentence end as in speech_service.chunks, but without the colon ("Careful: …" stays one
+# sentence), also behind a closing mark and not after an abbreviation: chunks joins the short
+# halves again, here the change of the recording would stay in the middle of the sentence. "No."
+# counts as an abbreviation only before a number, otherwise it is a whole answer; so do "Fig." and
+# the months. "etc." and "et al." count only if the text goes on in lower case. One lookbehind per
+# length, because Python allows no alternatives of different length in it
+_SENTENCE_END = re.compile(
+    r"(?:(?<=[.!?…])"
+    r"(?!(?:(?<=\b(?:No|Ch)\.)|(?<=\bSept\.)|(?<=\b(?:Fig|Sec|Vol|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep"
+    r"|Oct|Nov|Dec)\.))\s+\d)"
+    r"(?!(?:(?<=\betc\.)|(?<=\bet al\.))\s+[a-z])"
+    r"|(?<=[.!?…][\"“”»«)]))\s+|\n[ \t]*\n")
+_ABBREVIATION = re.compile(
+    r"\b(?:[^\W\d_]|vs|approx|incl|cf|(?-i:Mr|Mrs|Ms|Dr|St|Prof))\.\Z", re.I)
 
 
 def vocal_name(word: str) -> str:
@@ -125,6 +144,56 @@ def ends_with_paragraph(text: str) -> bool:
 
 def begins_with_paragraph(text: str) -> bool:
     return _PARAGRAPH_START.match(text) is not None
+
+
+def _sentence_to(text: str, start: int) -> int:
+    """Where the sentence ends that begins at start."""
+    for end in _SENTENCE_END.finditer(text, start):
+        if (begins_with_paragraph(text[end.start():])
+                or not _ABBREVIATION.search(text[start:end.start()])):
+            return end.start()
+    return len(text)
+
+
+def split_tone(text: str) -> list[tuple[str, bool]]:
+    """Text split into parts (text, serious): serious is exactly the sentence after [serious], up
+    to the end of the sentence or paragraph. The bracket is missing in the parts. In the middle of a
+    sentence it does not count, because a change of the recording would tear it apart. Vocal sounds
+    stay, empty parts are left out."""
+    parts: list[tuple[str, bool]] = []
+    pending, position = "", 0
+    while hit := _TONE.search(text, position):
+        pending += text[position:hit.start()]
+        before, rest = remove(pending).rstrip(), text[hit.end():]
+        # Marks right behind the bracket ("[serious]: That …") belong to no sentence
+        beginning = re.match(rf"\s*[{re.escape(_MARKS)}]*\s*", rest).end()
+        sentence_start = (not before or before.rstrip('"“”»«)').endswith((".", "!", "?", "…", ":"))
+                          or ends_with_paragraph(pending))
+        if not sentence_start:
+            log.info("[%s] in the middle of a sentence, dropped", qwen.SERIOUS)
+            pending, rest = _join(pending, rest)
+            position = len(text) - len(rest)
+            if pending[-1:].isspace():
+                position += len(rest) - len(rest.lstrip(" \t"))
+            continue
+        to = _sentence_to(rest, beginning)
+        sentence = _TONE.sub("", rest[beginning:to])
+        position = hit.end() + to
+        if begins_with_paragraph(rest):
+            pending += "\n\n"
+        if re.search(r"\w", remove(sentence)):
+            parts += [(pending, False), (sentence, True)]
+            pending = ""
+        else:
+            pending += sentence
+    parts.append((pending + text[position:], False))
+    filled: list[tuple[str, bool]] = []
+    for part, serious in parts:
+        if re.search(r"\w", part):
+            filled.append((part, serious))
+        elif filled and "\n" in part:  # the paragraph between two serious sentences
+            filled[-1] = (filled[-1][0] + part, filled[-1][1])
+    return filled
 
 
 def _level(audio: np.ndarray) -> np.ndarray:

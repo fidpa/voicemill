@@ -228,10 +228,12 @@ An approval from a subagent is never there but in the subagent's own transcript
 stops waiting as soon as the call is there. If only an earlier identical one stands there, it still
 waits for its own for at most half a second. On 2026-12-07 156 of 163 spoken approvals came from
 subagents (measured on Stimmwerk), and until then each waited the full three seconds.
-PermissionRequest comes only when a dialog
-really appears: in the mode `auto` six commands that ran without a dialog stayed without a call.
-An unanswered question did not go on by itself after more than two minutes. Claude Code fires
-Notification when an approval has been waiting for about six seconds; in the terminal every key
+If Claude Code names the subagent (`agent_id`), only its own transcript counts, also that of a
+workflow (`<session>/subagents/workflows/<run>/agent-*.jsonl`).
+PermissionRequest does not come for commands that run without a dialog: in the mode `auto` six of
+them stayed without a call. But it also comes for commands that Claude Code rejects itself. An
+unanswered question did not go on by itself after more than two minutes.
+Claude Code fires Notification when an approval has been waiting for about six seconds; in the terminal every key
 press postpones the deadline, in interfaces based on the Agent SDK not
 ([hook docs](https://code.claude.com/docs/en/hooks.md#notification)). If only Notification is
 registered, it says "Claude has a question for you." for a question, without the question.
@@ -350,7 +352,7 @@ stop word aborts the output of its own session. If nothing runs for it, it hits 
 is playing right now, also from another session: you type "Shh" into the window with the focus,
 but maybe another one spoke. Waiting answers of other sessions stay. When the speaking session
 changes, the answer starts with the name of the project folder, such as "From Notes." for a
-folder `notes`.
+folder `notes`. `SPEAK_NAMES` (below) gives it another name.
 
 **Questions and approvals first:** `question`, `approval` and `notification` with a fixed
 sentence pass the job with `--priority` to the service (`speak.sh`, above). It comes before the
@@ -438,6 +440,13 @@ in the terminal and in T3 Code). If the service does not find it, the announceme
   none or several, the announcement plays to the end, likewise if it puts a marker in front. Every
   call belongs to at most one approval (directory `approvals` next to `mode`), so that an open one
   does not fall silent with the end of an identical, earlier command.
+- **Commands already rejected** are not announced by `approval`, nobody is waiting for you there.
+  Claude Code rejects some itself, for example with its check of delete commands, and calls the hook
+  afterwards anyway (from 2026-12-25 to 2026-12-31 for 59 of 235 approvals, 0.05 to 0.07 seconds
+  later, measured on Stimmwerk). An error that was made at most 0.3 seconds before the start of the
+  hook therefore counts as the result of this command. If it reaches the transcript only after the
+  hook has looked, the service ends the announcement. A marker before it sounds anyway.
+  `playback.log` then says "Approval not announced".
 - **Limits** as with `--supersede`: only where the service plays itself, never over `--deliver`.
 
 **Mute switch for all sessions:** `/speak mute` in any session creates the file
@@ -453,6 +462,11 @@ that ssh does not reach, such as a sleeping one, keeps its old state; that is in
 and `check` shows a muted device as a notice. On a device where the player plays without
 `python3` and therefore without a lock, `/speak mute` does not abort what is playing there right
 now; but the next answer it no longer plays. As a keyboard shortcut: `key-mute` (see below).
+
+One exception is [selected text](../../app/README.md#reading-selected-text-aloud) that you choose
+yourself in another program to be read aloud: it sounds on a muted device too, and without
+headphones. Muting while it sounds ends it, also from another device. If the device was already
+muted, `key-mute` ends only the text, and the device stays muted.
 
 **Mute with a deadline:** after `mute` a duration or a time may follow, such as
 `/speak mute 30m`, `mute 2 hours`, `mute 1h30`, `mute half an hour`, `mute an hour`,
@@ -625,6 +639,7 @@ the full path, the hook would not find `~/bin/player`.
 |---|---|---|
 | `SPEAK_VOICE` | `colleague` | voice from `voices/` or the private folder, matter-of-fact conversational tone; `coworker` sounds the same with a female voice, `coworker-young` younger and warmer |
 | `SPEAK_VOICES` | empty | voice per project, pairs `project=voice` or `project=voice,voice` to choose per answer, see below |
+| `SPEAK_NAMES` | empty | another name for a project, pairs `folder=name`, see below |
 | `SPEAK_ANNOUNCE` | empty | `0`: no "From <Project>." when the speaking session changes |
 | `SPEAK_TEMPO` | `1.0` | speaking tempo, 0.5 to 2.0; only with 1.0 the service streams; in the Mac app selectable in the menu "Tempo" |
 | `SPEAK_LOUDER` | `8` | gain in dB, 0 to 15, with limiter |
@@ -636,6 +651,15 @@ the full path, the hook would not find `~/bin/player`.
 | `SPEECH_SERVICE_IDLE` | `1200` | seconds without a job after which the speech service ends, at least 60 |
 | `SPEAK_MUTE_DURATION` | empty | deadline for a `mute` without a duration, such as `2h`, also for the menu entry "Mute" and `key-mute` without a duration; applies only in this file, see "Mute with a deadline" above |
 | `SPEAK_MICROPHONE_IGNORE` | empty | bundle IDs or program names that do not count for the pause while the microphone is busy, separated by spaces; applies only in this file, see "Pause while the microphone is busy" below |
+
+**Another name for a project:** `SPEAK_NAMES='.claude=Control-Center web-shop=Order-Desk'` replaces
+the folder name. The announcement is then "From Control Center." instead of "From Claude.", and menu,
+history, mute and solo list the project under the new name as well. On the left stands the folder
+name exactly as on the disk, with a dot at the start, in upper or lower case. A hyphen in the name on
+the right becomes a space. In `SPEAK_VOICES` the folder name stays. If the project was muted or in
+solo when you renamed it, that applies to the old name; switch it again afterwards. `check` reports a
+part without `=` as an error, the hook skips it. The line belongs on every device on which sessions of
+this project run.
 
 **Voice per project:** `SPEAK_VOICES='voicemill=lecturer notes=narrator'` lets every named
 project speak with its voice, all others with `SPEAK_VOICE`. Project is the directory name that
@@ -1085,6 +1109,29 @@ square brackets:
   the brackets.
 - **In remote mode** the recordings lie on the computer that computes.
 
+## Serious tone
+
+Before a failure or a warning Claude writes `[serious]` into the speech marker. The service then
+clones this one sentence from a seriously spoken recording of the same voice, the next one sounds
+normal again:
+
+```
+<!-- speak: [serious] The release failed. The cause is in the text. -->
+```
+
+- **The recording for `coworker-young` is included.** With the other voices the bracket is dropped,
+  and the sentence sounds as it does without it. A voice of your own gets the tone with
+  `<name>/serious.wav` and `serious.txt` ([README](../../README.md), "Additional recordings").
+- **The difference is a nuance.** With `coworker-young` the pitch range fell on average from 9.5 to
+  7.4 semitones, the fundamental frequency stayed about the same, 208 instead of 209 Hz (four
+  sentences, four runs each, 2027-01-02). A cheerful recording made the same way did not sound more
+  cheerful by these values and is therefore missing (measured on Stimmwerk).
+- **Only at the start of a sentence.** In the middle of a sentence the bracket is dropped. In an
+  interim sentence it has no effect.
+- **Apps do not show it:** in the quote line from "Show the speech marker in apps" `[serious]` is
+  missing. The history shows it.
+- **Whether it arrived** is in the end line `Job:` of the log under `manners`.
+
 ## Lower other sounds
 
 Only with the Mac app, off by default. Turned on in the menu of the app ("Lower other sounds")
@@ -1410,7 +1457,8 @@ in an older setup, that is a notice as well; `register` adds it.
 If something is missing, the line contains `ERROR:`, and the command ends with exit 1;
 `Notice:` does not change the exit code. `check --json` prints the same as one JSON line, with
 `lines` (area, level, text), `core` (this script) and `hooks_core` (the scripts that
-`settings.json` calls). Limit: `check` does not read hooks in the settings of a project
+`settings.json` calls; empty without entries or without the file, `null` if the file is not
+readable). Limit: `check` does not read hooks in the settings of a project
 (`.claude/settings.json`) or in `settings.local.json`; if they are registered only there, it
 reports them as missing.
 
@@ -1431,7 +1479,8 @@ and writes moments in milliseconds:
 
 - **`playback.log`:** a line `Chain:` of the hook (stdin read, waiting for the transcript with
   its outcome, handover, for an approval with `call`, whether the hook found its call: `found`,
-  `later`, `none`, `several` or `marker`; after `later` a line `supplied` follows; plus
+  `later`, `none`, `several` or `marker`; `rejected` stands there only if a marker before it
+  sounded, otherwise the line `Chain:` is missing; after `later` a line `supplied` follows; plus
   `permission_mode`, the mode of the session), with device choice one of the background process (device choice
   with its kind `choice`: `immediate`, `all` or `deadline`, waiting for `playback.lock`, call of
   `speak.sh`, path), on the way over another device one more at the end. Text and values from

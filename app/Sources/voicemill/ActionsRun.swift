@@ -47,8 +47,11 @@ final class SelectionState: @unchecked Sendable {
 }
 
 enum ActionsRun {
-    static func speak(_ text: String, wait: Bool,
-                      deadline: TimeInterval = Identity.actionCoreDeadline) async throws {
+    /// selected: text from another program (ReadSelection.swift), the core speaks it at once. Returns
+    /// whether the model has to load for it first
+    @discardableResult
+    static func speak(_ text: String, wait: Bool, selected: Bool = false,
+                      deadline: TimeInterval = Identity.actionCoreDeadline) async throws -> Bool {
         SelectionState.shared.actionBegins()
         guard let selection = try await SelectionState.shared.waitFor(deadline) else {
             throw ActionError(sentence: Texts.actionCoreUnknown)
@@ -59,12 +62,19 @@ enum ActionsRun {
         guard let present = models.json["complete"] as? Bool else { throw error(models, core) }
         guard present else { throw ActionError(sentence: Texts.actionModelsMissing) }
 
-        let source = Identity.actionSource + UUID().uuidString
+        let source = (selected ? Identity.selectedSource : Identity.actionSource) + UUID().uuidString
         let p = core.speak(["-v", selection.voice, "-t", selection.tempo,
                             "--louder", Identity.sampleLouder, "--source", source]
-                           + (wait ? ["--wait"] : []))
+                           + (wait ? ["--wait"] : [])
+                           + (selected ? [Identity.selectedOption] : []))
         do {
-            try check(await run(p, input: Data(text.utf8)), core)
+            let result = try await run(p, input: Data(text.utf8))
+            // The clone the hooks point to can be older than the app
+            if selected, result.rc == 2, result.message.contains(Identity.selectedOption) {
+                throw ActionError(sentence: Texts.readingCoreTooOld)
+            }
+            try check(result, core)
+            return selected && result.out.contains(Identity.selectedLoading)
         } catch let abort as CancellationError {
             // The job may have been accepted already. Only now, after the end of the call: a stop
             // before that would not hit it yet

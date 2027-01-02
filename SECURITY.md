@@ -66,7 +66,7 @@ when you need it and end it afterwards.
 | Narrations of the web page, text and audio | `~/.cache/voicemill/narrations/` | folder 700, files 600 | 30 days, earlier on the page; tidied up while the server runs and at every start |
 | the audio spoken last | `~/.cache/voicemill/last.pcm` | file 600 | until the next spoken answer |
 | Audio files from `--file` and `/speak file` | `~/Library/Caches/voicemill/files/`, on Linux `~/.cache/voicemill/files/` | folder 700 | 7 days; the next file tidies up |
-| Logs of the speech service and the web page; messages of the speech service can contain the beginning of a sentence, and the process that ends the service is logged with name and PID, along with its parent processes | `~/Library/Logs/voicemill/`, on Linux and Windows `~/.local/state/voicemill/` | system default | the speech service keeps at most four files of 2 MB, the web page empties its log at the start once it is larger than 1 MB |
+| Logs of the speech service and the web page; messages of the speech service can contain the beginning of a sentence (not with selected text), and the process that ends the service is logged with name and PID, along with its parent processes | `~/Library/Logs/voicemill/`, on Linux and Windows `~/.local/state/voicemill/` | system default | the speech service keeps at most four files of 2 MB, the web page empties its log at the start once it is larger than 1 MB |
 | Traces of a hanging speech service: stacks of all threads with paths and loaded libraries, without the spoken texts | `hang-<time>-<PID>.txt` next to the logs | system default | the last three |
 | Handover to the successor of a hanging speech service: the texts of the waiting jobs verbatim | `speech_service.handover` next to the socket | file 600 | until the next start of the service, usually a few seconds; older than two minutes it expires there unspoken |
 | State of conversation mode: mode per session, muted and solo projects with their names, the log `playback.log` without the spoken texts | `~/.cache/voicemill/`, on Linux partly `$XDG_RUNTIME_DIR/voicemill/` | system default | `playback.log` at most four files of 2 MB |
@@ -123,6 +123,14 @@ computes. voicemill uses the network for:
   hook leaves out suspicious paragraphs.
 - **Listening in:** Claude speaks aloud. Whoever is in the room hears project names and contents
   too. `/speak mute` switches the sound off.
+
+### Selected text from other programs
+
+The service "Read aloud with voicemill" of the Mac app gets the text only when you choose it; the app
+watches neither the clipboard nor other programs. The text does not go into the history,
+its audio not to `last.pcm`, and messages of the speech service name only its length. The only
+exception is the handover to the successor of a hanging service (table above). voicemill does not check
+it for credentials: what you select, it reads aloud, even on a muted device.
 
 ### Elevated rights
 

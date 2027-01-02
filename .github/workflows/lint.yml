@@ -6,16 +6,22 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   python:
     name: Python (ruff + syntax)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
 
@@ -35,17 +41,25 @@ jobs:
       # The tools import MLX, which needs an Apple GPU or an NVIDIA card here.
       # The runner has neither; hence only the syntax, not the behavior.
       - name: Validate Python syntax
-        run: python -m compileall -q tools tests integrations app
+        # compileall skips a missing folder and still ends with 0
+        run: |
+          for folder in tools tests integrations app; do
+            [ -d "$folder" ] || { echo "::error::Folder $folder is missing"; exit 1; }
+          done
+          python -m compileall -q tools tests integrations app
 
   readaloud:
     name: Read-aloud text (test PDF)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
 
@@ -61,11 +75,11 @@ jobs:
                       "$(grep -E '^soundfile==' requirements.txt)" \
                       "$(grep -E '^scipy==' requirements.txt)"
 
-      # Six tests always skip themselves here (four need mlx-audio: the player under the
+      # Seven tests always skip themselves here (four need mlx-audio: the player under the
       # lock, taking back from its buffer for the priority and two probes of streaming with
-      # the real player; app.yml checks the keyboard shortcuts and the actions of the Mac app on
-      # a Mac). More means: a test has silently lost a dependency, and the CI checks less than
-      # it shows.
+      # the real player; app.yml checks the keyboard shortcuts, the actions and the setup of the
+      # Mac app on a Mac). More means: a test has silently lost a dependency, and the CI checks
+      # less than it shows.
       # shell: bash sets pipefail. Without it only the exit code of tee would count, and the job
       # would stay green with failed tests
       - name: Run tests
@@ -73,17 +87,20 @@ jobs:
         run: |
           python -m unittest discover -s tests -v 2>&1 | tee output.txt
           skipped="$(grep -oE 'skipped=[0-9]+' output.txt | cut -d= -f2 || true)"
-          if [ "${skipped:-0}" -gt 6 ]; then
-            echo "::error::${skipped} tests skipped, expected at most 6"
+          if [ "${skipped:-0}" -gt 7 ]; then
+            echo "::error::${skipped} tests skipped, expected at most 7"
             exit 1
           fi
 
   shell:
     name: Shell (shellcheck + syntax)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Run ShellCheck
         run: shellcheck --severity=warning --shell=bash narrate.sh speak.sh webpage.sh setup.sh app/*.sh
@@ -99,9 +116,12 @@ jobs:
   requirements:
     name: Requirements pinned
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       # The README promises tested package versions. An entry without == would
       # silently break that promise. Extras ([cuda13]) and local versions
@@ -110,6 +130,8 @@ jobs:
       - name: Every requirement must be pinned with ==
         run: |
           for file in requirements.txt requirements-linux.txt requirements-windows.txt; do
+            # A missing file would give grep nothing to find and would otherwise count as pinned
+            [ -s "$file" ] || { echo "::error::$file is missing or empty"; exit 1; }
             if grep -vE '^\s*(#|$)' "$file" \
                | grep -vE '^[A-Za-z0-9_.-]+(\[[a-z0-9,]+\])?==[0-9][A-Za-z0-9.+]*$'; then
               echo "::error::$file contains an entry without =="
@@ -155,10 +177,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
 

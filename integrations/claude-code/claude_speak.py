@@ -105,7 +105,8 @@ together is in README.md next to this file; here only what is needed to read the
   right after the answer, for an approval with the end of the command. An approval carries no ID,
   the hook searches for its call (result_of_approval). If it is not in the transcript yet after
   APPROVAL_WAIT, the announcement already sounds, and the hook supplies the ID later through a
-  file (--id-from, id_supply).
+  file (--id-from, id_supply). If the command was already rejected before the hook started,
+  approval announces nothing (REJECTION_LEAD).
 - abort (StopFailure, comes instead of Stop at an error of the API) speaks a fixed sentence
   per field error, at the subscription limit with the time from which it continues; the error
   text itself never. A limit or an account error sounds once for all sessions, another error
@@ -243,6 +244,10 @@ comes before the file (config_apply):
                      several voices with commas ("notes=narrator,lecturer"): the first one
                      speaks, a marker such as <!-- speak lecturer: … --> chooses one of the
                      others
+    SPEAK_NAMES      another name for a project, pairs folder=name separated by spaces
+                     (".claude=Control-Center web-shop=Order-Desk"); announcement, menu and
+                     history use it, and under it the project is muted or in solo. A hyphen in
+                     the name becomes a space
     SPEAK_ANNOUNCE   0: no "From <Project>." when the session changes (default: announcement on)
     SPEAK_TEMPO      speaking tempo 0.5 to 2.0 (default: 1.0, only then the service streams);
                      the menu of the app offers a choice from it (Identity.tempoValues)
@@ -1068,8 +1073,8 @@ HOOKS = {"Stop": "stop", "UserPromptSubmit": "prompt", "SessionStart": "start",
          "StopFailure": "abort", "MessageDisplay": "display"}
 # What may stand in the settings file per device (config_path); SPEAK_OFF not, it applies
 # to a service, not to the device
-CONFIG_NAMES = ("SPEAK_VOICE", "SPEAK_VOICES", "SPEAK_ANNOUNCE", "SPEAK_TEMPO",
-                "SPEAK_LOUDER", "SPEAK_INTERRUPT", INTERIM_OFF,
+CONFIG_NAMES = ("SPEAK_VOICE", "SPEAK_VOICES", "SPEAK_NAMES", "SPEAK_ANNOUNCE",
+                "SPEAK_TEMPO", "SPEAK_LOUDER", "SPEAK_INTERRUPT", INTERIM_OFF,
                 "SPEAK_REMOTE", "SPEAK_REMOTE_REPO", "SPEAK_PLAYER",
                 "SPEAK_DEVICES", "SPEAK_IDLE", "SPEECH_SERVICE_IDLE",
                 "SPEAK_OUTPUT", MUTE_DURATION, MICROPHONE_IGNORE)
@@ -1202,6 +1207,8 @@ def marker_as_quote(reply: str, pattern: re.Pattern = MARKER) -> str | None:
             after = newline * 2 + after.lstrip(" \t")
         elif after[line_rest.end():].split("\n", 1)[0].strip():
             after = newline + after
+    # The tone (tools/vocals.py, split_tone) is meant for the speech service, not for the reader
+    content = re.sub(r"\[serious\](?!\()[:,]?[ \t]*", "", content, flags=re.I) or content
     return f"{previous}> 🔊 {content}{after}"
 
 
@@ -1515,6 +1522,12 @@ CALL_AT_MOST = 10
 # A later identical call is not its own: on 204 assigned approvals the call was made at least 0.1 s
 # before the hook (measured on Stimmwerk on 2026-12-24). The second is a reserve
 CALL_AFTER_START = 1
+# A result with an error that was made at most this many seconds before the start of the hook is its
+# own: Claude Code rejects some commands itself and calls the hook anyway. Measured on Stimmwerk
+# from 2026-12-25 to 2026-12-31 on 59 of 235 approvals, the rejection stood there 0.05 to 0.07 s
+# before. A new call after an error takes longer, the model has to answer first. As in the service,
+# a test keeps both equal
+REJECTION_LEAD = 0.3
 # Seconds an approval still waits for its call when an identical one is already there
 CALL_WAIT_ON = 0.5
 # This long the hook goes on searching after the handover (id_supply), in seconds. The last part of
@@ -1552,11 +1565,35 @@ class Stopwatch:
 _CLOCK: Stopwatch | None = None
 
 
-def project(payload: dict) -> str:
+def project_folder(payload: dict) -> str:
     """Directory name of the project: the last part of CLAUDE_PROJECT_DIR, which Claude Code
     sets for the hooks; the cwd of the input can be a subdirectory after a cd."""
     dir = os.environ.get("CLAUDE_PROJECT_DIR") or str(payload.get("cwd") or "")
     return Path(dir).name if dir else ""
+
+
+def name_pairs(value: str) -> tuple[dict[str, str], list[str]]:
+    """SPEAK_NAMES as directory name (lower case) to the name of the project, plus the parts that
+    are not a folder=name pair. A name made only of separators counts among them, because nothing
+    of it would be left in the announcement."""
+    pairs: dict[str, str] = {}
+    invalid = []
+    for part in value.split():
+        folder, _, name = part.partition("=")
+        if folder and project_key(name):
+            pairs[folder.casefold()] = name
+        else:
+            invalid.append(part)
+    return pairs, invalid
+
+
+def project(payload: dict) -> str:
+    """Name of the project: the one from SPEAK_NAMES, otherwise the directory name. Announcement,
+    history, mute and solo use the same one, because other devices read the project from the
+    announcement."""
+    folder = project_folder(payload)
+    pairs, _ = name_pairs(os.environ.get("SPEAK_NAMES", ""))
+    return pairs.get(folder.casefold(), folder)
 
 
 def project_display(name: str) -> str:
@@ -1624,7 +1661,7 @@ def project_voice(payload: dict, requested: str = "") -> str:
     applies as well."""
     default = os.environ.get("SPEAK_VOICE", VOICE)
     pairs, _ = voice_pairs(os.environ.get("SPEAK_VOICES", ""))
-    allowed = pairs.get(project(payload).casefold(), ())
+    allowed = pairs.get(project_folder(payload).casefold(), ())
     if requested and requested in allowed:
         voice = requested
     else:
@@ -3075,7 +3112,10 @@ def key_mute(duration: str | None = None) -> int:
     it switches nothing and ends with 2: a fixed shortcut with a typo should stand out instead
     of muting quietly without a deadline as /speak mute please does. The app reads the last
     line of stderr as the message, an empty stdout as a core without a duration (before this
-    version the call ended quietly with 0)."""
+    version the call ended quietly with 0).
+    If it is already muted and something sounds anyway, it is selected text (speak.sh --selected).
+    That is what is meant: it ends, and the device stays muted, instead of Claude becoming audible
+    again while the text goes on."""
     if duration is not None:
         deadline, not_understood = mute_duration(duration, time.time())
         if deadline is None:
@@ -3086,6 +3126,10 @@ def key_mute(duration: str | None = None) -> int:
         return _key_switch(True, deadline)
     if muted_since() is None:
         return _key_switch(True, mute_default())
+    if (not WINDOWS and core_python() is not None
+            and _stop_here(["--selected"], STOP_TIMEOUT) == "ended"):
+        print("Reading ended, conversation mode stays muted.")
+        return 0
     return _key_switch(False)
 
 
@@ -5609,8 +5653,10 @@ def subagent_transcripts(transcript: str) -> list[Path]:
 
 
 def call_of_a_subagent(transcript: str, payload: dict) -> bool:
-    """Whether the call that approval runs for is in the transcript of a subagent."""
-    for path in subagent_transcripts(transcript):
+    """Whether the call that approval runs for is in the transcript of a subagent. With agent_id
+    only its own counts: subagents of a workflow often make the same call."""
+    own = approval_transcript(payload) if payload.get("agent_id") else ""
+    for path in [own] if own else subagent_transcripts(transcript):
         try:
             if tool_in_turn(str(path), payload, SUBAGENT_WINDOW):
                 return True
@@ -5631,11 +5677,13 @@ def transcript_await(payload: dict, wait: float = TRANSCRIPT_WAIT) -> str:
         return "no_transcript"
     # Question and plan exist only in the main thread
     subagents = payload.get("tool_name") not in QUESTION_TOOLS
+    # An identical call in the main thread is then not the one searched for
+    in_subagent = subagents and bool(payload.get("agent_id") and approval_transcript(payload))
     begin = time.monotonic()
     deadline = begin + wait
     while True:
         try:
-            if tool_in_turn(transcript, payload):
+            if tool_in_turn(transcript, payload) and not in_subagent:
                 return "main"
         except (OSError, ValueError):
             return "error"  # open_marker reports the error
@@ -5656,7 +5704,9 @@ def transcript_await(payload: dict, wait: float = TRANSCRIPT_WAIT) -> str:
 
 def approval_transcript(payload: dict) -> str:
     """In which transcript the call of an approval stands: with agent_id in that of this subagent,
-    otherwise in that of the main thread; empty if the values are missing or do not fit."""
+    otherwise in that of the main thread; empty if the values are missing or do not fit. Subagents
+    of a workflow lie one level deeper, under workflows/<run>/ (measured on Stimmwerk on 2026-12-31
+    with Claude Code 2.1.358)."""
     transcript, agent = payload.get("transcript_path"), payload.get("agent_id")
     if not isinstance(transcript, str) or not transcript:
         return ""
@@ -5664,7 +5714,16 @@ def approval_transcript(payload: dict) -> str:
         return transcript
     if not (isinstance(agent, str) and CALL_ID.fullmatch(agent)):
         return ""
-    return str(Path(transcript).with_suffix("") / "subagents" / f"agent-{agent}.jsonl")
+    dir = Path(transcript).with_suffix("") / "subagents"
+    direct = dir / f"agent-{agent}.jsonl"
+    try:
+        if not direct.exists():
+            in_workflow = list(dir.glob(f"workflows/*/{direct.name}"))
+            if len(in_workflow) == 1:
+                return str(in_workflow[0])
+    except (OSError, ValueError):  # ValueError: null byte in the path
+        pass  # the caller reads direct and handles the error there
+    return str(direct)
 
 
 def _entry_ms(entry: dict) -> float:
@@ -5676,16 +5735,17 @@ def _entry_ms(entry: dict) -> float:
         return 0
 
 
-def calls_of_approval(file: str, payload: dict, start_ms: int) -> list[str]:
+def calls_of_approval(file: str, payload: dict, start_ms: int) -> dict[str, bool]:
     """IDs of the calls this approval can be about: same tool, same input, made at most
     CALL_AT_MOST before start_ms (start of the hook) and at the latest CALL_AFTER_START after it,
     without a result from before start_ms. An earlier identical call thus does not count: its
-    result is already there and would silence the open approval."""
+    result is already there and would silence the open approval. Per ID whether the call is already
+    rejected: an error made at most REJECTION_LEAD before is its own result."""
     with open(file, "rb") as f:
         f.seek(0, os.SEEK_END)
         f.seek(max(0, f.tell() - TURN_WINDOW))
         lines = f.read().split(b"\n")
-    hits: dict[str, None] = {}
+    hits: dict[str, bool] = {}
     for line in lines:
         if b'"tool_use"' not in line and b'"tool_result"' not in line:
             continue
@@ -5709,10 +5769,14 @@ def calls_of_approval(file: str, payload: dict, start_ms: int) -> list[str]:
                         and b.get("input") == payload.get("tool_input")
                         and start_ms - CALL_AT_MOST * 1000 <= moment
                         <= start_ms + CALL_AFTER_START * 1000):
-                    hits[b["id"]] = None
-            elif b.get("type") == "tool_result" and kind == "user" and moment < start_ms:
-                hits.pop(b.get("tool_use_id"), None)
-    return list(hits)
+                    hits[b["id"]] = False
+            elif (b.get("type") == "tool_result" and kind == "user" and moment < start_ms
+                    and b.get("tool_use_id") in hits):
+                if b.get("is_error") is True and moment >= start_ms - REJECTION_LEAD * 1000:
+                    hits[b["tool_use_id"]] = True
+                else:
+                    del hits[b["tool_use_id"]]
+    return hits
 
 
 def result_of_approval(payload: dict, start_ms: int, deadline: float) -> tuple[str, dict]:
@@ -5722,23 +5786,35 @@ def result_of_approval(payload: dict, start_ms: int, deadline: float) -> tuple[s
     end: better that than an open approval that falls silent. Every call belongs to at most one
     approval (folder approvals): if an identical, already approved command is still running, the
     next approval would otherwise get its ID as long as its own call is missing in the transcript.
-    First the outcome for the line of the chain: found, several, none. The transcript is read again
-    only if it grew."""
-    file = approval_transcript(payload) if WATCH_RESULT else ""
+    First the outcome for the line of the chain: found, rejected (there is nothing left to decide),
+    several, none. An open call goes before a rejected one; if only the latter is there, the hook
+    searches on for CALL_WAIT_ON, because its own may still be missing. The transcript is read
+    again only if it grew."""
     assigned = state_dir() / "approvals"
     seen = -1  # size of the file at the last look
-    while file:
+    rejected = ""  # ID, as long as no open call is there
+    # Anew in every round: the transcript of a subagent may only be about to appear, and until then
+    # it is open in which folder
+    while file := approval_transcript(payload) if WATCH_RESULT else "":
         idents = []
         try:
             size = os.stat(file).st_size
             if size != seen:
-                idents = [k for k in calls_of_approval(file, payload, start_ms)
-                          if not (assigned / _ident(k)).exists()]
+                calls = {k: done for k, done
+                         in calls_of_approval(file, payload, start_ms).items()
+                         if not (assigned / _ident(k)).exists()}
+                idents = [k for k, done in calls.items() if not done]
+                if calls and not idents and not rejected:
+                    rejected = next(iter(calls))
+                    deadline = time.monotonic() + CALL_WAIT_ON
                 seen = size
         except (OSError, ValueError):  # ValueError: null byte in the path
-            pass  # The transcript of a subagent may only be about to appear
+            pass
         if len(idents) > 1:
             return "several", {}
+        outcome = "found"
+        if not idents and rejected and time.monotonic() >= deadline:
+            outcome, idents = "rejected", [rejected]
         if idents:
             try:
                 assigned.mkdir(parents=True, exist_ok=True)
@@ -5748,8 +5824,8 @@ def result_of_approval(payload: dict, start_ms: int, deadline: float) -> tuple[s
                 log.error("Call of the approval not recorded: %s", e)
                 return "none", {}
             # from: a result from before that can only be written late and belong to an earlier
-            # identical command
-            return "found", {"id": idents[0], "file": file, "from": start_ms}
+            # identical command. An error the service admits REJECTION_LEAD earlier
+            return outcome, {"id": idents[0], "file": file, "from": start_ms}
         if time.monotonic() >= deadline:
             break
         time.sleep(0.1)
@@ -6667,7 +6743,6 @@ def _hook_waiting(payload: dict, session: str, event: str) -> HookAnnouncement:
         return HookAnnouncement()
     result: dict = {}
     call = ""
-    announced_record(session)
     wait = APPROVAL_WAIT if event == "approval" else TRANSCRIPT_WAIT
     deadline = time.monotonic() + wait
     transcript = transcript_await(payload, wait)
@@ -6681,9 +6756,10 @@ def _hook_waiting(payload: dict, session: str, event: str) -> HookAnnouncement:
     elif marker:
         # Before an approval the marker is often a finished answer of the main thread, and
         # Stop does not speak it again: it should not break off with the command. The
-        # search here only records that the call is assigned
-        result_of_approval(payload, _STARTED[0], time.monotonic())
-        call = "marker"
+        # search here only records that the call is assigned, and whether it is rejected
+        call = result_of_approval(payload, _STARTED[0], time.monotonic())[0]
+        if call != "rejected":
+            call = "marker"
     elif transcript == "subagent" and not payload.get("agent_id"):
         # Which subagent asks is open; in the main thread the call would never stand, and
         # waiting there would only hold up the announcement
@@ -6700,6 +6776,14 @@ def _hook_waiting(payload: dict, session: str, event: str) -> HookAnnouncement:
         if call == "none" and transcript == "timeout":
             result = result_later(payload, _STARTED[0])
             call = "later" if result else call
+    if call == "rejected":
+        # Claude is waiting for nobody. A marker before it sounds anyway, as an ordinary answer and
+        # to its end
+        log_line(f"Approval not announced: command already rejected ({_ident(session)})")
+        return HookAnnouncement(marker, marker, requested, transcript=transcript, call=call)
+    # Only here: if the hook stays silent, Notification keeps its sentence. It comes about 6 s after
+    # the dialog, the search takes at most TRANSCRIPT_WAIT
+    announced_record(session)
     return HookAnnouncement(text, marker, requested, priority=True, transcript=transcript,
                             result=result, call=call)
 
@@ -6783,10 +6867,13 @@ def _announce(to_say: HookAnnouncement, event: str, payload: dict, session: str)
     # Stop, question, approval and abort come only once the session has moved on: its older
     # question or approval is answered then, the service ends it (--supersede). The approval of
     # a subagent can still be open then, therefore the service spares it (--subagent).
-    # Notification does not supersede, it carries the marker of an open question
-    supersede = _STARTED[0] if event in SUPERSEDE_EVENTS else 0
-    subagent = event == "approval" and (bool(payload.get("agent_id"))
-                                        or to_say.transcript == "subagent")
+    # Notification does not supersede, it carries the marker of an open question. Nor does the
+    # marker before an already rejected command: the approval of another call may still be open then,
+    # and no new sentence names it
+    rejected = to_say.call == "rejected"
+    supersede = _STARTED[0] if event in SUPERSEDE_EVENTS and not rejected else 0
+    subagent = event == "approval" and not rejected and (
+        bool(payload.get("agent_id")) or to_say.transcript == "subagent")
     speak_out(payload, to_say.text, to_say.marker, to_say.priority,
               reply=to_say.for_history, supersede=supersede,
               requested=to_say.requested, result=to_say.result, subagent=subagent)
@@ -6891,8 +6978,8 @@ def chain_report(clock: Stopwatch, event: str, session: str, payload: dict,
                  transcript: str, call: str = "", found: str | None = None) -> None:
     """Line of the chain for this hook. Tool and tool_use_id only with question and approval:
     name and ID of the call, nothing from tool_input. For an approval call says whether the hook
-    found its call (result_of_approval), supplies it (later, then a line supplied follows) or did
-    not search because of a marker; found is its ID, because PermissionRequest names none.
+    found its call (result_of_approval), supplies it (later, then a line supplied follows) or does
+    not name it because of a marker; found is its ID, because PermissionRequest names none.
     permission_mode is the mode of the session: it is to show who grants the approvals whose
     command is already finished after one second."""
     tool = tool_id = permission = None

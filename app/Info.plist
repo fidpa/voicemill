@@ -30,6 +30,29 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <!-- Service for selected text (ReadSelection.swift). Without NSRequiredContext, even an empty
+         one, macOS registers it but shows it in no menu -->
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMessage</key>
+            <string>readSelection</string>
+            <key>NSPortName</key>
+            <string>@NAME@</string>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Read aloud with @NAME@</string>
+            </dict>
+            <key>NSSendTypes</key>
+            <array>
+                <string>public.utf8-plain-text</string>
+                <string>NSStringPboardType</string>
+            </array>
+            <key>NSRequiredContext</key>
+            <dict/>
+        </dict>
+    </array>
     <key>NSAudioCaptureUsageDescription</key>
     <string>voicemill makes other programs quieter while it speaks, if "Lower other sounds" is turned on. The sound is only played back quieter, not recorded.</string>
 </dict>

@@ -1,7 +1,7 @@
 """
-test_actions_app.py - actions of the Mac app for the Shortcuts app: calls, errors, abort
+test_actions_app.py - actions of the Mac app for Shortcuts and its service for selected text
 
-Compiles app/Sources/voicemill/Actions.swift and ActionsRun.swift with the checks from
+Compiles Actions, ActionsRun and ReadSelection from app/Sources/voicemill with the checks from
 tests/actions_check.swift and starts them next to a fake core, with a HOME of its own: nothing
 speaks, switches or starts a service, and the Shortcuts app stays out. Needs a Mac with swiftc; in
 the CI the test therefore runs in the build of the app (app.yml).
@@ -13,6 +13,7 @@ Call: .venv/bin/python -m unittest tests.test_actions_app
 """
 
 import os
+import plistlib
 import re
 import subprocess
 import sys
@@ -55,13 +56,16 @@ class Actions(unittest.TestCase):
             build = subprocess.run(
                 ["xcrun", "swiftc", "-parse-as-library", "-o", str(program),
                  *(str(SOURCES / f"{file}.swift") for file in
-                   ("Actions", "ActionsRun", "Core", "Identity", "Texts")),
+                   ("Actions", "ActionsRun", "Quitting", "Core", "Identity", "Texts",
+                    "ReadSelection")),
                  str(REPO / "tests" / "actions_check.swift")],
                 capture_output=True, text=True, encoding="utf-8", timeout=300)
             self.assertEqual(build.returncode, 0, build.stderr)
+            service = plistlib.loads((REPO / "app" / "Info.plist").read_bytes())["NSServices"][0]
             run = subprocess.run([str(program)], capture_output=True, text=True,
                                  encoding="utf-8", timeout=120,
-                                 env={"PATH": os.defpath, "HOME": str(dir)})
+                                 env={"PATH": os.defpath, "HOME": str(dir),
+                                      "SERVICE": service["NSMessage"]})
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertRegex(run.stdout, re.compile(r"^[1-9]\d* checked, 0 wrong$", re.M))
 

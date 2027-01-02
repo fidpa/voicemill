@@ -5,6 +5,63 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.0] - 2027-01-02: Read selected text aloud from any program, a serious tone for warnings
+
+Ported from Stimmwerk v0.65.0 to v0.67.0.
+
+### Added
+
+- **Read selected text aloud from any program.** With the Mac app, "Read aloud with voicemill" stands in the
+  Services menu and after a right-click on selected text. What is playing ends, a question follows after the
+  text. The same text chosen once more ends the reading. It also sounds when voicemill is muted or set to
+  speak only with headphones. Line breaks and hyphenation from PDFs and mails are joined, web addresses are
+  left out. If the model has to load first, a quiet sound confirms the click. Open the app once after the
+  update, otherwise the entry is missing.
+- **`speak.sh --selected`** speaks a text in the same way, `--stop --selected` ends only that text.
+- **Claude can have a sentence spoken seriously.** With `[serious]` before a sentence in the speech marker, the
+  service makes exactly this sentence from a seriously spoken recording of the same voice. The rules of
+  conversation mode provide for it only before a real failure or a warning. The recording for
+  `coworker-young` is included; with the other voices the bracket is dropped. A voice of your own gets the
+  tone with `<name>/serious.wav` and `serious.txt`. The difference is a nuance: with `coworker-young` the
+  pitch range fell from 9.5 to 7.4 semitones.
+- **Another name for a project.** `SPEAK_NAMES='.claude=Control-Center'` replaces the folder name in the
+  announcement, menu, history, mute list and solo. `check` reports a part that is not a pair.
+
+### Changed
+
+- The log of the speech service names only the length of selected text, never its wording.
+- **Less memory while streaming.** The audio of a long text lay in memory twice; with 100,000 characters it
+  is now 635 instead of 1,231 MB (measured on Stimmwerk).
+- **The volume in "Set voicemill volume" is a number field** instead of a slider. Existing shortcuts stay
+  valid.
+- **A release now needs a commit whose checks are green,** and an older version no longer replaces a newer
+  one in Homebrew.
+
+### Fixed
+
+- **"Mute voicemill" suggests 2 hours instead of 2 minutes.** The Shortcuts app took only the number from the
+  default and showed it in minutes. Check the duration in a shortcut you have already created.
+- **"Cancel" ends the download of the models.** The bar stopped, but about 3 GB went on loading in the
+  background, even after quitting the app. The same applied to Ctrl-C with `models.py load`.
+- **"Register" waits until the change is settled.** A quick click could write into the settings of Claude
+  Code before the window could show what changes. If the preview for switching to the app fails, the window
+  now names the reason.
+- **The setup window no longer cuts anything off.** The content scrolls, the buttons stay at the bottom.
+- **A broken `settings.json` no longer silently changes the voice.** The app keeps what applied, and the
+  status line says "Conversation mode cannot be checked". `check --json` reports `hooks_core: null`.
+- **The app stays open after a shortcut if you have used it.** macOS closed an app started by an action about
+  30 seconds later, even if you had opened its menu in the meantime.
+- **A volume above 100 no longer holds up a shortcut.** macOS asked for another value and waited. Now the
+  action ends at once with an error.
+- **Lowering other sounds reports when it does not work.** If Core Audio refused it, the music stayed loud and
+  the menu showed nothing. A new output device now tries again. Music also no longer stays quiet if the
+  device changes exactly while fading out, and the notice in the menu stays until you switch off and on.
+- **No announcement for a command that is already rejected.** Claude Code rejects some commands itself, for
+  example with its check of delete commands, and voicemill still said that Claude was waiting for approval.
+- **Approvals from a workflow fall silent as soon as the command is done.**
+- The menu and notifications keep running while the questions about removing and about an update are open.
+- The app no longer ends with the service if that one quits exactly during a query.
+
 ## [0.21.0] - 2026-12-31: Actions for the Shortcuts app, keyboard shortcuts, right-click to stop
 
 Ported from Stimmwerk v0.63.0 to v0.65.0.
@@ -1215,6 +1272,7 @@ Ported from Stimmwerk v0.16.2 to v0.19.0.
   rule for German-sounding English words in spoken answers. The reasons are in
   [PORTING.md](PORTING.md).
 
+[0.22.0]: https://github.com/fidpa/voicemill/releases/tag/v0.22.0
 [0.21.0]: https://github.com/fidpa/voicemill/releases/tag/v0.21.0
 [0.20.0]: https://github.com/fidpa/voicemill/releases/tag/v0.20.0
 [0.19.0]: https://github.com/fidpa/voicemill/releases/tag/v0.19.0

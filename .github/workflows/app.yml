@@ -19,11 +19,13 @@ name: app
 on:
   pull_request:
     paths: [app/**, tools/**, integrations/**, voices/**, speak.sh, requirements.txt,
-            tests/*hotkeys*, tests/*actions*, .github/workflows/app.yml]
+            tests/*hotkeys*, tests/*actions*, tests/*app_errors*, tests/ducker_check.swift,
+            LICENSE, THIRD_PARTY_LICENSES.md, .github/workflows/app.yml]
   push:
     branches: [main]
     paths: [app/**, tools/**, integrations/**, voices/**, speak.sh, requirements.txt,
-            tests/*hotkeys*, tests/*actions*, .github/workflows/app.yml]
+            tests/*hotkeys*, tests/*actions*, tests/*app_errors*, tests/ducker_check.swift,
+            LICENSE, THIRD_PARTY_LICENSES.md, .github/workflows/app.yml]
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -35,8 +37,10 @@ on:
 permissions:
   contents: read
 
+# GitHub lets only one run per group wait and drops the older one. So every push has its own group
+# (SHA), and a test build with a signature shares none with them
 concurrency:
-  group: app-${{ inputs.tag || github.ref }}
+  group: app-${{ inputs.tag || format('{0}-{1}', github.event_name, github.event_name == 'push' && github.sha || github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Called via workflow_call, github.event_name carries the event of the caller (push of the
@@ -65,6 +69,10 @@ jobs:
       # Likewise; the core is a fake, nothing speaks or switches
       - name: Check the actions for Shortcuts
         run: python3 -m unittest -v tests.test_actions_app
+
+      # Likewise; no window comes onto the screen
+      - name: Check the setup, the choice of the core and quitting
+        run: python3 -m unittest -v tests.test_app_errors
 
       - name: Build and check
         env:

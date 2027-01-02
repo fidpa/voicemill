@@ -56,6 +56,8 @@ What happens:
 """
 
 import argparse
+import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -102,8 +104,13 @@ DEFAULT_VOICE = "narrator"
 # the others go in turn through MANNERS_ROTATION (choose_manners). Listening tests on Stimmwerk on
 # 2026-12-22: with a voice of little pitch range it rose by about 1.5 semitones, and the change
 # sounded more natural in a blind test; with one of a wide range it brought nothing. Therefore
-# only where the files lie
-MANNERS = ("asking", "thoughtful", "narrating")
+# only where the files lie.
+# SERIOUS is taken only by a sentence with [serious] before it in the text (vocals.split_tone).
+# Measured on 2027-01-02 with coworker-young on four sentences, four runs with the recording and
+# four without: pitch range 7.4 instead of 9.5 semitones, fundamental frequency 208 instead of
+# 209 Hz; used in turn the recording would make the voice flatter
+SERIOUS = "serious"
+MANNERS = ("asking", "thoughtful", "narrating", SERIOUS)
 MANNERS_ROTATION = ("recording", "narrating", "thoughtful")
 MAX_CHARS = 450
 PAUSE_CHUNK = 0.35
@@ -152,6 +159,24 @@ CHECK_COMMAND_TIMEOUT = 120
 CHUNK_FILE_RE = re.compile(r"^\d{5}_[0-9a-f]{16}\.wav(\.tmp)?$")
 
 log = logging.getLogger("qwen")
+# Whether the log may name the wording of the chunks (quote). The speech service turns it off for
+# selected text from other programs, such as from a mail
+_WITHOUT_WORDING = contextvars.ContextVar("without_wording", default=False)
+
+
+@contextlib.contextmanager
+def without_wording(on: bool = True):
+    """In this block (and thread) quote names only the length, if on."""
+    mark = _WITHOUT_WORDING.set(on)
+    try:
+        yield
+    finally:
+        _WITHOUT_WORDING.reset(mark)
+
+
+def quote(text: str, chars: int = 80) -> str:
+    """Beginning of text for a log line; in without_wording only its length."""
+    return f"({len(text)} characters)" if _WITHOUT_WORDING.get() else text[:chars]
 
 
 def read_paragraphs(text: str) -> list[str]:
@@ -316,11 +341,11 @@ def synthesize_chunk(model, chunk: str, ref_audio, ref_text: str,
         import qwen_gguf
         sound, steps = qwen_gguf.generate(model, chunk, ref_audio, max_tokens, abort)
         if sound is None:
-            log.warning("No audio for chunk: %.80s", chunk)
+            log.warning("No audio for chunk: %s", quote(chunk))
             return None
         if steps >= max_tokens:
-            log.warning("Token limit reached (%d), chunk probably derailed: %.80s",
-                        max_tokens, chunk)
+            log.warning("Token limit reached (%d), chunk probably derailed: %s",
+                        max_tokens, quote(chunk))
             return None
         return np.clip(np.asarray(sound, dtype=np.float32), -1.0, 1.0)
     audio: list[np.ndarray] = []
@@ -335,10 +360,11 @@ def synthesize_chunk(model, chunk: str, ref_audio, ref_text: str,
         import mlx.core as mx
         mx.clear_cache()
     if not audio:
-        log.warning("No audio for chunk: %.80s", chunk)
+        log.warning("No audio for chunk: %s", quote(chunk))
         return None
     if tokens >= max_tokens:
-        log.warning("Token limit reached (%d), chunk probably derailed: %.80s", max_tokens, chunk)
+        log.warning("Token limit reached (%d), chunk probably derailed: %s", max_tokens,
+                    quote(chunk))
         return None
     # Clip before PCM_16: values over 1.0 would otherwise wrap around as a click
     return np.clip(np.concatenate(audio), -1.0, 1.0)
@@ -372,8 +398,8 @@ def synthesize_stream(model, chunk: str, ref_audio, ref_text: str):
             import mlx.core as mx
             mx.clear_cache()
     if tokens >= max_tokens:
-        log.warning("Token limit reached (%d), chunk probably derailed: %.80s", max_tokens,
-                    chunk)
+        log.warning("Token limit reached (%d), chunk probably derailed: %s", max_tokens,
+                    quote(chunk))
 
 
 def level(audio: np.ndarray) -> np.ndarray:

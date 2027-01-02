@@ -154,6 +154,9 @@ QUOTE_EXTRA = (
     ("tab-at-end", "Text\n\t<!-- speak: Indented. -->", "Text\n> 🔊 Indented."),
     ("text-in-the-line", "<!-- speak: First. --> and on", "> 🔊 First.\n\nand on"),
     ("over-code-block", f"<!-- speak: a\n{FENCE3}\nx\n{FENCE3}\n-->", None),
+    # The tone is meant for the service, a vocal sound stays visible
+    ("tone", "<!-- speak: [sigh] [serious]: Failed. Good. -->",
+     "> 🔊 [sigh] Failed. Good."),
 )
 
 
@@ -418,6 +421,15 @@ class Announcement(unittest.TestCase):
             self.assertEqual(announcement({"cwd": "/x/repos/voice-mill/tests"}),
                              "From Voice mill.")
 
+    def test_other_name_from_speak_names(self):
+        env = {"SPEAK_NAMES": ".Claude=Control web-shop=Order-Desk broken empty= x=--"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            for folder, expected in ((".claude", "From Control."), ("claude", "From Claude."),
+                                     ("web-shop", "From Order Desk."), ("empty", "From Empty."),
+                                     ("x", "From X.")):
+                with self.subTest(folder=folder):
+                    self.assertEqual(announcement({"cwd": f"/x/{folder}"}), expected)
+
     def test_without_dir_no_announcement(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(announcement({}), "")
@@ -532,6 +544,15 @@ class Defaults(unittest.TestCase):
                 self.assertTrue(f"`voices/{name}.wav`" in licenses, "THIRD_PARTY_LICENSES.md")
                 self.assertTrue(f"`{name}`" in conversation, "integrations/claude-code/README.md")
 
+    def test_included_serious_recording_complete(self):
+        import wave
+
+        dir = SCRIPT.parent.parent.parent / "voices" / "coworker-young"
+        self.assertTrue((dir / "serious.txt").read_text(encoding="utf-8").strip())
+        with wave.open(str(dir / "serious.wav"), "rb") as w:
+            self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()), (1, 2, 24000))
+            self.assertTrue(7 <= w.getnframes() / w.getframerate() <= 20)
+
 
 class ResultOfTheCall(unittest.TestCase):
     """Which call the hook names to the service (--until-result). A wrong match would silence an
@@ -605,6 +626,119 @@ class ResultOfTheCall(unittest.TestCase):
         self.assertEqual(self._search(_call("toolu_new", "Bash", self.VALUES), copy),
                          ("found", "toolu_new"))
 
+    def _result_before(self, ident: str, ms: int, **extra) -> dict:
+        """Result that was made ms milliseconds before the start of the hook."""
+        reply = _reply(ident)
+        moment = datetime.datetime.fromtimestamp((self.start - ms) / 1000, datetime.timezone.utc)
+        reply["timestamp"] = moment.isoformat().replace("+00:00", "Z")
+        reply["message"]["content"][0].update(extra)
+        return reply
+
+    def test_rejected_before_the_hook(self):
+        # Claude Code rejects some commands itself and calls the hook only afterwards
+        # (measured on Stimmwerk on 2026-12-31: 0.05 to 0.07 s)
+        one = _call("toolu_1", "Bash", self.VALUES, -0.5)
+        two = _call("toolu_2", "Bash", self.VALUES, -0.5)
+        for name, entries, expected in (
+                ("error shortly before", (one, self._result_before("toolu_1", 60, is_error=True)),
+                 ("rejected", "toolu_1")),
+                ("exactly at the limit", (one, self._result_before("toolu_1", 300, is_error=True)),
+                 ("rejected", "toolu_1")),
+                ("just before it", (one, self._result_before("toolu_1", 301, is_error=True)),
+                 ("none", None)),
+                ("success", (one, self._result_before("toolu_1", 60, is_error=False)),
+                 ("none", None)),
+                ("without is_error", (one, self._result_before("toolu_1", 60)), ("none", None)),
+                # After it: the command was open when the hook started, the service ends the
+                # announcement
+                ("error afterwards", (one, self._result_before("toolu_1", -60, is_error=True)),
+                 ("found", "toolu_1")),
+                ("an identical one is open",
+                 (one, two, self._result_before("toolu_1", 60, is_error=True)),
+                 ("found", "toolu_2")),
+                ("both rejected",
+                 (one, two, self._result_before("toolu_1", 70, is_error=True),
+                  self._result_before("toolu_2", 60, is_error=True)), ("rejected", "toolu_1"))):
+            with self.subTest(case=name), mock.patch.object(self.c, "CALL_WAIT_ON", 0):
+                self.assertEqual(self._search(*entries), expected)
+
+    def test_next_to_a_rejected_one_the_hook_searches_for_the_open_one(self):
+        # The first identical one just ended with an error, without its approval having noted it.
+        # Its own call reaches the transcript only afterwards and is open
+        one = (_call("toolu_1", "Bash", self.VALUES, -2),
+               self._result_before("toolu_1", 60, is_error=True))
+        new = json.dumps(_call("toolu_2", "Bash", self.VALUES)) + "\n"
+
+        def add_later(_seconds):
+            with open(self.file, "a", encoding="utf-8") as file:
+                file.write(new)
+
+        with mock.patch.object(self.c.time, "sleep", side_effect=add_later):
+            self.assertEqual(self._search(*one), ("found", "toolu_2"))
+        # Also at the last look, when the deadline is already over
+        pause = threading.Event().wait
+        with mock.patch.object(self.c, "CALL_WAIT_ON", 0.05), \
+                mock.patch.object(self.c.time, "sleep",
+                                  side_effect=lambda s: (add_later(s), pause(0.1))):
+            self.assertEqual(self._search(*one), ("found", "toolu_2"))
+        # If it does not come, the search ends after CALL_WAIT_ON, also the long one of id_supply
+        begin = time.monotonic()
+        self.assertEqual(self._search(*one, wait=30), ("rejected", "toolu_1"))
+        self.assertLess(time.monotonic() - begin, 5)
+
+    def test_rejected_one_of_another_approval_does_not_count(self):
+        # The user has just rejected the first one; the second, identical one is still missing in
+        # the transcript and is open
+        self.state = self.tmp / "state"
+        one = _call("toolu_1", "Bash", self.VALUES, -3)
+        self.assertEqual(self._search(one), ("found", "toolu_1"))
+        self.assertEqual(self._search(one, self._result_before("toolu_1", 60, is_error=True)),
+                         ("none", None))
+
+    def test_rejected_approval_stays_silent(self):
+        c = self.c
+        values = {"command": "ls", "description": "List the files"}
+        call = _call("toolu_1", "Bash", values, -0.5)
+        marker = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "<!-- speak: Two ways. -->"}]}}
+        rejected = self._result_before("toolu_1", 60, is_error=True)
+        sentence = "Claude is waiting for your approval for a command: List the files."
+        for name, entries, text, priority, outcome in (
+                ("rejected", (call, rejected), "", False, "rejected"),
+                ("with a marker before it", (marker, call, rejected), "Two ways.", False,
+                 "rejected"),
+                ("open", (call,), sentence, True, "found"),
+                ("open with a marker", (marker, call), f"Two ways. {sentence}", True, "marker")):
+            with self.subTest(case=name):
+                dir = Path(tempfile.mkdtemp(dir=self.tmp))
+                self.file.write_text("".join(json.dumps(e) + "\n" for e in (START, *entries)),
+                                     encoding="utf-8")
+                with mock.patch.object(c, "state_dir", return_value=dir), \
+                        mock.patch.object(c, "_STARTED", (self.start, 0)), \
+                        mock.patch.object(c, "log_line") as log:
+                    c.mode_write("abc", "on")
+                    to_say = c._hook_waiting(
+                        {"session_id": "abc", "tool_name": "Bash", "tool_input": values,
+                         "transcript_path": str(self.file)}, "abc", "approval")
+                self.assertEqual((to_say.text, to_say.priority, to_say.call),
+                                 (text, priority, outcome))
+                self.assertEqual(bool(to_say.result), outcome == "found")
+                self.assertEqual(log.called, outcome == "rejected")
+                # If it stayed silent, Notification may still announce an open approval
+                with mock.patch.object(c, "state_dir", return_value=dir):
+                    self.assertEqual(c._announced_path("abc").exists(), outcome != "rejected")
+                # The marker alone does not end another open approval
+                with mock.patch.object(c, "speak_out") as speak, \
+                        mock.patch.object(c, "_STARTED", (self.start, 0)):
+                    c._announce(to_say, "approval", {"agent_id": "a1"}, "abc")
+                service_values = speak.call_args.kwargs
+                self.assertEqual((service_values["supersede"], service_values["subagent"]),
+                                 (0, False) if outcome == "rejected" else (self.start, True))
+
+    def test_lead_as_in_the_service(self):
+        service = (SCRIPT.parents[2] / "tools" / "speech_service.py").read_text(encoding="utf-8")
+        self.assertIn(f"\nREJECTION_LEAD = {self.c.REJECTION_LEAD}\n", service)
+
     def test_waits_for_the_new_one_despite_an_earlier_one(self):
         old = (_call("toolu_old", "Bash", self.VALUES, -5), _reply("toolu_old", -4))
         new = json.dumps(_call("toolu_new", "Bash", self.VALUES)) + "\n"
@@ -628,20 +762,69 @@ class ResultOfTheCall(unittest.TestCase):
         for agent in ("a2", "../../session", 7):
             self.assertEqual(self._search(main, agent_id=agent), ("none", None), agent)
 
+    def test_transcript_of_a_subagent_in_a_workflow(self):
+        # The tool Workflow puts them one level deeper (measured on Stimmwerk on 2026-12-31)
+        main = _call("toolu_main", "Bash", self.VALUES)
+        runs = self.tmp / "session" / "subagents" / "workflows"
+        line = json.dumps(_call("toolu_sub", "Bash", self.VALUES)) + "\n"
+        payload = {"transcript_path": str(self.file), "agent_id": "a1"}
+
+        def put(run: str) -> Path:
+            (runs / run).mkdir(parents=True)
+            path = runs / run / "agent-a1.jsonl"
+            path.write_text(line, encoding="utf-8")
+            return path
+
+        # The file appears only while the hook is searching
+        with mock.patch.object(self.c.time, "sleep", side_effect=lambda _s: put("wf_1")):
+            self.assertEqual(self._search(main, wait=5, agent_id="a1"),
+                             ("found", "toolu_sub"))
+        self.assertEqual(self.c.approval_transcript(payload),
+                         str(runs / "wf_1" / "agent-a1.jsonl"))
+        self.assertEqual(self._search(main, agent_id="a2"), ("none", None))
+        # The same name in two runs: which it is stays open
+        put("wf_2")
+        self.assertEqual(self._search(main, agent_id="a1"), ("none", None))
+
+    def test_identical_call_of_another_subagent(self):
+        # It would end the wait, and the ID of the own one would never follow
+        dir = self.tmp / "session" / "subagents"
+        dir.mkdir(parents=True)
+        (dir / "agent-a2.jsonl").write_text(
+            json.dumps(_call("toolu_sub", "Bash", self.VALUES)) + "\n", encoding="utf-8")
+        payload = {"tool_name": "Bash", "tool_input": self.VALUES}
+        for agent, found in (("a1", False), ("a2", True), (None, True)):
+            self.assertEqual(self.c.call_of_a_subagent(
+                str(self.file), {**payload, "transcript_path": str(self.file),
+                                 "agent_id": agent}), found, agent)
+        # Likewise an identical one in the main thread
+        self.file.write_text(json.dumps(_call("toolu_main", "Bash", self.VALUES)) + "\n",
+                             encoding="utf-8")
+        for agent, outcome in (("a1", "timeout"), ("a2", "subagent"), (None, "main")):
+            self.assertEqual(self.c.transcript_await(
+                {**payload, "transcript_path": str(self.file), "agent_id": agent}, 0),
+                outcome, agent)
+
     def test_supplying_only_with_an_id(self):
         target = self.tmp / "state" / "approvals" / "later-1"
         payload = {"tool_name": "Bash", "tool_input": self.VALUES,
                    "transcript_path": str(self.file)}
         two = [_call("toolu_a", "Bash", self.VALUES, -1), _call("toolu_b", "Bash", self.VALUES)]
         with mock.patch.object(self.c, "state_dir", return_value=self.tmp / "state"), \
+                mock.patch.object(self.c, "CALL_WAIT_ON", 0), \
                 mock.patch.object(self.c, "CALL_LATER", 0):
             # Two identical open ones: which it is stays open, the announcement sounds to its end
-            for entries, ident in (([], ""), (two, ""), (two[:1], "toolu_a")):
+            # Already rejected: the service needs the ID to end the announcement
+            rejected = [_call("toolu_c", "Bash", self.VALUES, -1),
+                        self._result_before("toolu_c", 60, is_error=True)]
+            for entries, ident in (([], ""), (two, ""), (rejected, "toolu_c"),
+                                   (two[:1], "toolu_a")):
                 self.file.write_text("".join(json.dumps(e) + "\n" for e in entries),
                                      encoding="utf-8")
                 self.assertEqual(self.c.id_supply(payload, self.start, target), ident)
                 self.assertEqual(target.exists(), bool(ident))
-        self.assertEqual(target.read_text(encoding="utf-8"), "toolu_a\n")
+                if ident:
+                    self.assertEqual(target.read_text(encoding="utf-8"), f"{ident}\n")
         self.assertEqual(sorted(p.name for p in target.parent.iterdir() if "later" in p.name),
                          ["later-1"])
 
@@ -650,7 +833,7 @@ class ResultOfTheCall(unittest.TestCase):
         clock = iter(range(100))
         with mock.patch.object(self.c.time, "sleep"), \
                 mock.patch.object(self.c.time, "monotonic", side_effect=lambda: next(clock)), \
-                mock.patch.object(self.c, "calls_of_approval", return_value=[]) as read:
+                mock.patch.object(self.c, "calls_of_approval", return_value={}) as read:
             self.assertEqual(self._search(START, wait=20), ("none", None))
         read.assert_called_once()
 
@@ -830,6 +1013,11 @@ class Hook(unittest.TestCase):
         # Without a pair SPEAK_VOICE applies
         self.assertEqual(self._project("third", {**voices, "SPEAK_VOICE": "devotional"}),
                          "-v devotional -t 1.0 --louder 8 --source abc --announce From Third. -\nHello.")
+
+    def test_other_name_leaves_the_voice_with_the_folder(self):
+        env = {"SPEAK_NAMES": "notes=Slips", "SPEAK_VOICES": "notes=lecturer"}
+        self.assertEqual(self._project("notes", env),
+                         "-v lecturer -t 1.0 --louder 8 --source abc --announce From Slips. -\nHello.")
 
     def test_announcement_can_be_turned_off(self):
         env = {"SPEAK_VOICES": "notes=lecturer", "SPEAK_ANNOUNCE": "0"}
@@ -4202,6 +4390,28 @@ class MuteSwitch(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout.strip()
 
+    def test_key_ends_selected_text_first_when_muted(self):
+        # Selected text sounds despite mute. Whoever presses then means it and not the answers
+        self.env["SPEAK_DEVICES"] = "office"
+        self._prompt("/speak mute")
+        core = self.tmp / "repo" / "speak.sh"
+        call = core.read_text(encoding="utf-8")
+        for reply, stays in (("ended", True), ("none", False)):
+            with self.subTest(reply=reply):
+                core.write_text(f"{call}echo {reply}\n", encoding="utf-8")
+                self.log_file.unlink()
+                sentence = self._key()
+                self.assertEqual((self._mute().exists(), self._mute("office").exists()),
+                                 (stays, stays))
+                self.assertEqual("stays muted" in sentence, stays)
+                self.assertIn("here --stop --selected\n",
+                              self.log_file.read_text(encoding="utf-8"))
+        # Unmuted it sounds like everything else: mute switches and stops, as before
+        self.log_file.unlink()
+        self._key()
+        self.assertTrue(self._mute().exists())
+        self.assertNotIn("--selected", self.log_file.read_text(encoding="utf-8"))
+
     def test_key_with_duration_always_mutes(self):
         # The menu "Mute for" of the app: muted with a deadline on all devices, even if it is
         # muted already; SPEAK_MUTE_DURATION does not count then
@@ -4957,6 +5167,10 @@ class Check(unittest.TestCase):
         self.assertIn("ERROR: SPEAK_VOICES: broken is not a pair project=voice", out)
         self.assertIn("ERROR: SPEAK_VOICES: there is no lectrer for notes (lecturer, "
                       "marketing)", out)
+        rc, out = self._check(SPEAK_NAMES="notes=Slips broken", **local)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ERROR: SPEAK_NAMES: broken is not a folder=name pair", out)
+        self.assertNotIn("SPEAK_NAMES: notes", out)
         # Voices from the private folder apply as well
         private = self.tmp / "private"
         private.mkdir()
@@ -6059,6 +6273,20 @@ class Setup(unittest.TestCase):
         self.assertIn("which does not exist", texts)
         self.assertIn("twice", texts)
         self.assertEqual(len(result["hooks_core"]), 2)
+
+    def test_check_tells_unreadable_from_nothing_registered(self):
+        # With null the Mac app keeps core and voice; with [] it takes its own
+        self.assertFalse(self.settings.exists())
+        self.assertEqual(self._json("check")[1]["hooks_core"], [])
+        self._write({})
+        self.assertEqual(self._json("check")[1]["hooks_core"], [])
+        for content in (b"", b'{"hooks": ', b"[]", b"\xff"):
+            with self.subTest(content=content):
+                self.settings.write_bytes(content)
+                rc, result = self._json("check")
+                self.assertEqual((rc, result["hooks_core"]), (1, None))
+                first = result["lines"][0]
+                self.assertEqual((first["area"], first["level"]), ("Hooks", "error"))
 
     def test_check_reports_stimmwerk_next_to_it(self):
         # Both hook scripts read both markers: registered side by side, every answer would
@@ -7629,6 +7857,14 @@ class ProjectMute(unittest.TestCase):
                                     "prompt": "/speak unmute project"})
         self.assertIn("notes unmuted again", json.loads(run.stdout)["reason"])
         self.assertIsNone(self.c.project_muted_until("notes"))
+
+    def test_other_name_also_applies_when_muting(self):
+        env = {"SPEAK_NAMES": ".claude=Control"}
+        self.assertTrue(self._stop(".claude", env=env).startswith("Control|"))
+        run = self._hook("prompt", {"session_id": "abc", "cwd": "/x/.claude",
+                                    "prompt": "/speak mute project 30m"}, env=env)
+        self.assertIn("Control muted until", json.loads(run.stdout)["reason"])
+        self.assertEqual(self._stop(".claude", env=env), "")
 
     def test_prompt_in_remote_mode_switches_there(self):
         run = self._hook("prompt", {"session_id": "abc", "cwd": "/x/notes",

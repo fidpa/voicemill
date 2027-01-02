@@ -12,7 +12,10 @@ Usage:
         [--supersede MS] [--subagent] [--interim MS] [--fixed PART]
         [(--until-result ID | --id-from FILE) --transcript FILE [--success-only]
         [--result-from MS]] [TEXT | -]
-    .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]] | --status
+    .venv/bin/python tools/speech_service.py --selected [-v VOICE] [-t TEMPO] [--source ID]
+        [TEXT | -]
+    .venv/bin/python tools/speech_service.py --stop [--source ID [--else-current]
+        | --selected] | --status
     .venv/bin/python tools/speech_service.py --quit | --prestart
     .venv/bin/python tools/speech_service.py --projects | --project-mute NAME DEADLINE
         | --project-unmute NAME | --projects-unmute | --project-solo NAME [DEADLINE]
@@ -55,6 +58,15 @@ Design:
       with --supersede). It waits like an answer and has no priority. As long as it is not
       sounding, a job with --supersede and a younger interim sentence of the same source end it,
       and after INTERIM_MAX it expires; once it is sounding, it plays to the end.
+    - --selected speaks text the user has selected in another program (service of the Mac app,
+      ReadSelection.swift), before everything else (_selected_accept). The way is the pause with
+      the reason SELECTED: it fades out and puts back what has not sounded yet, including a
+      question that is sounding; an answer that is sounding ends (_sounding_end). Once the speaker
+      is free, the pause ends, and with it one by hand that began before. The mute switch and
+      HEADPHONES_ONLY do not apply, unless someone mutes afterwards (_kept_silent). The same text
+      once more ends it, another one replaces it. The caller joins line breaks and leaves out web
+      addresses (pdf_to_text.prepare_selected_text). LAST_PCM and the history stay untouched, the
+      log names only lengths (qwen.quote).
     - --until-result ID --transcript FILE (questions, plans and approvals of the hook script)
       ends the job as soon as the result of the tool call ID stands in the transcript: the
       question is answered, the approved command is done. A thread of its own looks every
@@ -62,7 +74,8 @@ Design:
       job (_settle). Without a result found it plays to the end as usual. --success-only skips a
       result with an error: T3 Code ends a plan that way at once, long before the decision.
       --result-from MS skips a result from before MS: for an approval it belongs to an earlier
-      equal command and only reached the transcript late.
+      equal command and only reached the transcript late. An error counts from REJECTION_LEAD
+      before it on already: Claude Code has then rejected the command itself.
       --id-from FILE instead of --until-result: the caller does not know ID yet and writes it to
       FILE as soon as it has it. Claude Code puts a call into the transcript only with the end of
       the whole answer (measured on Stimmwerk on 2026-12-24 with 2.1.356), when the approval is
@@ -80,6 +93,9 @@ Design:
       the speech; pausing, the microphone pause, delivering and LAST_PCM treat it like a
       sentence. If the voice does not have it, the bracket drops away. A short part of a sentence
       next to it is computed with a filler sentence that is cut off again (vocals.speak_short).
+    - [serious] before a sentence gives this sentence a more serious tone: it is made from the
+      additional reference <voice>/serious.wav (vocals.split_tone). If the voice has none, the
+      bracket drops away.
     - Streaming (BlockStream, from mlx-audio 0.6.4 on, not on Windows, only at tempo 1): Every
       sentence comes in blocks of 0.32 s, the first sound after 0.7 to 0.9 s instead of after
       the whole first sentence. Breath and limiter compute over a window, the service starts
@@ -211,8 +227,13 @@ Protocol: one JSON line per connection, one JSON line as the reply.
      "project": "", "origin": "", "fixed": "", "supersede": 0, "interim": 0,
      "result_file": "", "result_id": "", "id_file": "", "success_only": false,
      "result_from": 0, "subagent": false, "history_id": "", "chain": "",
-     "chain_send_ms": 0, "chain_service_started": false}
-    {"cmd": "stop", "source": "", "else_current": false} | {"cmd": "status"} | {"cmd": "quit"}
+     "chain_send_ms": 0, "chain_service_started": false, "selected": false}
+    {"cmd": "stop", "source": "", "else_current": false, "selected": false} | {"cmd": "status"}
+    | {"cmd": "quit"}
+    With "selected" (--selected) the reply names in "selected" what happened: accepted or
+    ended; with stop ended or none, source does not count then. It does not work together with
+    deliver, priority and interim. Such a job is rejected while the microphone is busy and
+    without audio output. A service from before the field replies without it.
     {"cmd": "pause", "action": "on" | "off" | "toggle"}: pause by hand. The reply names pause
     (whether it applies now) and reason, why nothing changed: "empty" (nothing sounds or waits),
     "foreign" (another computer plays here), "already", else "".
@@ -257,8 +278,9 @@ Protocol: one JSON line per connection, one JSON line as the reply.
     "result_file" and "result_id" only act together and not with "deliver": once the result of
     this tool call stands in the file (--until-result), the job ends with reason superseded and
     "settled": true; "success_only" does not count a result with is_error, "result_from" (epoch
-    ms, 0 off) none from before. Instead of "result_id", "id_file" works too: the service reads
-    the ID there as soon as it stands there (--id-from).
+    ms, 0 off) none from before, an error from REJECTION_LEAD before it on.
+    Instead of "result_id", "id_file" works too: the service reads the ID there as soon as it
+    stands there (--id-from).
     "history_id" names the entry in the history in which the service notes that the job expired
     unheard; an ID that is none it skips.
     On Windows every request also carries "token" from the address file.
@@ -617,6 +639,22 @@ def _muted() -> bool:
     return not (deadline and not deadline.strip("0123456789") and int(deadline) <= time.time())
 
 
+def _mute_state() -> tuple[int, int] | None:
+    """Modification time and inode of the file MUTE, None without it. Comparing the clock times
+    would be too coarse: click and muting can fall into the same second."""
+    try:
+        state = os.stat(LAST_PCM.with_name(MUTE))
+    except OSError:
+        return None
+    return state.st_mtime_ns, state.st_ino
+
+
+def _kept_silent(job: "Job") -> bool:
+    """Whether job ends because of the mute switch. Selected text sounds although muted, because
+    the click came just now; only who mutes after that, here or from another device, ends it."""
+    return _muted() and not (job.selected and _mute_state() == job.mute_state)
+
+
 def _let_finish() -> bool:
     """Whether a running answer finishes before a priority job of another source sounds: yes,
     unless LET_FINISH_OFF lies next to LAST_PCM. Read anew with every question, so that the switch
@@ -895,9 +933,18 @@ LOCK_HOLDER = "service"
 LOCK_PLAYING = "playing"
 LOCK_AGE = 600  # seconds; an older holder with a PID counts as hung, as in LOCK_PY
 LOCK_ROUND = 0.2  # seconds between two attempts
-# Order of the queue (JobQueue): first jobs with priority together with the queued ones of
-# their source, then continuations of paused answers, then the rest, per level by arrival
-PRIORITY, CONTINUATION, NORMAL = 0, 1, 2
+# Order of the queue (JobQueue): first selected text (--selected), then jobs with priority
+# together with the queued ones of their source, then the rest of a selected text that a
+# priority job interrupted, then continuations of paused answers, then the rest, per level by
+# arrival
+SELECTED_FIRST, PRIORITY, SELECTED_REST, CONTINUATION, NORMAL = range(5)
+# Selected text from another program (--selected): reason in pause_reasons as long as the service
+# makes room for it, and at the same time holder of the device lock until it is taken over
+SELECTED = "selected"
+SELECTED_MAX = 100_000  # characters, about 1 3/4 hours; that long the audio stays in memory
+# Source for --stop --selected: it never has jobs. A service that does not know the field
+# selected thus hits nothing instead of stopping everything
+SELECTED_SOURCE = "selected-stop"
 DRAIN_ROUND = 0.2  # seconds in which the draining of an answer checks for priority
 # Pause while another program uses the microphone (a call, a meeting, dictation), only on
 # macOS (microphone.py). On as long as the file MICROPHONE lies next to MUTE (microphone on in
@@ -931,6 +978,10 @@ INTERIM_MAX = 20
 # after the answer (measured on Stimmwerk on 2026-12-23)
 RESULT_TICK = 0.1
 RESULT_WINDOW = 2 * 1024 * 1024
+# This many seconds before --result-from a result with an error counts already: Claude Code
+# rejects some commands itself and calls the hook approval only 0.05 to 0.07 s after that
+# (measured on Stimmwerk on 2026-12-31). As in the hook script, a test keeps both the same
+REJECTION_LEAD = 0.3
 ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,199}")  # --id-from, as in the hook script
 # Level of an interim sentence (_level_match): target in dB against the loudness of the recording
 # of the voice, and the largest correction up and down. Measured on Stimmwerk on 2026-12-22 on
@@ -1188,6 +1239,8 @@ def plan_with_announcement(job: "Job", last_source: str, fixed_chunk=None) -> li
         plan[0] = fixed_chunk(f"{job.announce} {sentence}", paragraph_end)
     elif len(plan[0]) == 2 and len(job.announce) + 1 + len(sentence) <= qwen.MAX_CHARS:
         plan[0] = (f"{job.announce} {sentence}", paragraph_end)
+        if job.serious and sentence in job.serious:
+            job.serious.add(plan[0][0])
     else:
         plan.insert(0, (job.announce, False))
     return plan
@@ -1536,7 +1589,8 @@ class ResultReader:
     """Searches the transcript of a session (one JSON line per entry) for the result of the tool
     call ident (--until-result). The first call of read sees the last RESULT_WINDOW bytes, every
     further one only what was added. The ID in the call itself or in a text does not count, with
-    from_ms (--result-from) neither does a result from before."""
+    from_ms (--result-from) neither does a result from before, except an error from
+    REJECTION_LEAD before it on."""
 
     def __init__(self, path: str, ident: str, from_ms: int = 0):
         self.path = path
@@ -1578,11 +1632,11 @@ class ResultReader:
         for block in content:
             if (isinstance(block, dict) and block.get("type") == "tool_result"
                     and block.get("tool_use_id") == self.ident
-                    and self._new_enough(entry)):
+                    and self._new_enough(entry, bool(block.get("is_error")))):
                 return "error" if block.get("is_error") else "success"
         return ""
 
-    def _new_enough(self, entry: dict) -> bool:
+    def _new_enough(self, entry: dict, error: bool) -> bool:
         """With from_ms an entry without a readable timestamp does not count: in doubt the
         announcement sounds to the end."""
         if not self.from_ms:
@@ -1592,7 +1646,8 @@ class ResultReader:
                 str(entry.get("timestamp")).replace("Z", "+00:00"))
         except ValueError:
             return False
-        return moment.timestamp() * 1000 >= self.from_ms
+        lead = REJECTION_LEAD * 1000 if error else 0
+        return moment.timestamp() * 1000 >= self.from_ms - lead
 
 
 @dataclass
@@ -1678,9 +1733,21 @@ class Job:
     # The plan contained a vocal sound (Service._with_vocals): short parts of sentences next to it
     # need the filler sentence, also in a continuation in which no such sound is left
     with_vocals: bool = False
+    # Chunks behind [serious], they take the additional reference qwen.SERIOUS
+    # (Service._with_vocals). None: the voice does not have it, or it is an interim sentence; the
+    # bracket drops away then. Recognized by the text like fixed: the same sentence a second time
+    # without the bracket sounds serious too
+    serious: set[str] | None = None
     # The request as it arrived, for the handover to a successor (Service._open_jobs); empty for
     # a job that did not come over the protocol
     request: dict = field(default_factory=dict)
+    # Field selected of the request: text the user has selected in another program. It sounds at
+    # once (Service._selected_accept), also when muted and without headphones. mute_state is the
+    # state of the mute switch at the acceptance (_kept_silent); after_priority: rest that waits
+    # behind a priority job instead of before everything
+    selected: bool = False
+    mute_state: tuple[int, int] | None = None
+    after_priority: bool = False
 
     def over(self, round: int) -> bool:
         return self.round != round or self.abort.is_set()
@@ -1713,7 +1780,9 @@ class JobQueue(queue.Queue):
     def _put(self, job):
         if not job.number:
             job.number = next(self._counter)
-        if job.priority:
+        if job.selected:
+            job.level = SELECTED_REST if job.after_priority else SELECTED_FIRST
+        elif job.priority:
             job.level = PRIORITY
             for queued in self.queue:
                 if job.source and queued.source == job.source:
@@ -1766,6 +1835,13 @@ def _parts(entry: list) -> list:
     """The audio objects of an entry in enqueued as they lie in the buffer of the player: for a
     streamed chunk its parts (sixth field), else the audio itself."""
     return entry[5] if len(entry) > 5 else [entry[0]]
+
+
+def _audio(entry: list) -> np.ndarray:
+    """The whole audio of an entry in enqueued. Put together only here and not already while
+    streaming: a long text would otherwise lie in memory twice until it is over."""
+    parts = _parts(entry)
+    return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
 class Service:
@@ -1842,6 +1918,11 @@ class Service:
         self.pause_since = 0.0
         self.hand_since = 0.0  # begin of the pause by hand (monotonic)
         self._hand_change = threading.Lock()  # one switching after the other
+        # Selected text: the one accepted last (its continuation shares done and abort with it),
+        # when it got room (monotonic), and one click after the other
+        self._selected: Job | None = None
+        self._selected_since = 0.0
+        self._selected_change = threading.Lock()
         self.microphone_busy: list[str] = []  # display names of the programs that hold it
         self._microphone_hit = 0.0  # first hit that is not confirmed yet; 0: none
         self._paused: Job | None = None  # the continuation that waits for the end of the pause
@@ -2097,7 +2178,10 @@ class Service:
         token = request.get("token") if isinstance(request, dict) else None
         return isinstance(token, str) and hmac.compare_digest(token.encode(), self.token.encode())
 
-    def _handle(self, request: dict, conn: socket.socket | None = None) -> dict | None:
+    def _handle(self, request: dict, conn: socket.socket | None = None,
+                from_predecessor: bool = False) -> dict | None:
+        """from_predecessor: the job comes from the handover of a hanging service. A selected text
+        then only queues instead of making room once more."""
         if not isinstance(request, dict):
             return {"ok": False, "error": "Request must be a JSON object"}
         cmd = request.get("cmd")
@@ -2115,8 +2199,11 @@ class Service:
             try:
                 source = _field(request, "source", str, "")
                 else_current = _field(request, "else_current", bool, False)
+                only_selected = _field(request, "selected", bool, False)
             except TypeError as e:
                 return {"ok": False, "error": str(e)}
+            if only_selected:
+                return {"ok": True, "selected": "ended" if self._selected_stop() else "none"}
             hit = self._stop(source, else_current)
             if not source:
                 # Only afterwards: both take the player lock. Everything is dropped already, the
@@ -2163,6 +2250,7 @@ class Service:
             success_only = _field(request, "success_only", bool, False)
             result_from = _field(request, "result_from", int, 0)
             subagent = _field(request, "subagent", bool, False)
+            selected = _field(request, "selected", bool, False)
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": str(e)}
         if supersede < 0 or interim < 0 or result_from < 0:
@@ -2170,6 +2258,9 @@ class Service:
                                           "negative"}
         if deliver and (wait or conn is None):
             return {"ok": False, "error": "deliver does not work together with wait"}
+        if selected and (deliver or priority or interim):
+            return {"ok": False, "error": "selected does not work together with deliver, priority "
+                                          "and interim"}
         if WINDOWS and not deliver:
             return {"ok": False, "error": "On Windows the service does not play itself; "
                                           "jobs only with deliver or --file"}
@@ -2196,7 +2287,10 @@ class Service:
                   level_match=bool(interim and source), subagent=subagent,
                   watched=bool(result_file and (result_id or id_file)
                                and not deliver),
-                  request=request)
+                  request=request, selected=selected,
+                  mute_state=_mute_state() if selected else None)
+        if selected:
+            return self._selected_accept(job, wait, from_predecessor)
         self._accepted[id(job)] = job
         self._received_report(job, request)
         if job.supersede_ms or job.interim_ms:
@@ -2209,19 +2303,122 @@ class Service:
             threading.Thread(target=self._result_await, name="result", daemon=True,
                              args=(job, ResultReader(result_file, result_id, result_from),
                                    success_only, id_file)).start()
+        return self._acceptance(job, wait)
+
+    def _acceptance(self, job: Job, wait: bool, **fields) -> dict:
+        """Reply to a queued job, with wait only after its end."""
         if wait:
             while not job.done.wait(1.0):
                 if self.end.is_set():
                     break
-            return {"ok": True, "job": job.result}
-        return {"ok": True, "queue": self.jobs.qsize()}
+            return {"ok": True, "job": job.result, **fields}
+        return {"ok": True, "queue": self.jobs.qsize(), **fields}
 
     def _enqueue(self, job: Job) -> None:
         self.jobs.put(job)
+        self._empty_after_load_error()
+
+    def _empty_after_load_error(self) -> None:
         if self.state == "error":
             # The loading failed since the check in _handle: the speaker has ended and may have
             # emptied the queue already, the job would stay in it forever
             self._stop()
+            self._selected_room_end()
+            self._selected_lock_release()
+
+    # Selected text from another program (--selected)
+    def _selected_open(self) -> Job | None:
+        """The selected text that still waits or sounds."""
+        job = self._selected
+        if job is None or job.done.is_set() or job.over(self.round):
+            return None
+        return job
+
+    def _selected_accept(self, job: Job, wait: bool, from_predecessor: bool) -> dict:
+        """Selected text sounds at once: what is sounding ends, likewise an older selected text;
+        questions and everything that has not sounded yet follow afterwards. The same text once
+        more ends the reading. It is rejected where it would only wait silently: while the
+        microphone is busy and without audio output. The way is a pause with a reason of its own
+        (_pause_begin)."""
+        with self._selected_change:
+            old = self._selected_open()
+            if not from_predecessor:
+                if old is not None and old.request.get("text", "").strip() == job.text:
+                    self._job_end(old)
+                    log.info("Selected text chosen once more, reading ended")
+                    return {"ok": True, "selected": "ended"}
+                if self.without_sound:
+                    return {"ok": False, "error": "The audio output does not respond, nothing "
+                                                  "sounds here right now"}
+                if names := self._microphone_busy_now():
+                    return {"ok": False, "error": f"Microphone in use by {', '.join(names)}"}
+            self._accepted[id(job)] = job
+            self._received_report(job, job.request)
+            self._selected = job
+            if from_predecessor:
+                self.jobs.put(job)
+            else:
+                self._pause_begin([], SELECTED, job, old)
+        self._empty_after_load_error()
+        return self._acceptance(job, wait, selected="accepted",
+                                loading=self.state == "loading")
+
+    def _selected_stop(self) -> bool:
+        """End only the selected text (--stop --selected); False if there is none."""
+        with self._selected_change:
+            job = self._selected_open()
+            if job is None:
+                return False
+            self._job_end(job)
+            return True
+
+    def _selected_room_end(self) -> None:
+        """In the speaker as soon as it is free: the selected text is next. A pause by hand that
+        began before the click ends with it; a later one applies to it too."""
+        if SELECTED not in self.pause_reasons:
+            return
+        if HAND in self.pause_reasons and self.hand_since <= self._selected_since:
+            self._pause_end("selected text", HAND)
+        self._pause_end("the text is next", SELECTED)
+
+    def _selected_lock_release(self) -> None:
+        """In the speaker as soon as the selected text holds the device lock itself or no longer
+        waits. Not if the next one is getting room meanwhile."""
+        if SELECTED in self.device_lock.holders:
+            with self._pause_change:
+                if SELECTED not in self.pause_reasons:
+                    self.device_lock.release(SELECTED)
+
+    def _microphone_busy_now(self) -> list[str]:
+        """Programs that are recording right now, for accepting selected text; empty without the
+        switch. Asks itself, in a thread of its own with a deadline: the watch rests after
+        MICROPHONE_AWAKE and is missing while the model loads, and its pause runs on for
+        MICROPHONE_RUN_ON. If the microphone is free already, the text only waits for that end.
+        Without an answer applies what the watch knew last."""
+        known = list(self.microphone_busy) if MICROPHONE in self.pause_reasons else []
+        if self.platform != "darwin" or not self._microphone_on():
+            return []
+        if self.core_audio.open():
+            return known
+        answer: list[list[str]] = []
+
+        def ask() -> None:
+            try:
+                query = self._microphone_load()
+                if query is None or (running := query.device_running()) is None:
+                    return
+                found = (query.processes(self._microphone_ignore(), os.getpid())
+                         if running else [])
+                if found is not None:
+                    answer.append([query.display_name(p) for p in found])
+            # Broad as in _microphone_watch: without an answer the service speaks, as there
+            except Exception:
+                log.exception("Query of the microphone failed")
+
+        if not _limited(ask, MICROPHONE_AHEAD):
+            log.warning("Microphone does not answer, selected text without a query")
+            return known
+        return answer[0] if answer else known
 
     def _deliver(self, job: Job, conn: socket.socket) -> None:
         """Send the header line, queue the job and keep the connection open until the
@@ -2269,6 +2466,8 @@ class Service:
             values["subagent"] = True
         if job.watched:
             values["watched"] = True
+        if job.selected:
+            values["selected"] = True
         if job.chain:
             values["chain"] = job.chain
             values["client_ms"] = job.received_ms - job.chain_call_ms
@@ -2402,8 +2601,16 @@ class Service:
                             queued_found = True
                 current = self.current
                 paused = self._paused
+                selected = self._selected_open()
                 if current is not None and current.source == source:
                     hit = "own"
+                elif (selected is not None and else_current and not queued_found
+                      and (SELECTED in self.pause_reasons or current is None
+                           or current.target is not None)):
+                    # It is next, nothing can be heard yet: it is the one that is meant. If the
+                    # stop hit what still computes before it, it would speak afterwards anyway
+                    current = selected
+                    hit = "current"
                 elif (current is not None and current.target is None and not current.waiting
                       and else_current and not queued_found):
                     # Only what the service plays itself: a delivered job is often the next
@@ -2528,11 +2735,19 @@ class Service:
             if job.done.is_set() or job.over(self.round):
                 return
             job.settled.append(time.monotonic())
-            job.abort.set()
-            current = self.current
-            if (current is not None and current.abort is job.abort
-                    and self.player is not None):
-                self.player.flush()
+            self._abort_locked(job)
+
+    def _abort_locked(self, job: Job) -> None:
+        """Under _player_lock: end job or its continuation, including the audio in the buffer."""
+        job.abort.set()
+        current = self.current
+        if (current is not None and current.abort is job.abort
+                and self.player is not None):
+            self.player.flush()
+
+    def _job_end(self, job: Job) -> None:
+        with self._player_lock:
+            self._abort_locked(job)
 
     def _interim_expired(self, job: Job) -> bool:
         """Whether an interim sentence is too old to sound any more (INTERIM_MAX)."""
@@ -2626,7 +2841,7 @@ class Service:
             self.breath = "unchecked"
             log.error("%s", self.error)
             self._state_report()
-            self._stop()
+            self._empty_after_load_error()
             return
         self.attenuate = self._breath_load()
         self.breath_ident = getattr(sys.modules.get("breath"), "MODEL_REVISION", "")
@@ -2661,9 +2876,12 @@ class Service:
                 else:
                     job = self.jobs.get(timeout=1.0)
             except queue.Empty:
+                self._selected_lock_release()  # stopped before its turn came
                 # Now, so that the next job does not wait for it
                 self._output_follow()
                 continue
+            if not job.selected:
+                self._selected_lock_release()
             # Timing points: fetched at the first fetching, microphone after the putting back
             # that lets it through (back counts the rounds before), takeover after that
             job.times.setdefault("fetched", time.monotonic())
@@ -2696,11 +2914,15 @@ class Service:
                         log.info("Voice %s with manners: %s", job.voice,
                                  ", ".join(refs[job.voice][2]))
                 ref_audio, ref_text, manners = refs[job.voice]
+                if job.serious is None and qwen.SERIOUS in manners and not job.level_match:
+                    job.serious = set()
                 job.begin = time.monotonic()
                 job.times["begin"] = job.begin
                 if job.fixed_text and job.plan is None:
                     job.plan = self._plan_with_stock(job)
-                if job.plan is None and vocals.VOCAL.search(job.text):
+                # A bracket in selected text does not mean a vocal sound of the voice
+                if (job.plan is None and not job.selected
+                        and vocals.VOCAL.search(job.text)):
                     job.plan = self._with_vocals(job, job.text)
                     if not job.plan and job.target is not None:
                         # Only a vocal sound the voice does not have: a breath of silence, because
@@ -2713,8 +2935,9 @@ class Service:
                 else:
                     job.text = text_with_announcement(job, self.last_source)
                 job.times["plan"] = time.monotonic()
-                self._speak(model, job, ref_audio, ref_text,
-                            None if job.keep_breath else self.attenuate, manners)
+                with qwen.without_wording(job.selected):
+                    self._speak(model, job, ref_audio, ref_text,
+                                None if job.keep_breath else self.attenuate, manners)
                 if job.result.get("audio_s"):
                     self.last_source = job.source
             except NoHeadphones as e:
@@ -2895,7 +3118,10 @@ class Service:
                 if now - begin >= deadline:
                     return {"call": name, "since_s": round(now - begin)}
         job = self.in_progress
-        if job is None or job.target is not None or job.waiting or self.pause:
+        # SELECTED alone does not count as a pause: it ends only once the speaker is free, and would
+        # otherwise hide that it stands still
+        if (job is None or job.target is not None or job.waiting
+                or (self.pause and self.pause_reasons != {SELECTED})):
             return None
         block = getattr(self.player, "last_block", 0.0)
         last = max(self._progress, block if isinstance(block, float) else 0.0)
@@ -2971,10 +3197,13 @@ class Service:
         now = time.time()
         earlier = [t for t in self._restarts if 0 <= now - t < standstill.RESTART_WINDOW]
         open_ones = self._open_jobs()
+        # A pause by hand that the waiting selected text lifts does not go along
+        hand = HAND in self.pause_reasons and not (SELECTED in self.pause_reasons
+                                                   and self.hand_since <= self._selected_since)
         standstill.hand_over(self.path, {
             "jobs": open_ones, "last_source": self.last_source,
             "hand_rest_s": (max(0.0, HAND_MAX - (time.monotonic() - self.hand_since))
-                            if HAND in self.pause_reasons else None),
+                            if hand else None),
             "restarts": [*earlier, now],
             "recovered": {"time_ms": _ms_epoch(), "call": finding["call"],
                           "trace": str(file) if file is not None else ""}})
@@ -3011,7 +3240,7 @@ class Service:
             self.hand_since = time.monotonic() - (HAND_MAX - rest)
             self._state_report()
         for request in jobs:
-            reply = self._handle(request)
+            reply = self._handle(request, from_predecessor=True)
             if not (reply or {}).get("ok"):
                 log.error("Job taken over was rejected: %s", (reply or {}).get("error"))
 
@@ -3133,7 +3362,7 @@ class Service:
         there, the job ends silently. True if it is ended. Then waits up to OUTPUT_WAIT for a
         fresh answer, because while a device comes or goes, Core Audio answers slowly."""
         self._output_follow()
-        if not self._headphones_only():
+        if job.selected or not self._headphones_only():
             return False
         deadline = time.monotonic() + OUTPUT_WAIT
         while not self._is_stopped(job) and not self.end.is_set():
@@ -3157,8 +3386,10 @@ class Service:
     def _output_check(self) -> None:
         """From the player before every opening of a stream, under _player_lock, therefore only
         with the last answer of the watch. PortAudio opens the device from its start: only if that
-        is still the same does the sound land on the checked one."""
-        if not self._headphones_only():
+        is still the same does the sound land on the checked one. Selected text sounds without
+        them too."""
+        job = self.in_progress
+        if (job is not None and job.selected) or not self._headphones_only():
             return
         state = self._output_fresh()
         if state is None:
@@ -3284,10 +3515,32 @@ class Service:
                           for i, (sentence, paragraph_end) in enumerate(parts)), *after]
 
     def _with_vocals(self, job: Job, text: str, more: bool = False) -> list[tuple]:
+        """Plan for text with vocal sounds (_vocals_plan) and tone: a sentence behind [serious]
+        becomes a chunk of its own and stands in job.serious if the voice has the recording for
+        it. more: something follows text, the last pause is then that between sentences."""
+        if job.serious is None:
+            return self._vocals_plan(job, text, more)
+        parts = vocals.split_tone(text)
+        plan: list[tuple] = []
+        for i, (part, serious) in enumerate(parts):
+            follows = (more if i + 1 == len(parts)
+                       else not (vocals.ends_with_paragraph(part)
+                                 or vocals.begins_with_paragraph(parts[i + 1][0])))
+            chunk = self._vocals_plan(job, part, follows)
+            texts = [e[0] for e in chunk if not vocals.is_vocal(e)]
+            if serious:
+                job.serious.update(texts)
+            # Without the neighboring sentence that chunks would otherwise join it with, a short
+            # chunk needs the filler sentence as next to a vocal sound
+            if len(parts) > 1 and any(len(t) < SHORT_ALONE for t in texts):
+                job.with_vocals = True
+            plan += chunk
+        return plan
+
+    def _vocals_plan(self, job: Job, text: str, more: bool) -> list[tuple]:
         """Plan for text like chunks, every vocal sound in it as a chunk of its own with finished
         audio including the pause (vocals.py). A sound in the middle of a sentence splits it
-        without a paragraph pause coming into being. more: something follows text, the last pause
-        is then that between sentences."""
+        without a paragraph pause coming into being."""
         parts = vocals.split(text, lambda name: self.vocals.sound(job.voice, name))
         plan: list[tuple] = []
         for i, part in enumerate(parts):
@@ -3351,14 +3604,14 @@ class Service:
         if key is None or job.over(self.round):
             return
         if path != [tempo_path(job.tempo)] or not (job.keep_breath or lowered):
-            log.info("Stock: %.40s not stored, computed differently", sentence)
+            log.info("Stock: %s not stored, computed differently", qwen.quote(sentence, 40))
             return
         reason = stock.check(audio, sentence, job.tempo)
         if reason:
-            log.info("Stock: %.40s not stored: %s", sentence, reason)
+            log.info("Stock: %s not stored: %s", qwen.quote(sentence, 40), reason)
             return
         if self.stock.store(key, audio):
-            log.info("Stock: %.40s stored", sentence)
+            log.info("Stock: %s stored", qwen.quote(sentence, 40))
 
     def _breath_load(self):
         """attenuate from breath.py with its weights loaded, or None if the detection is missing.
@@ -3388,6 +3641,7 @@ class Service:
         # The lock is taken before the first chunk: if the job waits, the computing after it
         # costs only the time until the first sound, and the mute switch still acts before it
         locked = self._lock_take(job) if job.target is None else False
+        self._selected_lock_release()
         if job.target is None:
             job.times["lock"] = time.monotonic()
         try:
@@ -3459,7 +3713,7 @@ class Service:
                 if job.over(self.round):
                     return False
                 back = [e for e in enqueued if len(e) > 4 and e[4] and not e[3]]
-                plan = [(e[1], e[2], e[0]) for e in back] + list(rest)
+                plan = [(e[1], e[2], _audio(e)) for e in back] + list(rest)
                 if not plan:
                     return False
                 for e in back:
@@ -3495,7 +3749,7 @@ class Service:
                         player.audio_buffer.extend(keep)
             # Sentences taken back keep their audio: on a slow device (M1: 8 s for one sentence,
             # measured on Stimmwerk) computing anew would cost as much as the announcement itself
-            plan = [(e[1], e[2], e[0]) for e in enqueued if e[3]] + list(rest)
+            plan = [(e[1], e[2], _audio(e)) for e in enqueued if e[3]] + list(rest)
             if not plan:
                 return False
         continuation = Job(
@@ -3509,7 +3763,9 @@ class Service:
             received_ms=job.received_ms, supersede_ms=job.supersede_ms,
             interim_ms=job.interim_ms, subagent=job.subagent,
             level_match=job.level_match, settled=job.settled,
-            with_vocals=job.with_vocals, request=job.request)
+            with_vocals=job.with_vocals, serious=job.serious, request=job.request,
+            selected=job.selected, mute_state=job.mute_state,
+            after_priority=job.selected and reason != MICROPHONE)
         # Queue first, then mark as paused: otherwise nobody would set done if something went
         # wrong in between
         self.jobs.put(continuation)
@@ -3533,6 +3789,12 @@ class Service:
             return
         while getattr(self.player, "stream", None) is not None and not event.wait(DRAIN_ROUND):
             if job.over(self.round) or self.pause:
+                return
+            if job.selected and _kept_silent(job):
+                # Another device only creates the file, it sends no stop, and of a long text
+                # minutes lie in the buffer
+                log.info("Muted, selected text ended")
+                self._job_end(job)
                 return
             if not job.paused and self._priority_waiting(job):
                 self._pause(job, [], enqueued)
@@ -3743,33 +4005,62 @@ class Service:
         elif now - self._microphone_hit >= MICROPHONE_DEBOUNCE:
             self._pause_begin(names)
 
-    def _pause_begin(self, names: list[str], reason: str = MICROPHONE) -> None:
+    def _pause_begin(self, names: list[str], reason: str = MICROPHONE,
+                     new: Job | None = None, old: Job | None = None) -> None:
         """Sound off, what lies in the buffer back to the speaker (_buffer_take_back), then
-        hold LOCK for the pause, so that no other computer plays here either. If a pause for the
-        other reason applies already, this one is only added. names: the programs at the
-        microphone."""
+        hold LOCK for the pause, so that no other computer plays here either. If a pause for
+        another reason applies already, this one is only added. names: the programs at the
+        microphone. SELECTED makes room for the selected text anew and ends once the speaker is
+        free (_selected_room_end). new goes into the queue in the same block in which the pause
+        begins: in between, the speaker could end it and fetch the next answer. old is the
+        selected text before it, it ends."""
         with self._pause_change:
-            if reason in self.pause_reasons:
+            if reason in self.pause_reasons and reason != SELECTED:
                 return
             now = time.monotonic()
             if reason == HAND:
                 self.hand_since = now
+            elif reason == SELECTED:
+                self._selected_since = now
             else:
                 self.pause_since = now
                 self.microphone_busy = names
                 self._microphone_hit = 0.0
             with self._player_lock:
+                if old is not None:
+                    old.abort.set()
                 self.pause_reasons.add(reason)
                 if not self.pause:
+                    sounded = getattr(self.player, "first_block", None) is not None
                     self.pause = True
                     self._buffer_take_back()
+                    if reason == SELECTED and sounded:
+                        self._sounding_end()
+                if new is not None:
+                    self.jobs.put(new)
             if reason == HAND:
                 log.info("Pause by hand")
                 self.device_lock.take("pause")
+            elif reason == SELECTED:
+                log.info("Room for selected text")
+                if self._pause_lock_take():
+                    # Holds it beyond the end of the pause until the text takes it itself:
+                    # otherwise a waiting player would push in between
+                    self.device_lock.take(SELECTED)
             else:
                 log.info("Microphone in use by %s, pause", ", ".join(names))
                 self._pause_lock_take()
         self._state_report()
+
+    def _sounding_end(self) -> None:
+        """Under _player_lock, for selected text: an answer that has sounded already ends. Just
+        not queueing it again would not be enough: _output would wait for the marked sentences. A
+        question or approval stays, because someone is waiting there; its rest follows
+        afterwards."""
+        job = self.current
+        if (job is not None and job.target is None and not job.priority
+                and "enqueued" in job.times):
+            job.abort.set()
 
     def _buffer_take_back(self) -> None:
         """Under _player_lock: fade out, mark the sentences of the running job that still lie
@@ -3826,13 +4117,15 @@ class Service:
 
     def _pause_end(self, occasion: str, reason: str = MICROPHONE) -> None:
         """The only way out of the pause: from the watch (free, switch off, nothing left to do,
-        error), from the speaker (the watch does not report, HAND_MAX over) or by hand. If the
-        other reason still applies, only this one drops away, and it stays silent."""
+        error), from the speaker (the watch does not report, HAND_MAX over, selected text is
+        next) or by hand. If another reason still applies, only this one drops away, and it stays
+        silent."""
         with self._pause_change:
             if reason not in self.pause_reasons:
                 return
             now = time.monotonic()
-            duration = now - (self.hand_since if reason == HAND else self.pause_since)
+            duration = now - {HAND: self.hand_since, SELECTED: self._selected_since}.get(
+                reason, self.pause_since)
             stays = len(self.pause_reasons) > 1
             if reason == HAND:
                 # The deadlines at the microphone count from now on: otherwise what waited in the
@@ -3841,7 +4134,7 @@ class Service:
                     for a in self.jobs.queue:
                         if a.target is None:
                             a.waiting_since = now
-            else:
+            elif reason == MICROPHONE:
                 self.microphone_busy = []
             if stays:
                 self.pause_reasons.discard(reason)
@@ -3855,15 +4148,18 @@ class Service:
                     if self.player is not None and hasattr(self.player, "fade"):
                         self.player.fade = 1.0
                 self._paused = None
-        log.info("Pause%s ended after %.0f s: %s", " by hand" if reason == HAND else "", duration,
-                 occasion)
+        log.info("Pause%s ended after %.0f s: %s",
+                 {HAND: " by hand", SELECTED: " for selected text"}.get(reason, ""),
+                 duration, occasion)
         self._woken.set()
         self._state_report()
 
     def _microphone_holds(self) -> bool:
         """In the speaker before the next job: True while a pause applies or a first hit
         waits for its confirmation. Then clears up the queue and waits one round. If the watch
-        no longer reports, its pause ends here, likewise a forgotten one by hand."""
+        no longer reports, its pause ends here, likewise a forgotten one by hand and the one for
+        selected text: the speaker is free, and the text stands in front."""
+        self._selected_room_end()
         if not self.pause and not self._microphone_hit:
             return False
         if ((MICROPHONE in self.pause_reasons or self._microphone_hit)
@@ -3933,8 +4229,9 @@ class Service:
         """End jobs that no longer stand in the queue; expired are those of them nobody stopped.
         With note they count in the history as missed in the pause."""
         for a in expired:
-            log.info("Job expired after %.0f s %s: %.60s",
-                     time.monotonic() - a.waiting_since, circumstance, a.text)
+            with qwen.without_wording(a.selected):
+                log.info("Job expired after %.0f s %s: %s",
+                         time.monotonic() - a.waiting_since, circumstance, qwen.quote(a.text, 60))
             # Before _take, which would report stopped otherwise; one end line per job
             self._end(a, "expired")
             if note:
@@ -3949,7 +4246,7 @@ class Service:
         the pause begins only after the debounce of the watch."""
         if self._is_stopped(job):
             return False
-        if HAND in self.pause_reasons:
+        if HAND in self.pause_reasons or SELECTED in self.pause_reasons:
             # The pause began when the speaker had fetched it already
             self.jobs.put(job)
             return True
@@ -3983,7 +4280,8 @@ class Service:
             spoken = [i for i, e in enumerate(plan) if not vocals.is_vocal(e)]
             for i, m in zip(spoken, qwen.choose_manners([plan[i][0] for i in spoken],
                                                         manners), strict=True):
-                choice[i] = "recording" if plan[i][0] in job.fixed else m
+                choice[i] = ("recording" if plan[i][0] in job.fixed
+                             else qwen.SERIOUS if plan[i][0] in (job.serious or ()) else m)
             choice = [choice[i] if i in spoken else "" for i in range(len(plan))]
             job.measurement["manners"] = {m: choice.count(m) for m in dict.fromkeys(choice) if m}
         # Per sentence in the buffer: [audio, sentence, paragraph_end, taken_back, marked for
@@ -4030,10 +4328,11 @@ class Service:
                 pause = VOCAL_PAUSE  # in the middle of a sentence
             else:
                 pause = PAUSE_SENTENCE
-            if job.target is None and _muted():
-                # Also for a job that arrived after the stop of the mute switch
+            if job.target is None and _kept_silent(job):
+                # Also for a job that arrived after the stop of the mute switch. Including the
+                # buffer: stop_stream does not empty it, and the rest would sound before the next job
                 log.info("Muted, job ended without sound")
-                job.abort.set()
+                self._job_end(job)
             if job.over(self.round):
                 break
             if job.target is None and self.pause:
@@ -4079,8 +4378,8 @@ class Service:
                                 None if job.over(self.round) else qwen.synthesize_chunk(
                                     model, text, r, w, abort=job.abort)), sentence)
                         if audio is None:
-                            log.info("Filler sentence cannot be cut off, without it: %.40s",
-                                     sentence)
+                            log.info("Filler sentence cannot be cut off, without it: %s",
+                                     qwen.quote(sentence, 40))
                     if audio is None:
                         audio = self._in_one_piece(model, job, sentence, ref_audio, ref_text)
                 except Exception:  # on Windows a stop in the middle of a sentence ends so
@@ -4090,7 +4389,7 @@ class Service:
                 compute += time.monotonic() - t
                 if audio is None:
                     skipped += 1
-                    log.error("Chunk skipped: %.80s", sentence)
+                    log.error("Chunk skipped: %s", qwen.quote(sentence))
                     continue
                 computed_s += len(audio) / qwen.SAMPLE_RATE
                 if attenuate is not None:
@@ -4205,7 +4504,7 @@ class Service:
                 # The stream ended before the audio, say because its device disappeared. The rest
                 # does not count as spoken and would otherwise sound with the next job
                 self._broken_off_clean_up()
-                if self._headphones_only():
+                if self._headphones_only() and not job.selected:
                     raise NoHeadphones("The output device disappeared in the middle of the answer")
                 log.warning("Audio output ended before the answer, the rest is dropped")
                 job.abort.set()
@@ -4225,8 +4524,10 @@ class Service:
                     break
             # After stop_stream: no callback runs after that
             self._player_measurement(job)
-            last_write(b"".join(pcm(e[0]) for e in enqueued if not e[3]))
-            audio_s -= sum(len(e[0]) for e in enqueued if e[3]) / qwen.SAMPLE_RATE
+            if not job.selected:
+                # "Replay" means the last answer, and foreign text does not stay around
+                last_write(b"".join(pcm(_audio(e)) for e in enqueued if not e[3]))
+            audio_s -= sum(sum(map(len, _parts(e))) for e in enqueued if e[3]) / qwen.SAMPLE_RATE
         values = {
             "chunks": len(plan), "skipped": skipped,
             "first_audio_s": round(first_audio or 0.0, 2),
@@ -4348,7 +4649,8 @@ class Service:
         exemption every one of its sentences would begin late."""
         self._voices_exempt.add(job.voice)
         log.warning("Voice %s still sounds foreign after %d versions, comparison off for it until "
-                    "the service restarts: %.40s", job.voice, VOICE_ATTEMPTS + 1, sentence)
+                    "the service restarts: %s", job.voice, VOICE_ATTEMPTS + 1,
+                    qwen.quote(sentence, 40))
 
     def _blocks(self, model, job: Job, sentence: str, ref_audio, ref_text: str):
         """qwen.synthesize_stream with a checked beginning: the blocks go on only when there is
@@ -4403,8 +4705,8 @@ class Service:
                 pause: float, trim: bool = False) -> Streamed:
         """One chunk via qwen.synthesize_stream: every part that BlockStream releases goes to
         the player or the caller as soon as it is there. The entry in enqueued comes into being
-        with the first part and carries the parts in the sixth field; its audio is what of it is
-        enqueued, at the end including the pause. A chunk whose audio gets longer than
+        with the first part and carries the parts in the sixth field, at the end including the
+        pause; only _audio puts their audio together in one piece. A chunk whose audio gets longer than
         stock.S_PER_CHAR_MAX per character has derailed and aborts (in one piece
         synthesize_chunk dropped it before it sounded). An error of the model goes to the caller
         as with synthesize_chunk, without a second attempt, so that no part sounds twice. If the
@@ -4434,15 +4736,15 @@ class Service:
                         return g
                     parts = [block_stream.end(), np.zeros(int(sr * pause), np.float32)]
                 else:
-                    if job.target is None and _muted():
+                    if job.target is None and _kept_silent(job):
                         log.info("Muted, job ended without sound")
-                        job.abort.set()
+                        self._job_end(job)
                     if job.over(self.round):
                         g.end = "over"
                         break
                     g.computed_s += len(block) / sr
                     if len(block_stream.raw) + len(block) > limit:
-                        log.warning("Chunk derailed, stream aborted: %.80s", sentence)
+                        log.warning("Chunk derailed, stream aborted: %s", qwen.quote(sentence))
                         g.skipped += 1
                         derailed = True
                         break
@@ -4496,8 +4798,6 @@ class Service:
                     break
         finally:
             generator.close()
-            if entry is not None:
-                entry[0] = np.concatenate(entry[5])
             g.breath, g.breaths = block_stream.breath_s, block_stream.breaths
             if block_stream.error is not None:
                 log.error("Breath not attenuated, off until the service restarts: %s",
@@ -4529,6 +4829,16 @@ def _hook_module():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _missed_end() -> None:
+    """Playing missed answers ends before a selected text, otherwise it would go on queueing
+    afterwards. An error costs only that."""
+    try:
+        _hook_module().missed_end()
+    # Broad as in note_foreign_job: the hook script is missing or from another state
+    except Exception as e:
+        log.warning("Playing missed answers not ended: %s", e)
 
 
 def _delivery_deadline(text: str) -> float:
@@ -5219,6 +5529,13 @@ def main() -> int:
                              "approvals); a running answer finishes before it. After "
                              "claude_speak.py let-finish off it pauses after the running sentence "
                              "if the service plays it itself, and the rest follows afterwards")
+    parser.add_argument("--selected", action="store_true",
+                        help="text you have selected in another program: sounds at once, also "
+                             "when muted and without headphones; what is sounding ends, "
+                             "questions follow afterwards. The call joins line breaks and leaves "
+                             "out web addresses. The same text once more ends the reading. "
+                             "Prints what happened (accepted, ended). With --stop: end only this "
+                             "text (ended, none)")
     parser.add_argument("--supersede", type=int, default=0, metavar="MS",
                         help="with --source: end priority jobs of this source that came into "
                              "being before MS (epoch milliseconds, such as the start of the "
@@ -5244,7 +5561,8 @@ def main() -> int:
                              "job")
     parser.add_argument("--result-from", type=int, default=0, metavar="MS",
                         help="with --until-result: only a result from MS (epoch milliseconds) on "
-                             "ends the job, such as from the start of the hook on")
+                             "ends the job, such as from the start of the hook on; one with an "
+                             f"error from {REJECTION_LEAD} s before on")
     parser.add_argument("--history-id", default="", metavar="ID",
                         help="entry in the history of the hook script that the service notes as "
                              "missed if the job expires in a pause")
@@ -5258,6 +5576,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.json and not (args.pause or args.resume or args.pause_toggle):
         parser.error("--json works only with --pause, --resume and --pause-toggle")
+    if args.selected and (args.deliver or args.file or args.wait or args.priority
+                          or args.interim or args.supersede or args.fixed):
+        parser.error("--selected does not work together with --deliver, --file, --wait, "
+                     "--priority, --interim, --supersede and --fixed")
+    if args.selected and args.stop and (args.source or args.else_current):
+        parser.error("--stop --selected does not work together with --source and --else-current")
 
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
@@ -5301,12 +5625,14 @@ def main() -> int:
         if not _reachable(socket_path()):
             if args.status:
                 print(json.dumps({"ok": True, "state": "off"}))
-            elif else_current:
+            elif else_current or args.selected:
                 print("none")
             return 0
         request = {"cmd": "stop" if args.stop else "status", "source": args.source}
         if else_current:
             request["else_current"] = True
+        if args.stop and args.selected:
+            request.update({"source": SELECTED_SOURCE, "selected": True})
         try:
             reply = send(request)
         except (OSError, ValueError) as e:
@@ -5317,6 +5643,8 @@ def main() -> int:
         elif else_current:
             # A service that started before the update does not know the field
             print(reply.get("hit", "unknown"))
+        elif args.selected:
+            print(reply.get("selected", "none"))
         return 0 if reply.get("ok") else 1
 
     if args.deliver + args.wait + args.file > 1:
@@ -5345,6 +5673,14 @@ def main() -> int:
         log.error("Unknown voice: %s (available: %s)", args.voice, ", ".join(voices()))
         return 1
     text = sys.stdin.read() if args.text in (None, "-") else args.text
+    if args.selected:
+        if len(text) > SELECTED_MAX:
+            log.error("The text is too long (%d characters, at most %d)", len(text),
+                      SELECTED_MAX)
+            return 1
+        # An error here ends with 1 and its reason instead of speaking the text unprepared
+        import pdf_to_text
+        text = pdf_to_text.prepare_selected_text(text)
     if not text.strip():
         log.error("No text")
         return 1
@@ -5356,6 +5692,8 @@ def main() -> int:
     # env in front). If its project is muted, the call does not even accept it, before the
     # service starts; the caller notes it with MUTED_PROJECT_RC in the history
     project = " ".join(os.environ.get(PROJECT_VARIABLE, "").split())
+    if args.selected:
+        project = ""  # no answer of a session: muted projects and solo do not apply
     if project and not args.file and _project_muted(project):
         log.info("Project %s is muted, job not accepted", project)
         if args.deliver:
@@ -5365,7 +5703,8 @@ def main() -> int:
     # Project of every announcement of a session, for solo (speak_out in the hook script, over ssh
     # as env in front). A hook without solo sends only the mark above; then that applies, and the
     # answer ends with MUTED_PROJECT_RC, which it knows
-    with_origin = " ".join(os.environ.get(ORIGIN_VARIABLE, "").split())
+    with_origin = "" if args.selected else " ".join(
+        os.environ.get(ORIGIN_VARIABLE, "").split())
     origin = with_origin or project
     solo_rc = SOLO_RC if with_origin else MUTED_PROJECT_RC
     if origin and not args.file and _solo_silences(origin):
@@ -5394,6 +5733,8 @@ def main() -> int:
         request["chain_send_ms"] = _ms_epoch()
     if args.priority:
         request["priority"] = True
+    if args.selected:
+        request["selected"] = True
     if args.supersede > 0 and args.source:
         request["supersede"] = args.supersede
     if args.subagent:
@@ -5470,6 +5811,16 @@ def main() -> int:
     if not reply.get("ok"):
         log.error("%s", reply.get("error", "unknown error"))
         return 1
+    if args.selected:
+        if reply.get("selected") not in ("accepted", "ended"):
+            log.error("The running service is older than this state and only queues the text at the "
+                      "end; speak.sh --quit restarts it")
+            return 1
+        # Only now: if the service rejects, playing the missed answers goes on. What it queued
+        # meanwhile, its process takes along when it sees the mark
+        _missed_end()
+        # The Mac app then confirms the click with a sound (Identity.selectedLoading)
+        print(reply["selected"] + (", model loading" if reply.get("loading") else ""))
     if args.wait:
         result = reply.get("job") or {}
         print(json.dumps(result, ensure_ascii=False))

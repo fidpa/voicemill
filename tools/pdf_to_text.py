@@ -18,10 +18,13 @@ Usage:
     pdf_to_text.py input.pdf --clean          # clean up the layout (running text)
     pdf_to_text.py input.pdf --clean --page-markers  # plus [Page N] per page
 
-Version: 1.3.1
-Date: 2026-12-24
+Version: 1.4.0
+Date: 2026-12-31
 
 Changelog:
+    v1.4.0 (2026-12-31): prepare_selected_text() resolves line wraps and hyphenation in
+        text without coordinates (speak.sh --selected); nothing changes in the output
+        for PDFs
     v1.3.1 (2026-12-24): --clean keeps text beside a table and the last lines of a
         page with footnotes (their numbers counted as page numbers); if Tesseract
         fails, a message names the pages without text and the reason, also with -q;
@@ -698,6 +701,95 @@ def _paragraphs(
     return list(zip(tops, paras, strict=True))
 
 
+# Selected text from another program (speak.sh --selected) has no coordinates, only lines. Whether
+# they are wrapped is shown by their length: running text from PDF and mail wraps between 40 and
+# 120 characters, and only the last line of a paragraph is clearly shorter
+SELECTED_LINE = (40, 120)
+# From this share of the usual length on, the paragraph goes on in the next line
+SELECTED_FULL = 0.7
+_SELECTED_URL_RE = re.compile(r"<?(?:https?://|www\.)[^\s<>]*[^\s<>.,;:!?)\]}\"'“”»«]>?")
+# Beginning of a line that continues a wrapped address. Only such a beginning is appended, and only
+# to an address that visibly breaks off (_url_continues): a price, a date or "and/or" would
+# otherwise be dropped with the address. If a rest remains, it is merely spoken along
+_SELECTED_URL_REST_RE = re.compile(
+    r"(?!\d+[.,:]\d|\w+/\w+[.,;:!?]*(?:\s|$))\S*(?:[/=&%_?#]|\w\.\w{2})")
+# Without "March" and "May": as verbs they begin entries of a list ("2. May I bring a guest?")
+_MONTHS = ("January|February|April|June|July|August|September|October|November|"
+           "December")
+# Bullet (group mark, is not spoken) or number; "3. January" is none
+_SELECTED_ITEM_RE = re.compile(
+    rf"(?:(?P<mark>[•·▪■◦➢►✓*–-])|\d{{1,3}}[.)](?!\s*(?:{_MONTHS})\b)|[a-zA-Z]\))\s+(?=\S)")
+
+
+def _selected_paragraphs(lines: list[str]) -> list[str]:
+    """Join the lines of a block without a blank line into paragraphs."""
+    lengths = sorted(len(_SELECTED_URL_RE.sub("", ln).strip()) for ln in lines)
+    # The 90th percentile as in _paragraphs, but rounded: with two lines the longer one counts
+    usual = lengths[round(0.9 * (len(lengths) - 1))]
+    wrapped = SELECTED_LINE[0] <= usual <= SELECTED_LINE[1]
+    paras: list[str] = []
+    full = in_list = False
+    for line in lines:
+        item = _SELECTED_ITEM_RE.match(line)
+        if full and not in_list and not paras[-1].endswith((".", "!", "?", ":", ";")):
+            # In the middle of a sentence: "on page\n12. After that" or a dash
+            item = None
+        hyphenated = (bool(paras) and re.search(r"[^\W\d_]-$", paras[-1]) is not None
+                      and line[0].isalpha())
+        after_url = bool(paras) and _URL_TAIL_RE.search(paras[-1]) is not None
+        rest = (after_url and _SELECTED_URL_REST_RE.match(line) is not None
+                and _url_continues(paras[-1], False))
+        if item is not None and item["mark"]:
+            line = line[item.end():]
+        if rest:
+            paras[-1] = _join_lines(paras[-1], line)
+        elif item is None and after_url and full:
+            paras[-1] = f"{paras[-1]} {line}"
+        elif item is None and not after_url and (full or hyphenated):
+            paras[-1] = _join_lines(paras[-1], line)
+        else:
+            paras.append(line)
+            in_list = item is not None
+        full = wrapped and len(line) >= SELECTED_FULL * usual
+    return paras
+
+
+def _selected_without_addresses(para: str) -> str:
+    """Leave out web addresses, along with the brackets that held nothing else."""
+    without, count = _SELECTED_URL_RE.subn("", para)
+    if not count:
+        return para
+    without = re.sub(r"\(\s*\)", "", without)
+    return " ".join(re.sub(r"\s+([.,;:!?])", r"\1", without).split())
+
+
+def prepare_selected_text(text: str) -> str:
+    """
+    Prepare text that someone selected in another program for reading aloud: resolve wraps in the
+    middle of a sentence and hyphenation at the end of a line, leave out web addresses. Returns
+    paragraphs with a blank line between them; without it qwen.read_paragraphs would join lists
+    again. If the text consists only of addresses, they stay. A list without bullets whose lines are
+    of similar length slips into one paragraph; then only the pause is missing.
+    """
+    # A soft hyphen at the end of a line joins, otherwise it is dropped like the other invisible
+    # characters and the placeholder for an image (U+FFFC); U+2010 is a hyphen
+    text = re.sub("\U000000ad[ \t]*\r?\n[ \t]*", "", text).replace("\U00002010", "-")
+    text = re.sub("[\U000000ad\U0000200b\U00002060\U0000feff\U0000fffc]", "", text)
+    blocks: list[list[str]] = [[]]
+    for raw in text.splitlines():
+        line = " ".join(raw.split())
+        if not line:
+            blocks.append([])
+        elif _bullet(line) is None or line == "o":  # a bullet alone: its text follows
+            blocks[-1].append(line)
+        elif blocks[-1]:
+            blocks.append([])
+    _collect_vocabulary([ln for block in blocks for ln in block])
+    paras = [p for block in blocks if block for p in _selected_paragraphs(block)]
+    without = [p for p in map(_selected_without_addresses, paras) if re.search(r"\w", p)]
+    return "\n\n".join(without or paras)
+
+
 def _horizontal_strokes(page: Any) -> list[tuple[float, float, float]]:
     """Horizontal strokes of a page as (x0, x1, y), drawn as a line or a flat rectangle."""
     strokes = []
@@ -1147,7 +1239,7 @@ Examples:
                              "(with --clean: printed page number)")
     parser.add_argument("-q", "--quiet", action="store_true",
                         help="print no status messages")
-    parser.add_argument("--version", action="version", version="%(prog)s 1.3.1")
+    parser.add_argument("--version", action="version", version="%(prog)s 1.4.0")
 
     args = parser.parse_args()
 

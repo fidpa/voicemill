@@ -15,12 +15,14 @@ read-aloud text. Read the difference with git diff afterwards: every changed lin
 must be exactly that change, otherwise it is a bug.
 """
 
+import importlib.util
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 from sample_pdf import generate, generate_pages, grid, scan
 
@@ -379,6 +381,142 @@ class WholeOrNotAtAll(unittest.TestCase):
             source.write_text("One sentence.", encoding="utf-8")
             run = self._run(str(source), "-o", "/dev/stdout")
             self.assertEqual((run.returncode, run.stdout), (0, "One sentence.\n"), run.stderr)
+
+
+class SelectedText(unittest.TestCase):
+    """prepare_selected_text for speak.sh --selected: resolve wraps from PDF and mail without
+    pulling paragraphs and lists together. The expectation is written by hand."""
+
+    PDF = ("The voice reads the se-\nlected text aloud. This is a paragraph that goes over seve-\n"
+           "ral lines and is short at the end.\nA new paragraph begins here and is also long enough "
+           "for\ntwo lines.")
+    LONG = ("A browser delivers every paragraph as one single line, and that is then often clearly "
+            "longer than anything a wrap would produce.")
+    CASES: ClassVar[dict] = {
+        "PDF with hyphenation": (PDF, [
+            "The voice reads the selected text aloud. This is a paragraph that goes over several "
+            "lines and is short at the end.",
+            "A new paragraph begins here and is also long enough for two lines."]),
+        "suspended hyphen and compound": (
+            "This concerns economic goods and all the other questions of pre-\n"
+            "and post-war history that someone asks in the course of a new AI-\nChatbot.",
+            ["This concerns economic goods and all the other questions of pre- and post-war "
+             "history that someone asks in the course of a new AI-Chatbot."]),
+        "mail with a list": (
+            "Hello Mr. Sample,\n\nattached are the documents for the meeting on Monday at nine, "
+            "please\nalso bring along:\n- the contract in the signed version together with all "
+            "annexes and\n  addenda\n- your ID card\n\nKind regards\nErica",
+            ["Hello Mr. Sample,",
+             "attached are the documents for the meeting on Monday at nine, please also bring "
+             "along:",
+             "the contract in the signed version together with all annexes and addenda",
+             "your ID card", "Kind regards", "Erica"]),
+        "list without bullets": ("Apples\nPears\nCherries and plums",
+                                 ["Apples", "Pears", "Cherries and plums"]),
+        "list with numbers": (
+            "1. The first item fills a whole line and then goes on even further into\nthe "
+            "second.\n2. May the second item fill a whole line as well, without any end\n"
+            "3. Third",
+            ["1. The first item fills a whole line and then goes on even further into the "
+             "second.", "2. May the second item fill a whole line as well, without any end",
+             "3. Third"]),
+        "date at the start of a line": (
+            "The next meeting of the committee will probably not take place before\n"
+            "3. January this year.",
+            ["The next meeting of the committee will probably not take place before 3. January "
+             "this year."]),
+        # English only: after a full line that ends a sentence only the name of the month decides
+        "date after the end of a sentence": (
+            "The committee has finally agreed on a date for the next meeting.\n"
+            "3. January is the day on which all of the members can take part.",
+            ["The committee has finally agreed on a date for the next meeting. 3. January is the "
+             "day on which all of the members can take part."]),
+        "list entry with March as a verb": (
+            "1. Gather all of the members in front of the town hall at noon.\n"
+            "2. March together to the old market square and wait there for us.",
+            ["1. Gather all of the members in front of the town hall at noon.",
+             "2. March together to the old market square and wait there for us."]),
+        "overlong address in the paragraph": (
+            "More about this is on the page of the manufacturer, which we link here:\n"
+            "https://www.example.org/a/long/path/with/many/parts/and/still/more/parts/and/"
+            "one/query?one=1&two=2&three=1234567890\nThere you will also find the prices "
+            "(https://example.org/prices).",
+            ["More about this is on the page of the manufacturer, which we link here: There you "
+             "will also find the prices."]),
+        "wrapped address": (
+            "The source is at https://www.example.org/publications/2026/\n"
+            "report_final.pdf?page=3 and was checked on Monday.",
+            ["The source is at and was checked on Monday."]),
+        "price, date and slash after the address": (
+            "The tickets for the whole evening are available at https://example.org/tickets/\n"
+            "12.50 euros is the price, everything else is at https://example.org/evening/\n"
+            "and/or in the notice next to the door, the cards are valid to https://example.org/\n"
+            "31.12.2026 and no longer after that.",
+            ["The tickets for the whole evening are available at 12.50 euros is the price, "
+             "everything else is at and/or in the notice next to the door, the cards are valid to "
+             "31.12.2026 and no longer after that."]),
+        "number and dash at the start of a line": (
+            "The situation of the workers in the cities is described in detail on page\n"
+            "19. It changed fundamentally once more when on this particular evening\n"
+            "– as always when it rained – nobody came.",
+            ["The situation of the workers in the cities is described in detail on page 19. It "
+             "changed fundamentally once more when on this particular evening – as always when it "
+             "rained – nobody came."]),
+        "address before the greeting": ("See https://example.org/\nGreetings from Bonn",
+                                        ["See", "Greetings from Bonn"]),
+        "only an address": ("https://www.example.org/a\n", ["https://www.example.org/a"]),
+        "one paragraph per line": (f"{LONG}\n{LONG}", [LONG, LONG]),
+        "soft hyphen and image": ("steam\U000000adboat\U000000ad\nman \U0000fffc drives",
+                                  ["steamboatman drives"]),
+        "bullet alone on the line": ("Two things:\n•\nFirst\n•\nSecond",
+                                     ["Two things:", "First", "Second"]),
+        "line ends of Windows": ("Hello\r\n\r\nWorld", ["Hello", "World"]),
+        "empty": (" \n\U0000fffc\n", []),
+    }
+
+    def setUp(self) -> None:
+        sys.path.insert(0, str(REPO / "tools"))
+        import pdf_to_text
+        self.prepare = pdf_to_text.prepare_selected_text
+
+    def test_cases(self) -> None:
+        for name, (text, expected) in self.CASES.items():
+            with self.subTest(name=name):
+                self.assertEqual([p for p in self.prepare(text).split("\n\n") if p], expected)
+
+    def test_limits_of_the_line_length(self) -> None:
+        # Words of nine letters: 39 and 121 characters are no wrap, 40 and 120 are; from 70 % of
+        # the usual length on the paragraph goes on
+        def line(n: int) -> str:
+            return ("abcdefghi " * 13)[:n - 1].replace(" ", "x") + "z"
+        for length, wrapped in ((39, False), (40, True), (120, True), (121, False)):
+            with self.subTest(length=length):
+                text = self.prepare("\n".join([line(length)] * 3))
+                self.assertEqual(text.count("\n\n"), 0 if wrapped else 2)
+        for length, goes_on in ((69, False), (70, True)):
+            with self.subTest(length=length):
+                text = self.prepare("\n".join([line(100), line(length), "End"]))
+                self.assertEqual(text.count("\n\n"), 0 if goes_on else 1)
+
+    def test_poem_and_narrow_column_lose_no_word(self) -> None:
+        # Known limit: lines of a poem can slip together, then the pause is missing
+        for text in ("The evening sinks in silence on the meadow,\nand over field and brook "
+                     "there lies a scent,\nold songs are sounding softly from the shadow\nand "
+                     "slowly through the gentle air they went.",
+                     "The council of the town dis-\ncussed the new bud-\nget on Tuesday."):
+            with self.subTest(text=text[:20]):
+                self.assertEqual("".join(self.prepare(text).split()),
+                                 "".join(text.replace("-\n", "").split()))
+
+    @unittest.skipUnless(importlib.util.find_spec("soundfile"), "numpy and soundfile missing")
+    def test_gives_the_chunks_the_service_speaks(self) -> None:
+        import speech_service
+        for name in ("PDF with hyphenation", "mail with a list", "one paragraph per line"):
+            text, expected = self.CASES[name]
+            with self.subTest(name=name):
+                chunks = speech_service.chunks(self.prepare(text))
+                self.assertEqual(sum(end for _, end in chunks), len(expected))
+                self.assertEqual(" ".join(s for s, _ in chunks), " ".join(expected))
 
 
 if __name__ == "__main__":

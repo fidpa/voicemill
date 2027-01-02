@@ -127,7 +127,7 @@ readonly CORE_CODE=(
     speak.sh LICENSE THIRD_PARTY_LICENSES.md
     tools/speech_service.py tools/qwen.py tools/breath.py tools/models.py
     tools/file_lock.py tools/microphone.py tools/duck.py tools/stock.py
-    tools/vocals.py tools/standstill.py tools/headphones.py
+    tools/vocals.py tools/standstill.py tools/headphones.py tools/pdf_to_text.py
     integrations/claude-code/claude_speak.py integrations/claude-code/hook_setup.py
     integrations/claude-code/speak.md integrations/claude-code/README.md
 )
@@ -176,6 +176,10 @@ for file in files:
 # The hook script loads this module only in the command
 if sys.modules["claude_speak"]._hook_setup([]) is None:
     sys.exit(1)
+# speech_service.py loads pdf_to_text only for selected text, without the packages for PDFs
+import pdf_to_text
+if pdf_to_text.prepare_selected_text("selec-\nted") != "selected":
+    sys.exit("prepare_selected_text returns something else")
 print(len(files), "modules loaded", file=sys.stderr)
 ' "${CORE_CODE[@]/#/${TARGET}/}" || error "A module of the core does not load in the bundle"
 

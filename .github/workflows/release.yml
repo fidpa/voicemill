@@ -6,6 +6,8 @@
 # workflow_dispatch with the tag and without_app, then the release is published without a DMG,
 # and the cask stays on the last app.
 #
+# There is a release only on a commit for which lint.yml is green on main.
+#
 # Secrets: those of the environment "signing" (see app.yml) and there TAP_GITHUB_TOKEN
 # (fine-grained, only contents: write on fidpa/homebrew-voicemill).
 
@@ -40,14 +42,37 @@ jobs:
   draft:
     name: Draft from the changelog
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 35  # for up to 20 of them the job waits for lint.yml
     permissions:
       contents: write
+      actions: read  # result of lint.yml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
+
+      # The commit comes from the checkout: with workflow_dispatch GITHUB_SHA points to main, not
+      # to the tag. If the tag comes right after the push, lint.yml is still running (about 5 minutes)
+      - name: Lint green for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          COMMIT=$(git rev-parse HEAD)
+          for _ in $(seq 40); do
+            # Empty means: still running. A network error counts like "no result yet"
+            state=$(gh run list --commit "${COMMIT}" --branch main --workflow lint.yml --limit 1 \
+              --json conclusion --jq '.[0].conclusion // "no run"') || state="query failed"
+            case "${state}" in
+              success) echo "lint.yml is green for ${COMMIT}"; exit 0 ;;
+              ''|'no run'|'query failed') sleep 30 ;;
+              *) echo "::error::lint.yml ended for ${COMMIT} with ${state}"; exit 1 ;;
+            esac
+          done
+          echo "::error::After 20 minutes no result of lint.yml for ${COMMIT} (${state:-still running})"
+          exit 1
 
       - name: Take the section from the changelog
         id: changelog
@@ -96,16 +121,20 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TITLE: ${{ steps.changelog.outputs.title }}
         # A second run for the same tag (workflow_dispatch) finds the draft already there; a
-        # published release it does not touch
+        # published release it does not touch. It looks in the list: gh release view ends with the
+        # same code for "does not exist" and for a network error
         run: |
           set -euo pipefail
-          if draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft 2>/dev/null); then
-            [ "${draft}" = true ] || { echo "::error::${TAG} is already published"; exit 1; }
-            gh release edit "${TAG}" --title "${TITLE}" --notes-file release-notes.md
-          else
-            gh release create "${TAG}" --verify-tag --draft --title "${TITLE}" \
-              --notes-file release-notes.md
-          fi
+          draft=$(gh api "repos/${GH_REPO}/releases?per_page=100" --paginate \
+            --jq '.[] | select(.tag_name == env.TAG) | .draft')
+          case "${draft}" in
+            '')
+              gh release create "${TAG}" --verify-tag --draft --title "${TITLE}" \
+                --notes-file release-notes.md ;;
+            true) gh release edit "${TAG}" --title "${TITLE}" --notes-file release-notes.md ;;
+            false) echo "::error::${TAG} is already published"; exit 1 ;;
+            *) echo "::error::Several releases for ${TAG}"; exit 1 ;;
+          esac
 
   app:
     name: Mac app
@@ -125,7 +154,7 @@ jobs:
     needs: [draft, app]
     # After the DMG; without the app only in an emergency, then app is skipped
     if: >-
-      always() && needs.draft.result == 'success'
+      !cancelled() && needs.draft.result == 'success'
       && (needs.app.result == 'success' || (inputs.without_app && needs.app.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -148,8 +177,10 @@ jobs:
           # without a release, and with a token one sees drafts too
           reply="${RUNNER_TEMP}/release.json"
           for _ in 1 2 3 4 5 6; do
-            code=$(env -u GH_TOKEN curl -s -o "${reply}" -w '%{http_code}' \
-              "https://api.github.com/repos/${GH_REPO}/releases/tags/${TAG}")
+            # || true: a network error (curl then writes 000) must not end the loop, the release is
+            # already public
+            code=$(env -u GH_TOKEN curl -s --max-time 20 -o "${reply}" -w '%{http_code}' \
+              "https://api.github.com/repos/${GH_REPO}/releases/tags/${TAG}") || true
             [ "${code}" = 200 ] && exit 0
             # 403 or 429 without a token is the rate limit of the IP the runners share (with
             # Stimmwerk v0.23.0 a minute of 403). It applies per hour, waiting does not help here
@@ -172,6 +203,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: signing
+    outputs:
+      current: ${{ steps.cask.outputs.current }}
     steps:
       - name: Check secrets
         env:
@@ -180,6 +213,7 @@ jobs:
           [ -n "${TAP_GITHUB_TOKEN}" ] || { echo "::error::Secret TAP_GITHUB_TOKEN is missing or empty"; exit 1; }
 
       - name: Set version and checksum
+        id: cask
         env:
           GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
           SOURCE: ${{ github.repository }}
@@ -200,9 +234,26 @@ jobs:
           REPLY=$(gh api "repos/${TAP}/contents/Casks/voicemill.rb")
           FILE_SHA=$(printf '%s' "${REPLY}" | jq -r .sha)
           OLD=$(printf '%s' "${REPLY}" | jq -r .content | base64 -d)
+          # If the run of an older tag ends last, the newer version stays. If two runs write at the
+          # same time, the API refuses the second one (sha), and the job turns red
+          OLD_VERSION=$(printf '%s\n' "${OLD}" | sed -nE 's/^[[:space:]]*version "([^"]*)".*/\1/p')
+          [[ "${OLD_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::Version of the cask not readable: '${OLD_VERSION}'"; exit 1; }
+          NEWEST=$(printf '%s\n' "${OLD_VERSION}" "${VERSION}" | sort -V | tail -n 1)
+          if [ "${NEWEST}" != "${VERSION}" ]; then
+            echo "::warning::The cask is already at ${OLD_VERSION}, ${VERSION} is older and stays out"
+            echo "current=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "current=true" >> "${GITHUB_OUTPUT}"
           NEW=$(printf '%s\n' "${OLD}" \
             | sed -E "s/(^[[:space:]]*version )\"[^\"]*\"/\1\"${VERSION}\"/" \
             | sed -E "s/(^[[:space:]]*sha256 )\"[^\"]*\"/\1\"${SHA256}\"/")
+          # sed silently replaces nothing if a line looks different than expected
+          for line in "version \"${VERSION}\"" "sha256 \"${SHA256}\""; do
+            n=$(printf '%s\n' "${NEW}" | sed -E 's/^[[:space:]]+//' | grep -cxF "${line}" || true)
+            [ "${n}" = 1 ] || { echo "::error::Cask: expected exactly one line ${line}, found ${n}"; exit 1; }
+          done
           CASK_URL=$(printf '%s\n' "${NEW}" | sed -nE 's/^[[:space:]]*url "([^"]*)".*/\1/p' \
             | sed -e "s/#{version}/${VERSION}/g")
           [ "${CASK_URL}" = "${URL}" ] \
@@ -217,6 +268,7 @@ jobs:
   cask-check:
     name: Install from the tap
     needs: cask
+    if: ${{ needs.cask.outputs.current == 'true' }}
     runs-on: macos-15
     timeout-minutes: 30
     permissions:

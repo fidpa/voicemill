@@ -65,6 +65,8 @@ COMPARISON = (
     (("SPEAK_DEVICES", "SPEAK_IDLE"), ("Stop", "StopFailure", *HOOKS_WAITING), True),
     (("SPEAK_VOICE", "SPEAK_VOICES", "SPEAK_ANNOUNCE", "SPEAK_TEMPO",
       "SPEAK_LOUDER"), ("Stop", "StopFailure", *HOOKS_WAITING), False),
+    # The prompt hook mutes projects and puts them in solo, for that it needs the same name
+    (("SPEAK_NAMES",), ("Stop", "StopFailure", "UserPromptSubmit", *HOOKS_WAITING), False),
 )
 MICROPHONE_EXEMPT = (f"a program that holds it permanently is exempted by set "
                      f"{claude_speak.MICROPHONE_IGNORE}=… with its bundle ID")
@@ -426,6 +428,7 @@ def check(as_json: bool = False) -> int:
             print(f"{area:<9} {lead}{text}")
 
     path = claude_speak.settings_path()
+    unreadable = False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -433,6 +436,8 @@ def check(as_json: bool = False) -> int:
     except (OSError, ValueError) as e:
         report("Hooks", f"{path} not readable: {e}", True)
         data = {}
+        # Without a file nothing is registered, that is the ordinary first start
+        unreadable = not isinstance(e, FileNotFoundError)
     environment, registered, prefixes = claude_speak.hooks_read(data)
     file, messages = claude_speak.config_read(claude_speak.config_path())
     if file or messages:
@@ -528,6 +533,8 @@ def check(as_json: bool = False) -> int:
         if elsewhere:
             report(area, f"{name} in {', '.join(elsewhere)} does not apply, {applies_to}; it "
                    "belongs in the settings file", notice=True)
+    for part in claude_speak.name_pairs(os.environ.get("SPEAK_NAMES", ""))[1]:
+        report("Name", f"SPEAK_NAMES: {part} is not a folder=name pair", True)
     pairs, invalid = claude_speak.voice_pairs(os.environ.get("SPEAK_VOICES", ""))
     available = claude_speak.available_voices()
     default = os.environ.get("SPEAK_VOICE")
@@ -710,10 +717,11 @@ def check(as_json: bool = False) -> int:
 
     if as_json:
         # hooks_core: the hook scripts that settings.json calls. For sample, mute, replay and
-        # history the app calls this installation, not necessarily its own
+        # history the app calls this installation, not necessarily its own. null with an
+        # unreadable file: which ones are registered is then unknown, not "none"
         print(json.dumps({"ok": not problems, "problems": problems, "notices": notices,
                           "core": str(claude_speak.SCRIPT), "version": here,
-                          "hooks_core": installations,
+                          "hooks_core": None if unreadable else installations,
                           "lines": lines}, ensure_ascii=False))
         return 1 if problems else 0
     suffix = f" ({notices} notice{'s' if notices > 1 else ''})" if notices else ""

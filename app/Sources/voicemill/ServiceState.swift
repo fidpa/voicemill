@@ -185,6 +185,13 @@ final class ServiceState {
             atPath: Identity.muteDir.appendingPathComponent(Identity.duckFile).path)
     }
 
+    /// When the switch was last written; nil if it is off. This way an off and on between two looks
+    /// is noticed too
+    static func duckSince() -> Date? {
+        let path = Identity.muteDir.appendingPathComponent(Identity.duckFile).path
+        return (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+    }
+
     /// Level in percent as duck_level_read in the hook script: without a file or without a
     /// number in the first line Identity.duckLevelDefault, above 100 counts as 100
     static func duckLevelRead() -> Int {
@@ -228,6 +235,9 @@ final class ServiceState {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
+        // If the service closes before the writing, it is to fail and not end the app with SIGPIPE
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         var deadline = timeval(tv_sec: 2, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &deadline, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &deadline, socklen_t(MemoryLayout<timeval>.size))

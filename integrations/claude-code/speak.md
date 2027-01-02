@@ -173,6 +173,9 @@ The listener should know without a look at the text whether they have to do some
 - **Warnings belong in the marker.** If the written part contains a warning about an
   irreversible action, it goes into the spoken version as well, if need be at the cost of
   brevity.
+- **A `[serious]` before a sentence** makes exactly this sentence sound more serious: "[serious]
+  The release failed." Only at the start of a sentence, at most once per marker, and only before a
+  real failure or a warning about a loss, not before small limitations or questions.
 - **No `-->` in the text**, it ends the marker early.
 - **Only at the end of the finished answer.** If Claude works with tools for a longer time
   in between, interim messages get no speech marker.

@@ -95,8 +95,10 @@ struct SetMute: AppIntent {
     @Parameter(title: "Action", default: .mute)
     var choice: MuteChoice
 
+    // 2 hours, but in minutes: Shortcuts takes only the number from the default and shows it in
+    // minutes (measured on Stimmwerk under macOS 27.3). app/check_bundle.py rejects another unit
     @Parameter(title: "Duration", description: "1 minute to 24 hours, after that voicemill speaks again.",
-               defaultValue: 2, defaultUnit: .hours, supportsNegativeNumbers: false)
+               defaultValue: 120, defaultUnit: .minutes, supportsNegativeNumbers: false)
     var duration: Measurement<UnitDuration>
 
     static var parameterSummary: some ParameterSummary {
@@ -123,8 +125,11 @@ struct SetVolume: AppIntent {
     static let description = IntentDescription(
         "Sets how loud voicemill speaks on this Mac. The volume of the Mac stays as it is.")
 
-    // Double, because the slider does not exist for Int
-    @Parameter(title: "Percent", default: 50, controlStyle: .slider, inclusiveRange: (0, 100))
+    // Without inclusiveRange: with a range macOS asks back for a value outside of it, and the shortcut
+    // waits; this way ActionsRun reports the error at once. A number field, because a slider without a
+    // range goes from 0 to 1 and turns 30 into "3,000 %" (seen on Stimmwerk under macOS 27.3). Double
+    // stays: created shortcuts depend on the type. app/check_bundle.py rejects range and slider
+    @Parameter(title: "Percent", default: 50, controlStyle: .field)
     var percent: Double
 
     static var parameterSummary: some ParameterSummary {

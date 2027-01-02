@@ -15,7 +15,10 @@ Usage:
           signed bundle on the first run and breaks its seal),
         - an installed wheel carries a platform tag above MACOS_MIN,
         - the metadata of the actions for the Shortcuts app are missing or differ from ACTIONS and
-          CHOICES.
+          CHOICES,
+        - a number from WITHOUT_LIMITS has a fixed range or a slider in these metadata,
+        - the default of a duration from IN_MINUTES is in another unit there,
+        - the service for selected text is missing in Info.plist or incomplete.
 
 Why the bytecode directory is checked here and not with find in the terminal: the Bash hook of
 the operator blocks commands that contain this word.
@@ -26,10 +29,12 @@ the operator blocks commands that contain this word.
 from __future__ import annotations
 
 import json
+import plistlib
 import re
 import struct
 import sys
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
@@ -55,6 +60,23 @@ CHOICES = {
     "PauseChoice": {"pause", "resume", "toggle"},
     "MuteChoice": {"mute", "unmute"},
 }
+# Parameters without a fixed range (inclusiveRange): with one macOS asks back for a value outside of
+# it, and a shortcut nobody sees waits; without it the action reports the error. A slider needs the
+# range: without one it goes from 0 to 1 and shows 30 as "3,000 %". Both measured on Stimmwerk on
+# 2026-12-31 under macOS 27.3
+WITHOUT_LIMITS = {("SetVolume", "percent")}
+LIMITS = ("LNValueTypeMetadataKeyNumberLowerBound", "LNValueTypeMetadataKeyNumberUpperBound")
+CONTROL_STYLE = "LNValueTypeMetadataKeyNumberControlStyle"
+NUMBER_FIELD = {"int": {"wrapper": 1}}  # .field; .slider is 2 (read in builds with Xcode 27.3)
+# Durations whose default is in minutes: Shortcuts takes only the number from the default and shows it
+# in minutes, 2 hours became 2 minutes that way (measured on Stimmwerk on 2027-01-01, macOS 27.3)
+IN_MINUTES = {("SetMute", "duration")}
+UNIT = "LNValueTypeMetadataKeyMeasurementDefaultUnitSymbol"
+MINUTES = {"string": {"wrapper": "min"}}
+# Service for selected text (NSServices in app/Info.plist): the message is the name of the method in
+# ReadSelection.swift, tests/actions_check.swift keeps the two together
+SERVICE_MESSAGE = "readSelection"
+SERVICE_TYPES = ["public.utf8-plain-text", "NSStringPboardType"]
 
 
 def _version(value: int) -> tuple[int, int, int]:
@@ -135,6 +157,41 @@ def _mismatches(kind: str, wanted: dict[str, set[str]], actual: dict[str, set[st
     return findings
 
 
+def _limits(actions: dict) -> list[str]:
+    """Parameters from WITHOUT_LIMITS that have a range after all or are not shown as a number field.
+    If the metadata are missing or have another form, nothing is proven, and that is a finding
+    too."""
+    findings = []
+    for action, parameter in sorted(WITHOUT_LIMITS):
+        for p in actions.get(action, {}).get("parameters", []):
+            if p["name"] != parameter:
+                continue
+            # A list of name and value in turn
+            metadata = p.get("typeSpecificMetadata")
+            if not isinstance(metadata, list) or CONTROL_STYLE not in metadata[:-1]:
+                findings.append(f"parameter {action}.{parameter}: metadata in an unknown form")
+            elif any(g in metadata for g in LIMITS):
+                findings.append(f"parameter {action}.{parameter} has a fixed range")
+            elif metadata[metadata.index(CONTROL_STYLE) + 1] != NUMBER_FIELD:
+                findings.append(f"parameter {action}.{parameter} is not a number field")
+    return findings
+
+
+def _units(actions: dict) -> list[str]:
+    """Durations from IN_MINUTES whose default is in another unit or not readable."""
+    findings = []
+    for action, parameter in sorted(IN_MINUTES):
+        for p in actions.get(action, {}).get("parameters", []):
+            if p["name"] != parameter:
+                continue
+            metadata = p.get("typeSpecificMetadata")
+            if not isinstance(metadata, list) or UNIT not in metadata[:-1]:
+                findings.append(f"parameter {action}.{parameter}: metadata in an unknown form")
+            elif metadata[metadata.index(UNIT) + 1] != MINUTES:
+                findings.append(f"parameter {action}.{parameter} does not have its default in minutes")
+    return findings
+
+
 def check_actions(bundle: Path) -> list[str]:
     """Metadata of the actions against ACTIONS and CHOICES. Apple's processor ends with 0 even if it
     writes nothing or leaves out an action; that it is missing would otherwise only show in the
@@ -145,12 +202,37 @@ def check_actions(bundle: Path) -> list[str]:
                    for name, a in data["actions"].items()}
         choices = {e["identifier"]: {c["identifier"] for c in e["cases"]}
                    for e in data["enums"]}
+        parameters = _limits(data["actions"]) + _units(data["actions"])
     except OSError as e:
         return [f"metadata of the actions not readable: {e.strerror}: {METADATA}"]
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         return [f"metadata of the actions in an unknown form ({type(e).__name__}: {e})"]
     return (_mismatches("action", ACTIONS, actions)
-            + _mismatches("choice", CHOICES, choices))
+            + _mismatches("choice", CHOICES, choices) + parameters)
+
+
+def check_service(bundle: Path) -> list[str]:
+    """The service for selected text in the finished Info.plist. Each of these errors would otherwise
+    stay silent: macOS then does not show the entry or calls nothing."""
+    try:
+        with open(bundle / "Contents/Info.plist", "rb") as file:
+            plist = plistlib.load(file)
+        [service] = plist["NSServices"]
+        name = plist["CFBundleName"]
+        actual = {"NSMessage": service.get("NSMessage"), "NSPortName": service.get("NSPortName"),
+                  "NSMenuItem": service.get("NSMenuItem"), "NSSendTypes": service.get("NSSendTypes"),
+                  "NSRequiredContext": service.get("NSRequiredContext")}
+    except OSError as e:
+        return [f"Info.plist not readable: {e.strerror}"]
+    # InvalidFileException is a ValueError, ExpatError is not
+    except (ValueError, KeyError, TypeError, AttributeError, ExpatError) as e:
+        return [f"service for selected text not in Info.plist ({type(e).__name__}: {e})"]
+    # NSPortName is the name of the app under which macOS looks for it; NSRequiredContext must be there
+    wanted = {"NSMessage": SERVICE_MESSAGE, "NSPortName": name,
+              "NSMenuItem": {"default": f"Read aloud with {name}"}, "NSSendTypes": SERVICE_TYPES,
+              "NSRequiredContext": {}}
+    return [f"service for selected text: {field} is {actual[field]!r}, expected {wanted[field]!r}"
+            for field in wanted if actual[field] != wanted[field]]
 
 
 def check(bundle: Path, macos_min: str) -> list[str]:
@@ -180,7 +262,7 @@ def check(bundle: Path, macos_min: str) -> list[str]:
             if hits and (int(hits[1]), int(hits[2])) > limit:
                 findings.append(f"wheel for macOS {hits[1]}.{hits[2]}: "
                                 f"{wheel.parent.relative_to(bundle)}")
-    return findings + check_actions(bundle)
+    return findings + check_actions(bundle) + check_service(bundle)
 
 
 def main() -> int:

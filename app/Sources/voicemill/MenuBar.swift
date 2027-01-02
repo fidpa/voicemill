@@ -12,6 +12,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private let state = ServiceState()
     private let setup = SetupWindow()
     private var core = Core.bundle
+    /// Last answer of check; nil until the first one
+    private var hookState: HookState?
+    /// Whether a check that menuWillOpen started is running right now
+    private var hookStateReading = false
+    /// The user has opened the running app once more
+    private var opened = false
     private var voice = Identity.defaultVoice
     /// SPEAK_TEMPO as it applies to the Stop hook; nil: not set, the default applies
     private var tempo: String?
@@ -68,6 +74,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
                                             Identity.symbolCoreAudio)
     private var coreAudioRunning = false
     private let notification = CoreAudioNotification()
+    /// Service "Read aloud with voicemill" (ReadSelection.swift)
+    private let selectionNotice = SelectionNotice()
+    private(set) lazy var selectionReader = SelectionReader(notice: { [weak self] in
+        self?.selectionNotice.show($0)
+    }, setUp: { [weak self] in self?.setUp() })
     private lazy var notificationEntry = entry(Texts.coreAudioNotify,
                                                #selector(notificationToggle),
                                                Identity.symbolCoreAudioNotify)
@@ -133,14 +144,23 @@ final class MenuBar: NSObject, NSMenuDelegate {
         hotkeys.start { [weak self] in self?.hotkeyPressed($0) }
         ducker.changed = { [weak self] in self?.duckShow() }
         ducker.reconcile()
-        coreDetermine { hooks in
-            // On the first start without registered hooks: set up right away. Not when an action
-            // from the Shortcuts app started the app: then the user is not looking right now, and
-            // the window comes at the next start
-            if hooks.isEmpty && !UserDefaults.standard.bool(forKey: Identity.setupShown)
-                && !SelectionState.shared.actionCalled {
-                self.setUp()
-            }
+        coreDetermine { self.setupOffer() }
+    }
+
+    /// Makes up for the setup that stayed closed when an action started the app. Asks anew before
+    /// that, the hooks may be registered by now
+    func openedAgain() {
+        opened = true
+        guard !UserDefaults.standard.bool(forKey: Identity.setupShown) else { return }
+        coreDetermine { self.setupOffer() }
+    }
+
+    private func setupOffer() {
+        let shown = UserDefaults.standard.bool(forKey: Identity.setupShown)
+        if hookState?.setupDue(shown: shown,
+                               actionCalled: SelectionState.shared.actionCalled,
+                               opened: opened) == true {
+            setUp()
         }
     }
 
@@ -154,6 +174,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             let right = event.type == .rightMouseDown || event.modifierFlags.contains(.control)
             guard let self, right, let window = self.item.button?.window,
                   event.window === window else { return event }
+            Quitting.used = true
             self.stop()
             return nil
         }
@@ -388,6 +409,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === item.menu else { return }
+        Quitting.used = true
         state.read()
         if !volumeRunning {
             volumeSlider.integerValue = ServiceState.volumeRead()
@@ -428,7 +450,24 @@ final class MenuBar: NSObject, NSMenuDelegate {
         projectsRead()
         historyRead()
         missedRead()
-        ServiceState.status { [weak self] status in self?.statusLineSet(status) }
+        let notice = selectionNotice.fetch()
+        statusRead(notice)
+        // The file may have been corrected by now
+        if hookState?.reason != nil && !hookStateReading {
+            hookStateReading = true
+            coreDetermine {
+                self.hookStateReading = false
+                if self.hookState?.reason == nil { self.statusRead(notice) }
+            }
+        }
+    }
+
+    /// Status line from the status of the service; notice comes first once
+    private func statusRead(_ notice: String?) {
+        ServiceState.status { [weak self] status in
+            self?.statusLineSet(status)
+            if let notice { self?.statusLine.title = notice }
+        }
     }
 
     // MARK: Missed answers
@@ -905,8 +944,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
             projectsFill()
         }
         guard let status, status["ok"] as? Bool == true else {
-            statusLine.title = Texts.serviceOff
-            statusLine.toolTip = nil
+            statusLine.title = hookState?.reason == nil ? Texts.serviceOff : Texts.hooksUnknown
+            statusLine.toolTip = hookState?.reason
             return
         }
         var phase: String
@@ -917,6 +956,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
         case ("loading", _): phase = Texts.serviceLoading
         default: phase = Texts.serviceError
         }
+        // If the service loads, fails or pauses, that comes first; the reason is then in the tooltip
+        var help = hookState?.reason ?? ""
+        if !help.isEmpty && status["state"] as? String == "ready" { phase = Texts.hooksUnknown }
         // In the pause while the microphone is busy the service names the programs; an older
         // core does not know the field
         if let microphone = status["microphone"] as? [String: Any],
@@ -935,7 +977,6 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
         // A failing or hanging audio output comes first: every reply that should play here stays
         // silent. An older core does not know the field
-        var help = ""
         if let output = status["output"] as? [String: Any],
            output["failing"] as? Bool == true || output["hung"] as? Bool == true {
             let since = (output["since_ms"] as? Double)
@@ -958,20 +999,22 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     /// Which core speaks: the one the hooks point to (check --json, hooks_core), else the
-    /// bundle. Plus voice and tempo from the lines of check
-    private func coreDetermine(done: @escaping ([String]) -> Void = { _ in }) {
+    /// bundle. Plus voice and tempo from the lines of check. If that cannot be determined,
+    /// everything stays as it was: otherwise the app would silently speak with another core and the
+    /// default voice
+    private func coreDetermine(done: @escaping () -> Void = {}) {
         let bundle = Core.bundle
         let start = reading
         Call.start(bundle.process(bundle.hookScript, ["check", "--json"])) { run in
-            let json = run.json
-            let hooks = json["hooks_core"] as? [String] ?? []
-            self.core = hooks.count == 1 ? (Core.forScript(hooks[0]) ?? bundle) : bundle
+            let hooks = HookState(run)
+            self.hookState = hooks
+            self.core = hooks.core(previous: self.core)
             // After a choice in the menu this result shows an old state
-            if self.reading == start {
-                self.settingsRead(json)
+            if self.reading == start && hooks.settingsApply(run.json, read: self.tempoKnown) {
+                self.settingsRead(run.json)
             }
             self.selectionShare()
-            done(hooks)
+            done()
         }
     }
 
@@ -1279,6 +1322,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     /// A shortcut does the same as the entry in the menu
     private func hotkeyPressed(_ command: HotkeyCommand) {
+        Quitting.used = true
         switch command {
         case .stop: stop()
         case .pause: pauseToggle()
@@ -1381,20 +1425,25 @@ final class MenuBar: NSObject, NSMenuDelegate {
             guard json["change"] as? Bool == true else {
                 return self.report(Texts.removeTitle, Texts.removeNothing)
             }
-            let alert = NSAlert()
-            alert.messageText = Texts.removeTitle
-            alert.informativeText = Texts.removeText
-            alert.addButton(withTitle: Texts.remove.replacingOccurrences(of: " …", with: ""))
-            alert.addButton(withTitle: Texts.cancel)
-            NSApp.activate(ignoringOtherApps: true)
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
             let checkValue = json["check_value"] as? String ?? ""
-            Call.start(bundle.process(bundle.hookScript,
-                                      ["unregister", "--apply", checkValue, "--json"])) { run in
-                self.report(run.rc == 0 ? Texts.removed : Texts.errorTitle,
-                            run.rc == 0 ? "" : run.message)
-                self.coreDetermine()
-            }
+            Dialog.open { self.removeAsk(checkValue) }
+        }
+    }
+
+    private func removeAsk(_ checkValue: String) {
+        let bundle = Core.bundle
+        let alert = NSAlert()
+        alert.messageText = Texts.removeTitle
+        alert.informativeText = Texts.removeText
+        alert.addButton(withTitle: Texts.remove.replacingOccurrences(of: " …", with: ""))
+        alert.addButton(withTitle: Texts.cancel)
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Call.start(bundle.process(bundle.hookScript,
+                                  ["unregister", "--apply", checkValue, "--json"])) { run in
+            self.report(run.rc == 0 ? Texts.removed : Texts.errorTitle,
+                        run.rc == 0 ? "" : run.message)
+            self.coreDetermine()
         }
     }
 
@@ -1457,6 +1506,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
         guard new.compare(version, options: .numeric) == .orderedDescending else {
             return report(Texts.upToDate, "")
         }
+        Dialog.open { self.updateShow(new, page) }
+    }
+
+    private func updateShow(_ new: String, _ page: String) {
         let brew = FileManager.default.fileExists(atPath: Identity.caskDir)
         let alert = NSAlert()
         alert.messageText = Texts.newer(new)
@@ -1472,12 +1525,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 
     /// The same report comes only once as long as it is open: a shortcut can be pressed several
-    /// times while it waits. Through the RunLoop instead of at once: a runModal in a block of the
-    /// main queue would hold back the results of the further calls, and they would report one after
-    /// another after the closing. Different reports follow one another
+    /// times while it waits. Different reports follow one another
     private func report(_ title: String, _ text: String) {
         guard openReports.insert(title + text).inserted else { return }
-        RunLoop.main.perform(inModes: [.default]) {
+        Dialog.open {
             self.reportAndWait(title, text)
             self.openReports.remove(title + text)
         }

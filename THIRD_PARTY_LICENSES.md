@@ -12,8 +12,10 @@ the repo or is fetched only during setup.
 `voices/narrator.wav`, `voices/lecturer.wav`, `voices/devotional.wav`, `voices/marketing.wav`, `voices/colleague.wav`, `voices/coworker.wav` and `voices/coworker-young.wav` are synthetic, made on 2026-11-28 (`colleague` and `coworker` on 2026-11-30, `coworker-young` on 2026-12-23) with the model
 [`mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit)
 (Qwen3-TTS, Apache 2.0) from a text description. They imitate no real person.
-The descriptions are in the README under "Your own voice". The German voices of Stimmwerk are
-not part of voicemill.
+The descriptions are in the README under "Your own voice". `voices/coworker-young/serious.wav` was
+cloned from `voices/coworker-young.wav` on 2027-01-02 with
+`mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit` (Qwen3-TTS, Apache 2.0). The German voices of
+Stimmwerk are not part of voicemill.
 
 ### Network and features of the breath detection
 

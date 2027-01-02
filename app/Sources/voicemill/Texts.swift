@@ -10,6 +10,9 @@ enum Texts {
     // Menu
     static let serviceOff = "Service off, starts with the first answer"
     static let serviceLoading = "Service is loading the model"
+    /// Status line when it is open which installation Claude Code calls; the reason is in the
+    /// tooltip
+    static let hooksUnknown = "Conversation mode cannot be checked"
     static let serviceReady = "Service ready"
     static let serviceSpeaking = "Service is speaking"
     /// Status line with the project of the answer that is playing: "Service is speaking: Notes"
@@ -332,10 +335,11 @@ enum Texts {
     static let duckLevelHelp = "How loud other programs stay while voicemill speaks"
     static let duckCoreTooOld = "The registered installation does not know lowering other "
         + "sounds yet. Update it or switch the conversation mode to the app."
-    /// Notice at the entry when the watch ends repeatedly or Core Audio does not answer
+    /// Notice at the entry when the watch ends repeatedly or Core Audio does not answer or refuses
+    /// the lowering
     static let duckDisturbed = "Lowering disturbed, see log"
-    static let duckDisturbedHelp = "The watch ended several times, Core Audio does not answer, "
-        + "or the shortcuts for SoundSource fail repeatedly. The log is in "
+    static let duckDisturbedHelp = "The watch ended several times, Core Audio does not answer "
+        + "or refuses the lowering, or the shortcuts for SoundSource fail repeatedly. The log is in "
         + "~/Library/Logs/voicemill/duck.log; turning it off and on again restarts it."
     /// Notice at the entry while SoundSource runs and the watch does not duck through
     /// SoundSource: an older core that does not know the shortcuts, or live activities for
@@ -382,6 +386,12 @@ enum Texts {
         + "voicemill under Conversation mode > Set up."
     static let actionDurationLimits = "The duration must be between 1 minute and 24 hours."
     static let actionVolumeLimits = "The volume must be between 0 and 100 percent."
+
+    // Selected text from another program; the entry in the Services menu is in Info.plist
+    static let readingNot = "Reading aloud does not work right now"
+    static let readingWithoutText = "The selection contains no text."
+    static let readingCoreTooOld = "The clone is older than the app and does not know reading "
+        + "aloud yet. Update it with git pull."
 
     static let aboutText = "Local English speech output for Claude Code, under the AGPL-3.0. "
         + "Audiobooks from texts and PDFs are made by the clone of the repo (narrate.sh)."

@@ -43,6 +43,18 @@ enum Identity {
     /// (check asks sleeping devices one after another, up to 6 s each)
     static let actionSource = "shortcut-"
     static let actionCoreDeadline: TimeInterval = 60
+    /// Selected text (ReadSelection.swift): option of speak.sh, beginning of the source and
+    /// identifier of the notification when nothing sounds; a new one replaces the old one
+    static let selectedOption = "--selected"
+    static let selectedSource = "selected-"
+    /// Addition in the output of speak.sh --selected when the first sound takes a while, and the
+    /// sound that then confirms the click: of the system sounds the one with the slowest rise
+    /// (143 ms) and the lowest pitch (236 Hz), 0.3 s short (measured on Stimmwerk on 2026-12-31),
+    /// and quiet on top
+    static let selectedLoading = "model loading"
+    static let selectedSound = "Bottle"
+    static let selectedSoundVolume: Float = 0.4
+    static let selectedNotice = "read-selection"
     /// Field reason from speak.sh --pause --json when nothing sounds or waits
     static let pauseEmpty = "empty"
     /// Note in the history when an answer stayed silent because its project is muted
@@ -126,12 +138,18 @@ enum Identity {
     /// Log of the watch (stderr) and of the ducker, next to the one of the service
     static let duckLog = home.appendingPathComponent("Library/Logs/voicemill/duck.log")
     /// Without a sign of life from the watch for this long the ducker dissolves the tap (ALIVE
-    /// in duck.py is 1 s); it restarts after duckRestart, at most duckAttempts times per start
-    /// of the app; RC_ALREADY_RUNNING in duck.py means: another watch runs
+    /// in duck.py is 1 s); it restarts after duckRestart, at most duckAttempts times in a row,
+    /// where a run from duckStable on forgets the old crashes; RC_ALREADY_RUNNING in duck.py
+    /// means: another watch runs
     static let duckSilent: TimeInterval = 3
     static let duckRestart: TimeInterval = 5
     static let duckAttempts = 3
+    static let duckStable: TimeInterval = 60
     static let duckAlreadyRunning: Int32 = 3
+    /// If work on Core Audio runs longer, the ducking counts as disturbed. Not earlier, because the
+    /// first call waits for the permission dialog (on 2026-12-05 once 13 s, once over a minute,
+    /// until the user clicked, measured on Stimmwerk)
+    static let duckHangs: TimeInterval = 60
     /// This often the ducker looks at the switch, which may also change in the terminal
     static let duckSwitchRound: TimeInterval = 2
     /// Ramp of the level down and up, in seconds
@@ -142,6 +160,10 @@ enum Identity {
     /// Where the command claude usually lies
     static let claudePlaces = [home.appendingPathComponent(".local/bin/claude").path,
                                "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+
+    /// Asks the app to quit 30 s after the last action from the Shortcuts app if an action started
+    /// it (Quitting.swift)
+    static let actionsService = "/usr/libexec/linkd"
 
     /// PATH for the core: without Homebrew, what the core needs it has in the bundle. /usr/sbin
     /// for ioreg (idle time); speak.sh appends /opt/homebrew/bin itself, for the tempo
